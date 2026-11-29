@@ -68,9 +68,15 @@ entrypoint = "./functions/verify-razorpay-payment/index.ts"
 # message-id dedupe in 20260901000001_harden_whatsapp_privileges.sql.
 [functions.whatsapp-webhook]
 enabled = true
-verify_jwt = false  # Webhook from Authkey doesn't have JWT
+verify_jwt = false  # MSG91 webhook sends no JWT; guarded by x-webhook-secret
 import_map = "./functions/whatsapp-webhook/deno.json"
 entrypoint = "./functions/whatsapp-webhook/index.ts"
+
+[functions.whatsapp-reminders]
+enabled = true
+verify_jwt = false  # called by pg_cron; guarded by x-cron-secret (WA_REMINDERS_SECRET)
+import_map = "./functions/whatsapp-reminders/deno.json"
+entrypoint = "./functions/whatsapp-reminders/index.ts"
 
 # ---------------------------------------------------------------------------
 # AI proxies.

@@ -16,6 +16,9 @@
  *   comprehend:DetectDominantLanguage
  *   textract:DetectDocumentText
  *   bedrock:InvokeModel   (restricted to the specific model ARNs in use)
+ * and, only if WhatsApp voice notes are switched on (WA_TRANSCRIBE_BUCKET):
+ *   transcribe:StartTranscriptionJob, transcribe:GetTranscriptionJob
+ *   s3:PutObject, s3:GetObject, s3:DeleteObject on that bucket only
  */
 
 import { AwsClient } from "npm:aws4fetch@1.0.20";
@@ -54,7 +57,7 @@ export class AwsError extends Error {
  * `AWSShineFrontendService_20170701.TranslateText`.
  */
 export async function awsJsonRequest<T>(
-  service: "translate" | "comprehend" | "textract",
+  service: "translate" | "comprehend" | "textract" | "transcribe",
   target: string,
   payload: unknown,
   timeoutMs = 15_000
@@ -131,6 +134,33 @@ export async function bedrockInvoke<T>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Signed S3 object request (PUT with a body, GET, DELETE) on a bucket in
+ * AWS_REGION. Used for short-lived voice-note files only.
+ */
+export async function s3Object(
+  method: "PUT" | "GET" | "DELETE",
+  bucket: string,
+  key: string,
+  body?: Uint8Array,
+  contentType?: string,
+  timeoutMs = 20_000
+): Promise<Response> {
+  if (!client) throw new Error(awsConfigError ?? "AWS unconfigured");
+  const path = key.split("/").map(encodeURIComponent).join("/");
+  const response = await client.fetch(`https://${bucket}.s3.${AWS_REGION}.amazonaws.com/${path}`, {
+    method,
+    headers: contentType ? { "Content-Type": contentType } : undefined,
+    body: body as BodyInit | undefined,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok && !(method === "DELETE" && response.status === 404)) {
+    const detail = await response.text();
+    throw new AwsError("s3", response.status, detail.slice(0, 300));
+  }
+  return response;
 }
 
 /**

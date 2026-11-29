@@ -43,8 +43,31 @@ export interface WhatsAppProvider {
   sendTemplate(mobile10: string, row: TemplateRef["row"], values: string[]): Promise<SendResult>;
   /** Free text, only allowed inside WhatsApp's 24-hour reply window. */
   sendText(mobile10: string, text: string): Promise<SendResult>;
+  /**
+   * Text with up to 3 reply buttons, also only inside the 24-hour window. A tap
+   * comes back to the webhook carrying the button `id`. Providers without
+   * buttons send the text with the button titles listed instead.
+   */
+  sendButtons(mobile10: string, body: string, buttons: ReplyButton[], footer?: string): Promise<SendResult>;
   /** Login code through the provider's approved authentication template. */
   sendOtp(mobile10: string, code: string): Promise<SendResult>;
+}
+
+export interface ReplyButton {
+  /** Returned in the tap event. At most 256 characters. */
+  id: string;
+  /** Shown on the button. WhatsApp allows at most 20 characters. */
+  title: string;
+}
+
+/** WhatsApp limits: body 1024 characters, 3 buttons, title 20, footer 60. */
+export function clampInteractive(body: string, buttons: ReplyButton[], footer?: string) {
+  const cut = (s: string, n: number) => (s.length <= n ? s : s.slice(0, n - 1) + "…");
+  return {
+    body: cut(String(body ?? "").trim() || "-", 1024),
+    buttons: buttons.slice(0, 3).map((b) => ({ id: String(b.id).slice(0, 256), title: cut(String(b.title).trim(), 20) })),
+    footer: footer ? cut(footer.trim(), 60) : undefined,
+  };
 }
 
 const TIMEOUT_MS = 15_000;
@@ -137,6 +160,28 @@ class Msg91WhatsApp implements WhatsAppProvider {
     return parseMsg91Response(status, body);
   }
 
+  async sendButtons(mobile10: string, body: string, buttons: ReplyButton[], footer?: string): Promise<SendResult> {
+    if (!this.authKey || !this.number) return { ok: false, error: "MSG91 WhatsApp not configured" };
+    const m = clampInteractive(body, buttons, footer);
+    // "Interactive Wa With Buttons" (docs.msg91.com/whatsapp/interactive-whatsapp-buttons).
+    const { status, text } = await post(
+      "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/",
+      { authkey: this.authKey },
+      {
+        integrated_number: this.number,
+        recipient_number: `91${mobile10}`,
+        content_type: "interactive",
+        interactive: {
+          type: "button",
+          body: { text: m.body },
+          ...(m.footer ? { footer: { text: m.footer } } : {}),
+          action: { buttons: m.buttons.map((b) => ({ type: "reply", reply: { id: b.id, title: b.title } })) },
+        },
+      }
+    );
+    return parseMsg91Response(status, text);
+  }
+
   async sendOtp(mobile10: string, code: string): Promise<SendResult> {
     // Meta only lets verified, higher-tier businesses send authentication
     // templates; until MSG91_WHATSAPP_OTP_TEMPLATE is set this fails clearly.
@@ -220,6 +265,13 @@ class AuthkeyWhatsApp implements WhatsAppProvider {
       type: "text",
     });
     return this.result(res.status, res.text);
+  }
+
+  async sendButtons(mobile10: string, body: string, buttons: ReplyButton[], footer?: string): Promise<SendResult> {
+    // No buttons on this provider: list the choices so the reply is still usable.
+    const m = clampInteractive(body, buttons, footer);
+    const choices = m.buttons.map((b) => `• ${b.title}`).join("\n");
+    return this.sendText(mobile10, [m.body, choices, m.footer].filter(Boolean).join("\n\n"));
   }
 
   async sendOtp(mobile10: string, code: string): Promise<SendResult> {

@@ -228,8 +228,12 @@ const evaluateNudgeCondition = async (
       });
 
     case 'custom':
-      // For custom conditions, you can add custom logic here
-      // For now, return false as it requires custom implementation
+      // condition_value.rule names a rule built into the app.
+      //   price_pending: the cart has a product whose price the seller has not
+      //   confirmed yet (products.price_review_required); such carts are cash only.
+      if (nudge.condition_value?.rule === 'price_pending') {
+        return items.some((item) => item.price_pending === true);
+      }
       return false;
 
     default:
@@ -1030,7 +1034,11 @@ export default function Cart() {
     }
   };
 
-  const isCod = defaultMethod?.type === 'cod';
+  // A placeholder price (₹1 until the seller confirms it) is settled at the
+  // door, so such a cart can only be paid by cash on delivery.
+  const hasPricePending = items.some((i) => i.price_pending);
+  const isCod = hasPricePending || defaultMethod?.type === 'cod';
+  const orderPaymentMethod = hasPricePending ? 'cod' : defaultMethod?.type || 'cod';
 
   /** Items grouped under their shop, in the order they appear in the cart. */
   const sellerGroups = useMemo(() => {
@@ -1138,12 +1146,13 @@ export default function Cart() {
             quantity: item.quantity,
             price: item.price,
             name: item.name,
-            unit: item.unit
+            unit: item.unit,
+            ...(item.price_pending ? { price_pending: true } : {}),
           })),
           total_amount: subtotal,
           delivery_fee: deliveryFeeForThisSeller, // Explicitly set delivery fee
           status: 'pending',
-          payment_method: defaultMethod?.type || 'cod',
+          payment_method: orderPaymentMethod,
           delivery_address: user.business_details?.shopName
             ? `${user.business_details.shopName}, ${user.business_details?.address || ''}`
             : user.business_details?.address || '',
@@ -1160,7 +1169,7 @@ export default function Cart() {
         deliveryAddress,
         totalAmount, // Pass only the subtotal without delivery fee
         totalDeliveryFee,
-        defaultMethod?.type || 'cod',
+        orderPaymentMethod,
         undefined // delivery instructions
       );
 
@@ -1210,9 +1219,9 @@ export default function Cart() {
       }
       return;
     }
-    if (!defaultMethod) {
+    if (!defaultMethod && !hasPricePending) {
       router.push(`/(main)/payment/methods?amount=${calculateTotal()}`);
-    } else if (defaultMethod.type === 'cod') {
+    } else if (isCod) {
       // Check connectivity before showing the summary, so the problem is named.
       const net = await NetInfo.fetch().catch(() => null);
       if (net && net.isConnected === false) {
@@ -1236,10 +1245,10 @@ export default function Cart() {
   };
 
   const getButtonLabel = () => {
-    if (!defaultMethod) {
+    if (!defaultMethod && !hasPricePending) {
       return t('addPaymentMethod');
     }
-    if (defaultMethod.type === 'cod') {
+    if (isCod) {
       return t('placeOrderCod');
     }
     return t('proceedToCheckout');
@@ -1575,12 +1584,20 @@ export default function Cart() {
           // Use default icon if nudge.icon is invalid or not provided
           const iconToUse = nudge.icon || getDefaultIcon(nudge.type);
           return (
-            <View key={nudge.id} style={[styles.nudge, { backgroundColor: tone.background }]}>
+            <View
+              key={nudge.id}
+              style={[
+                styles.nudge,
+                { backgroundColor: tone.background },
+                nudge.condition_value?.dismissible === false && styles.nudgeFixed,
+              ]}
+            >
               <MaterialCommunityIcons name={iconToUse as any} size={22} color={tone.iconColor} style={styles.nudgeIcon} />
               <View style={styles.nudgeTextContainer}>
                 <Text style={[styles.nudgeTitle, { color: tone.titleColor }]}>{nudge.title}</Text>
                 <Text style={styles.nudgeMessage}>{nudge.message}</Text>
               </View>
+              {nudge.condition_value?.dismissible !== false && (
               <Pressable
                 onPress={() => handleDismissNudge(nudge.nudge_id, nudge.storage_key)}
                 style={styles.nudgeClose}
@@ -1590,6 +1607,7 @@ export default function Cart() {
               >
                 <MaterialCommunityIcons name="close" size={22} color={SF.ink} />
               </Pressable>
+              )}
             </View>
           );
         })}
@@ -1701,7 +1719,7 @@ export default function Cart() {
 
       {/* Bottom bar: how you pay, and the one action with the amount on it */}
       <View style={styles.payBar}>
-        {defaultMethod && (
+        {(defaultMethod || hasPricePending) && (
           <View style={styles.payLine}>
             <MaterialCommunityIcons name={isCod ? 'cash' : 'shield-check-outline'} size={20} color={SF.save} />
             <Text style={styles.payText}>
@@ -1709,15 +1727,18 @@ export default function Cart() {
               <Text style={styles.payMethod}>{methodName}</Text>
               {payWithAfter}
             </Text>
-            <Pressable
-              onPress={openPaymentMethods}
-              hitSlop={{ top: 12, bottom: 12, left: 8, right: 8 }}
-              style={styles.linkButton}
-              accessibilityRole="button"
-              accessibilityLabel={`${t('change')}: ${methodName}`}
-            >
-              <Text style={styles.link}>{t('change')}</Text>
-            </Pressable>
+            {/* Cash only while the cart has unconfirmed prices; the banner says why. */}
+            {!hasPricePending && (
+              <Pressable
+                onPress={openPaymentMethods}
+                hitSlop={{ top: 12, bottom: 12, left: 8, right: 8 }}
+                style={styles.linkButton}
+                accessibilityRole="button"
+                accessibilityLabel={`${t('change')}: ${methodName}`}
+              >
+                <Text style={styles.link}>{t('change')}</Text>
+              </Pressable>
+            )}
           </View>
         )}
         <Pressable
@@ -2027,6 +2048,10 @@ const styles = StyleSheet.create({
     paddingLeft: SPACE.md,
     paddingVertical: SPACE.sm,
     borderRadius: RADIUS.md,
+  },
+  // No close button: keep the text off the right edge.
+  nudgeFixed: {
+    paddingRight: SPACE.md,
   },
   nudgeIcon: {
     marginTop: 4,

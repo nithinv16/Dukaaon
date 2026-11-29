@@ -154,6 +154,11 @@ export interface CartItem {
   variant_details?: string; // e.g., "500ml", "Chocolate"
   seller_name?: string;
   /**
+   * The seller's price is a placeholder (products.price_review_required): the
+   * price is confirmed and paid on delivery, so the order must be cash on delivery.
+   */
+  price_pending?: boolean;
+  /**
    * Set when the price saved with this cart line differs from the product's
    * current price: the old price, for "Price changed ₹A → ₹B". `price` is
    * always the current price.
@@ -412,7 +417,7 @@ export const useCartStore = create<CartStore>((set, get) => ({
       if (productIds.length > 0) {
         const { data: products, error: prodErr } = await supabase
           .from('products')
-          .select('id, name, image_url, unit, min_quantity, price')
+          .select('id, name, image_url, unit, min_quantity, price, price_review_required')
           .in('id', productIds);
         if (prodErr) throw prodErr;
         productMap = new Map(products.map(p => [p.id, p]));
@@ -490,7 +495,8 @@ export const useCartStore = create<CartStore>((set, get) => ({
           variant_id: row.variant_id || undefined,
           variant_sku: row.variant_sku || variant?.sku || undefined,
           variant_details: variantDetails || undefined,
-          seller_name: sellerMap.get(row.seller_id || '') || undefined
+          seller_name: sellerMap.get(row.seller_id || '') || undefined,
+          price_pending: product?.price_review_required === true || undefined,
         };
       });
 

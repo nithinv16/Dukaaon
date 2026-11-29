@@ -58,6 +58,7 @@ const TEXTS = {
   choose: 'Choose',
   choosePaymentMethod: 'Choose payment method',
   choosePaymentHint: 'Cash on delivery or online payment',
+  pricePendingCodOnly: 'Some items have no confirmed price yet. You pay their price on delivery, so this order can only be paid by cash on delivery.',
   placeOrderCod: 'Place order',
   payAmount: 'Pay ₹{amount}',
   payWithApp: 'Pay ₹{amount} with {app}',
@@ -369,6 +370,13 @@ export default function Checkout() {
     try {
       if (!location) {
         setError(t.locationMissing);
+        return;
+      }
+
+      // Placeholder prices are settled at the door: cash on delivery only.
+      // (The cart already switches such orders to cash; this covers any other way in.)
+      if (defaultMethod.type !== 'cod' && items.some((item) => item.price_pending)) {
+        setError(t.pricePendingCodOnly);
         return;
       }
 
