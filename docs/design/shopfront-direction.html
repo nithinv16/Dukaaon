@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dukaaon: Shopfront direction</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;600;700;800&family=Noto+Sans:wght@400;500;600;700&family=Noto+Sans+Devanagari:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --saffron: #F86E12;   /* logo ground */
+    --awning: #C43A00;    /* logo shop/awning, darkened to 5.3:1 for actions */
+    --cream: #FFF0D9;     /* logo "dukaa" lettering */
+    --cream-2: #FBE6C8;
+    --cocoa: #2E211D;     /* logo "On", deepened for headings */
+    --ink: #4E3C38;       /* logo "On" */
+    --ink-2: #6E5A52;     /* secondary text, tinted from cocoa (6.5:1) */
+    --line: #EFE4D8;
+    --save: #1E7A3A;
+    --paper: #FFFFFF;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  ::selection { background: var(--cream-2); color: var(--cocoa); }
+  body { font-family: 'Noto Sans', system-ui, sans-serif; background: #E6E7EA; color: var(--ink); padding: 32px 20px 56px; }
+  .intro { max-width: 1160px; margin: 0 auto 26px; }
+  .intro h1 { font-family: 'Baloo 2'; font-size: 30px; font-weight: 700; color: var(--cocoa); line-height: 1.1; }
+  .intro p { margin-top: 8px; font-size: 16px; line-height: 1.6; max-width: 72ch; color: var(--ink); }
+  .row { display: flex; gap: 34px; justify-content: center; flex-wrap: wrap; max-width: 1200px; margin: 0 auto; }
+  .cap { width: 360px; }
+  .cap h2 { font-family: 'Baloo 2'; font-size: 20px; font-weight: 700; color: var(--cocoa); margin-bottom: 12px; }
+  .cap p { margin-top: 16px; font-size: 14.5px; line-height: 1.55; color: var(--ink); }
+
+  .phone { width: 360px; height: 760px; border-radius: 30px; overflow: hidden; position: relative; background: var(--paper);
+           box-shadow: 0 0 0 9px #1B1512, 0 26px 50px rgba(46,33,29,.32); font-family: 'Noto Sans', 'Noto Sans Devanagari', sans-serif; }
+  .status { height: 26px; display: flex; justify-content: space-between; align-items: center; padding: 0 18px; font-size: 12.5px; font-weight: 600; color: var(--cocoa); }
+  .scroller { position: absolute; inset: 0; overflow: hidden; }
+  svg.i { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+  /* ---------- The awning: the one signature. Header ends in the logo's scalloped edge. ---------- */
+  .shopfront { background: var(--saffron); padding: 0 16px 14px; position: relative; }
+  .shopfront::after { content: ""; position: absolute; left: 0; right: 0; bottom: -13px; height: 14px;
+    background: radial-gradient(circle at 13px 0, var(--saffron) 13px, transparent 13.5px) 0 0 / 26px 14px repeat-x; }
+  .hrow { display: flex; align-items: center; gap: 10px; padding-top: 6px; }
+  .logo { height: 58px; width: auto; margin: -6px 0 -6px -14px; }
+  .cartbtn { margin-left: auto; position: relative; width: 48px; height: 48px; border-radius: 50%; background: var(--paper); color: var(--cocoa);
+             display: grid; place-items: center; box-shadow: 0 3px 8px rgba(120,40,0,.25); }
+  .cartbtn b { position: absolute; top: -2px; right: -2px; min-width: 22px; height: 22px; border-radius: 11px; background: var(--cocoa); color: var(--cream);
+               font-size: 13px; display: grid; place-items: center; padding: 0 5px; border: 2px solid var(--saffron); }
+  .shop { margin-top: 8px; display: flex; align-items: center; gap: 6px; color: var(--cocoa); }
+  .shop .n { font-family: 'Baloo 2'; font-size: 19px; font-weight: 700; line-height: 1.1; }
+  .shop .a { font-size: 14px; font-weight: 500; }
+  .search { margin-top: 12px; height: 54px; border-radius: 16px; background: var(--paper); display: flex; align-items: center; gap: 10px; padding: 0 6px 0 14px;
+            color: var(--ink-2); font-size: 16px; box-shadow: 0 6px 16px rgba(120,40,0,.22); }
+  .search .mic { margin-left: auto; width: 44px; height: 44px; border-radius: 12px; background: var(--cream); color: var(--awning); display: grid; place-items: center; }
+
+  .content { padding: 28px 16px 190px; }
+  h3 { font-family: 'Baloo 2', 'Noto Sans Devanagari'; font-size: 21px; font-weight: 700; color: var(--cocoa); line-height: 1.15; }
+  .sechead { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 10px; }
+  .sechead a { font-size: 15px; font-weight: 600; color: var(--awning); text-decoration: underline; text-underline-offset: 3px; }
+
+  /* Order again: the retailer's real habit. Compact chips, not cards. */
+  .again { display: flex; gap: 8px; overflow: hidden; }
+  .chip { flex: none; display: flex; align-items: center; gap: 10px; min-height: 60px; padding: 8px 8px 8px 12px; border-radius: 16px; background: var(--cream); }
+  .chip .pk { color: var(--awning); display: grid; place-items: center; }
+  .chip .t { font-size: 15px; font-weight: 600; color: var(--cocoa); line-height: 1.2; }
+  .chip .s { font-size: 13.5px; color: var(--ink-2); }
+  .chip .plus { width: 40px; height: 40px; border-radius: 12px; background: var(--paper); border: 1.5px solid var(--awning); color: var(--awning); display: grid; place-items: center; margin-left: 4px; }
+
+  /* Categories: pictograms drawn in the logo's line weight, on cream. */
+  .cats { margin-top: 20px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px 8px; }
+  .cat { text-align: center; }
+  .cat .p { height: 58px; border-radius: 20px; background: var(--cream); color: var(--awning); display: grid; place-items: center; }
+  .cat .p svg { width: 36px; height: 36px; stroke-width: 1.8; }
+  .cat .l { margin-top: 6px; font-size: 13.5px; font-weight: 600; color: var(--cocoa); line-height: 1.25; }
+
+  /* Product tile: no photo needed. The pack size is the picture. */
+  .prods { margin-top: 10px; display: flex; gap: 10px; }
+  .tile { flex: 0 0 156px; }
+  .pack { position: relative; height: 108px; border-radius: 16px; background: var(--cream); color: var(--awning); padding: 10px; overflow: visible; }
+  .pack svg { position: absolute; right: 10px; top: 10px; width: 30px; height: 30px; stroke-width: 1.8; }
+  .pack .qty { position: absolute; left: 12px; top: 12px; font-family: 'Baloo 2'; font-weight: 800; font-size: 30px; line-height: 1; color: var(--awning); }
+  .pack .qty small { display: block; font-size: 16px; font-weight: 700; margin-top: 2px; }
+  .add { position: absolute; right: -2px; bottom: -14px; height: 40px; min-width: 72px; padding: 0 14px; border-radius: 12px; background: var(--paper);
+         border: 2px solid var(--awning); color: var(--awning); font-family: 'Baloo 2'; font-weight: 800; font-size: 17px; display: grid; place-items: center;
+         box-shadow: 0 3px 8px rgba(46,33,29,.14); }
+  .step { position: absolute; right: -2px; bottom: -14px; height: 40px; border-radius: 12px; background: var(--awning); color: #fff; display: flex; align-items: center;
+          font-family: 'Baloo 2'; font-weight: 800; font-size: 17px; box-shadow: 0 3px 8px rgba(46,33,29,.2); }
+  .step span { width: 38px; text-align: center; font-size: 22px; line-height: 40px; }
+  .step em { font-style: normal; min-width: 26px; text-align: center; }
+  .tile .nm { margin-top: 20px; font-size: 15px; font-weight: 600; color: var(--cocoa); line-height: 1.3; }
+  .tile .sl { font-size: 13.5px; color: var(--ink-2); margin-top: 2px; }
+  .tile .pr { margin-top: 4px; font-family: 'Baloo 2'; font-weight: 800; font-size: 21px; color: var(--cocoa); line-height: 1.1; }
+  .tile .pr s { font-family: 'Noto Sans'; font-weight: 500; font-size: 13.5px; color: var(--ink-2); margin-left: 6px; }
+  .tile .off { display: inline-block; margin-top: 2px; font-size: 13px; font-weight: 700; color: var(--save); }
+
+  /* Floating layer: cart pill (solid) above the nav pill (frosted glass). */
+  .cartbar { position: absolute; left: 16px; right: 16px; bottom: 104px; height: 56px; border-radius: 18px; background: var(--cocoa); color: var(--cream);
+             display: flex; align-items: center; padding: 0 8px 0 16px; box-shadow: 0 10px 24px rgba(46,33,29,.35); }
+  .cartbar .q { font-size: 14px; color: #E9D9C6; }
+  .cartbar .v { font-family: 'Baloo 2'; font-size: 19px; font-weight: 800; line-height: 1.05; }
+  .cartbar .go { margin-left: auto; height: 42px; padding: 0 16px; border-radius: 12px; background: var(--saffron); color: var(--cocoa);
+                 font-family: 'Baloo 2'; font-weight: 800; font-size: 17px; display: flex; align-items: center; gap: 4px; }
+  .nav { position: absolute; left: 12px; right: 12px; bottom: 12px; height: 76px; border-radius: 38px; display: flex; align-items: center; padding: 0 6px;
+         background: rgba(255,255,255,.84); backdrop-filter: blur(16px) saturate(170%); -webkit-backdrop-filter: blur(16px) saturate(170%);
+         border: 1px solid rgba(255,255,255,.9); box-shadow: inset 0 1px 0 #fff, 0 10px 26px rgba(46,33,29,.22), 0 1px 3px rgba(46,33,29,.12); }
+  .ni { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: 12.5px; font-weight: 600; color: var(--ink); }
+  .ni.on { color: var(--awning); font-weight: 700; }
+  .ni.on .ib { background: var(--cream); }
+  .ib { width: 46px; height: 30px; border-radius: 15px; display: grid; place-items: center; }
+  .callslot { flex: 1.45; display: flex; flex-direction: column; align-items: center; }
+  .callbtn { width: 62px; height: 62px; margin-top: -40px; border-radius: 50%; background: var(--saffron); color: var(--cocoa); display: grid; place-items: center;
+             box-shadow: 0 0 0 5px #fff, 0 10px 20px rgba(196,58,0,.38); }
+  .callbtn svg { width: 28px; height: 28px; stroke-width: 2.2; }
+  .callslot span { margin-top: 5px; white-space: nowrap; font-size: 12.5px; font-weight: 700; color: var(--cocoa); }
+
+  /* ---------- Category screen ---------- */
+  .catbar { background: var(--saffron); padding: 0 8px 12px 4px; position: relative; display: flex; align-items: center; gap: 4px; color: var(--cocoa); }
+  .catbar::after { content: ""; position: absolute; left: 0; right: 0; bottom: -13px; height: 14px;
+    background: radial-gradient(circle at 13px 0, var(--saffron) 13px, transparent 13.5px) 0 0 / 26px 14px repeat-x; }
+  .back { width: 48px; height: 48px; display: grid; place-items: center; }
+  .catbar .tt { font-family: 'Baloo 2', 'Noto Sans Devanagari'; font-size: 21px; font-weight: 700; line-height: 1.1; }
+  .catbar .st { font-size: 14px; font-weight: 500; }
+  .catbar .sb { margin-left: auto; width: 48px; height: 48px; border-radius: 50%; background: var(--paper); display: grid; place-items: center; }
+  .split { display: flex; position: absolute; top: 102px; bottom: 0; left: 0; right: 0; }
+  .rail { width: 84px; flex: none; border-right: 1px solid var(--line); padding-top: 18px; }
+  .rl { position: relative; text-align: center; padding: 8px 4px 10px; font-size: 13px; font-weight: 600; color: var(--ink); line-height: 1.25; }
+  .rl .p { width: 52px; height: 52px; margin: 0 auto 5px; border-radius: 16px; background: #F7F1EA; color: var(--ink); display: grid; place-items: center; }
+  .rl.on { color: var(--awning); }
+  .rl.on .p { background: var(--cream); color: var(--awning); }
+  .rl.on::after { content: ""; position: absolute; right: -1px; top: 14px; bottom: 14px; width: 4px; border-radius: 4px 0 0 4px; background: var(--awning); }
+  .grid { flex: 1; padding: 20px 12px 200px; display: grid; grid-template-columns: 1fr 1fr; gap: 26px 12px; align-content: start; }
+  .grid .tile { flex: none; }
+  .grid .pack { height: 104px; }
+  .grid .pack .qty { font-size: 27px; }
+  .grid .tile .nm { font-size: 14.5px; }
+  .grid .tile .pr { font-size: 19px; }
+
+  /* ---------- Cart screen ---------- */
+  .plain { padding: 0 8px 0 4px; height: 60px; display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--line); }
+  .plain .tt { font-family: 'Baloo 2'; font-size: 21px; font-weight: 700; color: var(--cocoa); }
+  .deliver { margin: 14px 16px 0; display: flex; gap: 12px; align-items: flex-start; }
+  .deliver .pin { width: 40px; height: 40px; border-radius: 12px; background: var(--cream); color: var(--awning); display: grid; place-items: center; flex: none; }
+  .deliver .h { font-size: 14px; color: var(--ink-2); }
+  .deliver .n { font-size: 16px; font-weight: 600; color: var(--cocoa); line-height: 1.35; }
+  .deliver a { margin-left: auto; font-size: 15px; font-weight: 600; color: var(--awning); text-decoration: underline; text-underline-offset: 3px; padding-top: 10px; }
+  .seller { margin: 18px 16px 0; border-top: 6px solid #F7F1EA; padding-top: 14px; }
+  .shead { display: flex; align-items: center; gap: 10px; }
+  .shead .nm { font-family: 'Baloo 2'; font-size: 18px; font-weight: 700; color: var(--cocoa); line-height: 1.1; }
+  .shead .d { font-size: 13.5px; color: var(--ink-2); }
+  .shead .call { margin-left: auto; height: 40px; padding: 0 12px; border-radius: 12px; border: 1.5px solid var(--line); color: var(--cocoa); font-weight: 600; font-size: 14.5px; display: flex; align-items: center; gap: 6px; }
+  .line { display: flex; align-items: center; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+  .line .pk { width: 52px; height: 52px; border-radius: 12px; background: var(--cream); color: var(--awning); display: grid; place-items: center; font-family: 'Baloo 2'; font-weight: 800; font-size: 15px; line-height: 1; flex: none; text-align: center; }
+  .line .t { font-size: 15px; font-weight: 600; color: var(--cocoa); line-height: 1.3; }
+  .line .u { font-size: 13.5px; color: var(--ink-2); }
+  .line .amt { font-family: 'Baloo 2'; font-weight: 800; font-size: 18px; color: var(--cocoa); }
+  .stepper { margin-left: auto; display: flex; align-items: center; border: 1.5px solid var(--awning); border-radius: 12px; height: 42px; color: var(--awning); flex: none; }
+  .stepper span { width: 38px; text-align: center; font-size: 22px; font-weight: 700; }
+  .stepper em { font-style: normal; font-weight: 800; font-size: 17px; min-width: 22px; text-align: center; color: var(--cocoa); }
+  .sub { display: flex; justify-content: space-between; padding: 10px 0 0; font-size: 15px; color: var(--ink); }
+  .sub b { font-family: 'Baloo 2'; font-size: 17px; color: var(--cocoa); }
+  .bill { margin: 18px 16px 0; border-top: 6px solid #F7F1EA; padding-top: 12px; }
+  .bill .r { display: flex; justify-content: space-between; padding: 5px 0; font-size: 15.5px; color: var(--ink); }
+  .bill .r.t { margin-top: 6px; padding-top: 10px; border-top: 1px dashed #D9C9B8; font-family: 'Baloo 2'; font-size: 22px; font-weight: 800; color: var(--cocoa); }
+  .pay { position: absolute; left: 0; right: 0; bottom: 0; background: var(--paper); padding: 12px 16px 16px; box-shadow: 0 -6px 18px rgba(46,33,29,.1); }
+  .pay .m { display: flex; align-items: center; gap: 8px; font-size: 14.5px; color: var(--ink); margin-bottom: 10px; }
+  .pay .m b { color: var(--cocoa); }
+  .pay .m a { margin-left: auto; font-weight: 600; color: var(--awning); text-decoration: underline; text-underline-offset: 3px; }
+  .pay .btn { height: 58px; border-radius: 16px; background: var(--awning); color: #fff; display: flex; align-items: center; justify-content: space-between; padding: 0 18px;
+              font-family: 'Baloo 2'; font-weight: 800; font-size: 19px; box-shadow: 0 6px 14px rgba(196,58,0,.3); }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <!-- One stroke family for every icon and pictogram (2px, round caps). -->
+    <symbol id="home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h5v-5h4v5h5V9.5"/></symbol>
+    <symbol id="share" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m8.2 10.8 7.6-3.6M8.2 13.2l7.6 3.6"/></symbol>
+    <symbol id="phone" viewBox="0 0 24 24"><path d="M5 3h3.5l1.8 4.5-2.3 1.4a11 11 0 0 0 7.1 7.1l1.4-2.3L21 15.5V19a2 2 0 0 1-2 2A16 16 0 0 1 3 5a2 2 0 0 1 2-2Z"/></symbol>
+    <symbol id="rupee" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M9 9h6M9 11.5h6M10 9c2.5 0 3 2.5 0 2.5L14 15"/></symbol>
+    <symbol id="user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
+    <symbol id="cart" viewBox="0 0 24 24"><path d="M3 4h2.5l2.2 11h10.6L20.5 7H7"/><circle cx="9.5" cy="19.5" r="1.5"/><circle cx="17" cy="19.5" r="1.5"/></symbol>
+    <symbol id="pin" viewBox="0 0 24 24"><path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21Z"/><circle cx="12" cy="9.5" r="2.5"/></symbol>
+    <symbol id="back" viewBox="0 0 24 24"><path d="M15 5 8 12l7 7"/></symbol>
+    <symbol id="chev" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <!-- Category pictograms -->
+    <symbol id="sack" viewBox="0 0 40 40"><path d="M14 8c2 2 10 2 12 0l-2 5c4 3 7 8 7 13 0 6-5 8-11 8s-11-2-11-8c0-5 3-10 7-13Z"/><path d="M15 13h10"/><path d="M15 25h10M17 29h6"/></symbol>
+    <symbol id="grain" viewBox="0 0 40 40"><path d="M20 34V12"/><path d="M20 14c-4-1-6-4-6-7 4 0 6 3 6 7Zm0 0c4-1 6-4 6-7-4 0-6 3-6 7Z"/><path d="M20 22c-4-1-6-4-6-7 4 0 6 3 6 7Zm0 0c4-1 6-4 6-7-4 0-6 3-6 7Z"/><path d="M20 30c-4-1-6-4-6-7 4 0 6 3 6 7Zm0 0c4-1 6-4 6-7-4 0-6 3-6 7Z"/></symbol>
+    <symbol id="bowl" viewBox="0 0 40 40"><path d="M6 19h28c0 8-6 13-14 13S6 27 6 19Z"/><path d="M11 19c1-4 5-6 9-6s8 2 9 6"/><circle cx="16" cy="16" r="1.2"/><circle cx="21" cy="15" r="1.2"/><circle cx="25" cy="17" r="1.2"/></symbol>
+    <symbol id="oil" viewBox="0 0 40 40"><path d="M16 5h8v5l4 5v17a3 3 0 0 1-3 3H15a3 3 0 0 1-3-3V15l4-5Z"/><path d="M12 20h16"/><path d="M20 24c-2 3-2 5 0 6 2-1 2-3 0-6Z"/></symbol>
+    <symbol id="packet" viewBox="0 0 40 40"><path d="M11 6h18l-2 4 2 4v18l-2 3H13l-2-3V14l2-4Z"/><path d="M11 14h18M15 21h10M15 26h6"/></symbol>
+    <symbol id="cup" viewBox="0 0 40 40"><path d="M8 15h20v8a10 10 0 0 1-20 0Z"/><path d="M28 17h3a4 4 0 0 1 0 8h-4"/><path d="M14 6c-1 2 1 3 0 5M20 6c-1 2 1 3 0 5"/></symbol>
+    <symbol id="soap" viewBox="0 0 40 40"><rect x="7" y="16" width="26" height="15" rx="6"/><circle cx="14" cy="10" r="3"/><circle cx="22" cy="8" r="2"/><circle cx="27" cy="12" r="2.5"/></symbol>
+    <symbol id="all" viewBox="0 0 40 40"><rect x="8" y="8" width="10" height="10" rx="3"/><rect x="22" y="8" width="10" height="10" rx="3"/><rect x="8" y="22" width="10" height="10" rx="3"/><rect x="22" y="22" width="10" height="10" rx="3"/></symbol>
+  </defs>
+</svg>
+
+<div class="intro">
+  <h1>Shopfront: the old Dukaaon, made calmer and quicker</h1>
+  <p>Everything here comes from your own logo: its saffron, the red-orange of the shop, the cream lettering and the cocoa "On". The one memorable touch is the logo's scalloped awning, which hangs off the top of every screen like a shopfront. The rest stays quiet white so prices are easy to read. Glass is used only on the floating bottom bar. No product photo is needed: each tile shows the pack size large, which is what a retailer looks for first.</p>
+</div>
+
+<div class="row">
+
+<!-- ============ HOME ============ -->
+<section class="cap">
+  <h2>Home</h2>
+  <div class="phone">
+    <div class="scroller">
+      <div class="shopfront">
+        <div class="status" style="padding:0 2px"><span>9:41</span><span>4G 72%</span></div>
+        <div class="hrow">
+          <img class="logo" src="../../assets/images/logo.png" alt="dukaaOn">
+          <div class="cartbtn" aria-label="Cart, 3 items"><svg class="i"><use href="#cart"/></svg><b>3</b></div>
+        </div>
+        <div class="shop"><svg class="i" style="width:20px;height:20px"><use href="#pin"/></svg><div><div class="n">Sharma Kirana</div><div class="a">Sector 12, Noida</div></div></div>
+        <div class="search"><svg class="i"><use href="#search"/></svg>Search atta, chawal, oil<div class="mic" aria-label="Speak"><svg class="i"><use href="#mic"/></svg></div></div>
+      </div>
+
+      <div class="content">
+        <div class="sechead"><h3>Order again</h3><a>See all</a></div>
+        <div class="again">
+          <div class="chip"><div class="pk"><svg class="i" viewBox="0 0 40 40" style="width:30px;height:30px"><use href="#sack"/></svg></div><div><div class="t">Atta 10 kg</div><div class="s">₹455</div></div><div class="plus"><svg class="i" viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg></div></div>
+          <div class="chip"><div class="pk"><svg class="i" viewBox="0 0 40 40" style="width:30px;height:30px"><use href="#oil"/></svg></div><div><div class="t">Mustard oil 1 L</div><div class="s">₹168</div></div><div class="plus"><svg class="i" viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg></div></div>
+        </div>
+
+        <div class="cats">
+          <div class="cat"><div class="p"><svg class="i" viewBox="0 0 40 40"><use href="#sack"/></svg></div><div class="l">Atta &amp; Flour</div></div>
+          <div class="cat"><div class="p"><svg class="i" viewBox="0 0 40 40"><use href="#grain"/></svg></div><div class="l">Rice &amp; Grains</div></div>
+          <div class="cat"><div class="p"><svg class="i" viewBox="0 0 40 40"><use href="#bowl"/></svg></div><div class="l">Dal &amp; Pulses</div></div>
+          <div class="cat"><div class="p"><svg class="i" viewBox="0 0 40 40"><use href="#oil"/></svg></div><div class="l">Oil &amp; Ghee</div></div>
+          <div class="cat"><div class="p"><svg class="i" viewBox="0 0 40 40"><use href="#packet"/></svg></div><div class="l">Snacks</div></div>
+          <div class="cat"><div class="p"><svg class="i" viewBox="0 0 40 40"><use href="#cup"/></svg></div><div class="l">Tea &amp; Drinks</div></div>
+          <div class="cat"><div class="p"><svg class="i" viewBox="0 0 40 40"><use href="#soap"/></svg></div><div class="l">Soap &amp; Care</div></div>
+          <div class="cat"><div class="p"><svg class="i" viewBox="0 0 40 40"><use href="#all"/></svg></div><div class="l">All</div></div>
+        </div>
+
+        <div class="sechead" style="margin-top:22px"><h3>From sellers near you</h3><a>See all</a></div>
+        <div class="prods">
+          <div class="tile"><div class="pack"><svg class="i" viewBox="0 0 40 40"><use href="#sack"/></svg><div class="qty">10<small>kg</small></div><div class="add">Add</div></div>
+            <div class="nm">Aashirvaad Atta</div><div class="sl">Gupta Traders, 1.2 km</div><div class="pr">₹455<s>₹520</s></div><div class="off">Save ₹65</div></div>
+          <div class="tile"><div class="pack"><svg class="i" viewBox="0 0 40 40"><use href="#bowl"/></svg><div class="qty">1<small>kg</small></div><div class="step"><span>−</span><em>2</em><span>+</span></div></div>
+            <div class="nm">Toor Dal</div><div class="sl">Min. 5 kg</div><div class="pr">₹148<s>₹170</s></div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="cartbar"><div><div class="q">3 items in cart</div><div class="v">₹1,240</div></div><div class="go">View cart<svg class="i" style="width:20px;height:20px"><use href="#chev"/></svg></div></div>
+    <nav class="nav">
+      <div class="ni on"><div class="ib"><svg class="i"><use href="#home"/></svg></div>Home</div>
+      <div class="ni"><div class="ib"><svg class="i"><use href="#share"/></svg></div>Stock</div>
+      <div class="callslot"><div class="callbtn"><svg class="i"><use href="#phone"/></svg></div><span>Call to Order</span></div>
+      <div class="ni"><div class="ib"><svg class="i"><use href="#rupee"/></svg></div>Loans</div>
+      <div class="ni"><div class="ib"><svg class="i"><use href="#user"/></svg></div>Profile</div>
+    </nav>
+  </div>
+  <p>Order again comes first because restocking the same items is the main job. The category grid follows, then nearby products. The cart total floats just above the bar, like Instamart's, so the running total is always in view.</p>
+</section>
+
+<!-- ============ CATEGORY (Hindi) ============ -->
+<section class="cap">
+  <h2>Category, in Hindi</h2>
+  <div class="phone">
+    <div class="scroller">
+      <div class="catbar">
+        <div style="position:absolute;left:18px;right:18px;top:0"><div class="status" style="padding:0"><span>9:41</span><span>4G 72%</span></div></div>
+        <div style="height:26px"></div>
+      </div>
+      <div class="catbar" style="padding-top:0;margin-top:-1px">
+        <div class="back" aria-label="वापस"><svg class="i"><use href="#back"/></svg></div>
+        <div><div class="tt">आटा और मैदा</div><div class="st">48 सामान, 10 किमी के अंदर</div></div>
+        <div class="sb" aria-label="खोजें"><svg class="i"><use href="#search"/></svg></div>
+      </div>
+      <div class="split">
+        <div class="rail">
+          <div class="rl on"><div class="p"><svg class="i" viewBox="0 0 40 40" style="width:30px;height:30px"><use href="#sack"/></svg></div>आटा</div>
+          <div class="rl"><div class="p"><svg class="i" viewBox="0 0 40 40" style="width:30px;height:30px"><use href="#packet"/></svg></div>मैदा</div>
+          <div class="rl"><div class="p"><svg class="i" viewBox="0 0 40 40" style="width:30px;height:30px"><use href="#bowl"/></svg></div>सूजी, रवा</div>
+          <div class="rl"><div class="p"><svg class="i" viewBox="0 0 40 40" style="width:30px;height:30px"><use href="#grain"/></svg></div>बेसन</div>
+          <div class="rl"><div class="p"><svg class="i" viewBox="0 0 40 40" style="width:30px;height:30px"><use href="#grain"/></svg></div>पोहा</div>
+        </div>
+        <div class="grid">
+          <div class="tile"><div class="pack"><svg class="i" viewBox="0 0 40 40"><use href="#sack"/></svg><div class="qty">10<small>किलो</small></div><div class="add">जोड़ें</div></div>
+            <div class="nm">आशीर्वाद आटा</div><div class="sl">गुप्ता ट्रेडर्स, 1.2 किमी</div><div class="pr">₹455<s>₹520</s></div></div>
+          <div class="tile"><div class="pack"><svg class="i" viewBox="0 0 40 40"><use href="#sack"/></svg><div class="qty">25<small>किलो</small></div><div class="step"><span>−</span><em>1</em><span>+</span></div></div>
+            <div class="nm">चक्की आटा, बोरी</div><div class="sl">अग्रवाल स्टोर्स, 2.4 किमी</div><div class="pr">₹980</div></div>
+          <div class="tile"><div class="pack"><svg class="i" viewBox="0 0 40 40"><use href="#sack"/></svg><div class="qty">5<small>किलो</small></div><div class="add">जोड़ें</div></div>
+            <div class="nm">पिल्सबरी आटा</div><div class="sl">कम से कम 4</div><div class="pr">₹238<s>₹265</s></div></div>
+          <div class="tile"><div class="pack"><svg class="i" viewBox="0 0 40 40"><use href="#sack"/></svg><div class="qty">1<small>किलो</small></div><div class="add">जोड़ें</div></div>
+            <div class="nm">मल्टीग्रेन आटा</div><div class="sl">गुप्ता ट्रेडर्स, 1.2 किमी</div><div class="pr">₹62</div></div>
+        </div>
+      </div>
+    </div>
+    <div class="cartbar"><div><div class="q">3 सामान कार्ट में</div><div class="v">₹1,240</div></div><div class="go">कार्ट देखें<svg class="i" style="width:20px;height:20px"><use href="#chev"/></svg></div></div>
+    <nav class="nav">
+      <div class="ni on"><div class="ib"><svg class="i"><use href="#home"/></svg></div>होम</div>
+      <div class="ni"><div class="ib"><svg class="i"><use href="#share"/></svg></div>स्टॉक</div>
+      <div class="callslot"><div class="callbtn"><svg class="i"><use href="#phone"/></svg></div><span>कॉल करें</span></div>
+      <div class="ni"><div class="ib"><svg class="i"><use href="#rupee"/></svg></div>लोन</div>
+      <div class="ni"><div class="ib"><svg class="i"><use href="#user"/></svg></div>प्रोफ़ाइल</div>
+    </nav>
+  </div>
+  <p>The side list of sub-categories is the pattern Zepto and Instamart use, and the app already has one. In Hindi the taller letters still fit, and the awning carries over from Home.</p>
+</section>
+
+<!-- ============ CART ============ -->
+<section class="cap">
+  <h2>Cart</h2>
+  <div class="phone">
+    <div class="scroller">
+      <div class="status"><span>9:41</span><span>4G 72%</span></div>
+      <div class="plain"><div class="back"><svg class="i"><use href="#back"/></svg></div><div class="tt">Your cart</div></div>
+      <div class="deliver"><div class="pin"><svg class="i"><use href="#pin"/></svg></div><div><div class="h">Deliver to</div><div class="n">Sharma Kirana, Shop 14, Sector 12 Market, Noida</div></div><a>Change</a></div>
+
+      <div class="seller">
+        <div class="shead"><div><div class="nm">Gupta Traders</div><div class="d">1.2 km away</div></div><div class="call"><svg class="i" style="width:18px;height:18px"><use href="#phone"/></svg>Call</div></div>
+        <div class="line"><div class="pk">10<br>kg</div><div><div class="t">Aashirvaad Atta</div><div class="u">₹455 each</div></div><div class="stepper"><span>−</span><em>2</em><span>+</span></div></div>
+        <div class="line"><div class="pk">1<br>kg</div><div><div class="t">Toor Dal</div><div class="u">₹148 each</div></div><div class="stepper"><span>−</span><em>2</em><span>+</span></div></div>
+        <div class="sub"><span>Gupta Traders total</span><b>₹1,206</b></div>
+      </div>
+
+      <div class="bill">
+        <div class="r"><span>Items</span><span>₹1,206</span></div>
+        <div class="r"><span>Delivery fee</span><span>₹34</span></div>
+        <div class="r t"><span>To pay</span><span>₹1,240</span></div>
+      </div>
+    </div>
+    <div class="pay">
+      <div class="m"><svg class="i" style="width:20px;height:20px;color:#1E7A3A"><use href="#rupee"/></svg>Pay with <b>Cash on delivery</b><a>Change</a></div>
+      <div class="btn"><span>Place order</span><span>₹1,240</span></div>
+    </div>
+  </div>
+  <p>Items are grouped under each seller, with that seller's total and a Call button. The amount to pay is the largest number on the screen and appears again on the button, so the retailer always sees what they are confirming.</p>
+</section>
+
+</div>
+</body>
+</html>

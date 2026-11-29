@@ -2,10 +2,94 @@ import RazorpayCheckout from 'react-native-razorpay';
 import { razorpayConfig } from '../../config/razorpay';
 import { supabaseConfig } from '../../config/secrets';
 import { PaymentMethodType } from '../../types/payment';
+import { translateNow, userFacingErrorEnglish } from '../../utils/userFacingError';
+import { supabase } from '../../services/supabase/supabase';
+
+/**
+ * Plain English messages shown to buyers. Each has a bundled translation in
+ * constants/translations/purchase.ts.
+ *
+ * "No money was taken" is only said where it is true: before the Razorpay sheet
+ * opened, or when Razorpay itself reports the payment failed or was cancelled.
+ * When the outcome is unknown the buyer is told not to pay again.
+ */
+export const PAYMENT_NOT_TAKEN_MESSAGE =
+  "Payment didn't go through. No money was taken. Try again or choose Cash on Delivery.";
+export const PAYMENT_CANCELLED_MESSAGE =
+  'Payment cancelled. No money was taken. You can try again or choose Cash on Delivery.';
+export const PAYMENT_UNKNOWN_MESSAGE = "We are checking your payment. Don't pay again.";
+export const PAYMENT_TOTAL_CHANGED_MESSAGE =
+  'The order total changed. Please go back to your cart and check it. No money was taken.';
+export const PAYMENT_ALREADY_PAID_MESSAGE = 'This order is already paid.';
+export const PAYMENT_ORDER_EXPIRED_MESSAGE =
+  'This payment timed out. No money was taken. Tap Pay to start again.';
+
+/**
+ * - not_started: the Razorpay sheet never opened. No money was taken.
+ * - cancelled: Razorpay reports the buyer cancelled. No money was taken.
+ * - failed: Razorpay reports the payment failed. No money was taken.
+ * - unknown: the sheet opened and we did not get a clear answer. Do not pay again.
+ * - already_paid: the server says this order is already paid.
+ * - order_missing: the server no longer has the order (expired). Start again.
+ */
+export type PaymentFailureKind =
+  | 'not_started'
+  | 'cancelled'
+  | 'failed'
+  | 'unknown'
+  | 'already_paid'
+  | 'order_missing';
+
+const MESSAGE_FOR_KIND: Record<PaymentFailureKind, string> = {
+  not_started: PAYMENT_NOT_TAKEN_MESSAGE,
+  cancelled: PAYMENT_CANCELLED_MESSAGE,
+  failed: PAYMENT_NOT_TAKEN_MESSAGE,
+  unknown: PAYMENT_UNKNOWN_MESSAGE,
+  already_paid: PAYMENT_ALREADY_PAID_MESSAGE,
+  order_missing: PAYMENT_ORDER_EXPIRED_MESSAGE,
+};
+
+/**
+ * Error thrown by this service. `message` is plain English for the buyer
+ * (never technical); `userMessage` is the same text translated. Technical
+ * details are logged, not attached.
+ */
+export class PaymentFlowError extends Error {
+  readonly kind: PaymentFailureKind;
+  readonly userMessage: string;
+  readonly code?: string;
+
+  constructor(kind: PaymentFailureKind, englishMessage?: string, code?: string) {
+    const english = englishMessage || MESSAGE_FOR_KIND[kind];
+    super(english);
+    this.name = 'PaymentFlowError';
+    this.kind = kind;
+    this.code = code;
+    this.userMessage = translateNow(english);
+  }
+}
+
+export function isPaymentFlowError(error: unknown): error is PaymentFlowError {
+  return !!error && (error as any).name === 'PaymentFlowError' && typeof (error as any).kind === 'string';
+}
+
+/** A "no money taken" error for failures before the sheet opens (offline/timeout get their own wording). */
+function notStarted(cause: unknown, code?: string): PaymentFlowError {
+  return new PaymentFlowError('not_started', userFacingErrorEnglish(cause, PAYMENT_NOT_TAKEN_MESSAGE), code);
+}
 
 export interface RazorpayPaymentOptions {
+  /**
+   * The total shown to the buyer, in rupees. This does NOT authorize the
+   * charge — the server computes the payable amount from the order row. It is
+   * passed only so a disagreement with the server can be caught before the
+   * sheet opens, rather than the buyer being charged something they never saw.
+   */
   amount: number;
-  orderId: string;
+  /** Internal `orders.id` — single-seller. Exactly one id is required. */
+  orderId?: string;
+  /** Internal `master_orders.id` — multi-seller. */
+  masterOrderId?: string;
   paymentMethod: PaymentMethodType;
   userDetails: {
     name: string;
@@ -41,6 +125,16 @@ export interface RazorpayOrderResponse {
   created_at: number;
 }
 
+/**
+ * What the server decided this order costs. The amount is authoritative: it is
+ * derived from the order row in the database, not from anything the app sent.
+ */
+export interface ServerPaymentOrder {
+  razorpayOrderId: string;
+  amountInPaise: number;
+  currency: string;
+}
+
 class RazorpayServiceClass {
   private readonly keyId: string;
   private readonly merchantName: string;
@@ -74,33 +168,51 @@ class RazorpayServiceClass {
   }
 
   /**
-   * Create Razorpay order via Supabase Edge Function
-   * This is required before opening Razorpay checkout
+   * Ask the server to create (or reuse) the Razorpay order for an internal
+   * order, and to tell us what that order costs.
+   *
+   * The app deliberately sends no amount and no receipt. The payable amount is
+   * computed in the database from the order row and bound to the returned
+   * Razorpay order id, so the app cannot influence what is charged and a
+   * captured payment cannot later be applied to a different order.
    */
   async createRazorpayOrder(
-    amount: number,
-    receipt: string,
+    target: { orderId?: string; masterOrderId?: string },
     notes?: Record<string, string>
-  ): Promise<string> {
+  ): Promise<ServerPaymentOrder> {
+    const { orderId, masterOrderId } = target;
+
+    if (!orderId && !masterOrderId) {
+      console.error('[RazorpayService] Cannot start a payment without an order.');
+      throw new PaymentFlowError('not_started', undefined, 'NO_ORDER');
+    }
+    if (orderId && masterOrderId) {
+      console.error('[RazorpayService] Provide either an order id or a master order id, not both.');
+      throw new PaymentFlowError('not_started', undefined, 'BOTH_ORDER_IDS');
+    }
+
     try {
       // Import supabase client dynamically to avoid circular dependencies
-      const { supabase } = await import('../../services/supabase/supabase');
+      // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
       
       // Get current session for authentication
       const { data: { session }, error: sessionError } = await supabase.auth.getSession();
       
       if (sessionError || !session) {
-        throw new Error('User not authenticated. Please log in again.');
+        console.error('[RazorpayService] No session for payment:', sessionError);
+        throw new PaymentFlowError(
+          'not_started',
+          'Please log in again to pay. No money was taken.',
+          'NO_SESSION'
+        );
       }
 
-      console.log('[RazorpayService] Creating Razorpay order via Edge Function...');
+      console.log('[RazorpayService] Requesting Razorpay order from Edge Function...');
 
       // Call Supabase Edge Function to create Razorpay order
       const { data, error } = await supabase.functions.invoke('razorpay-function', {
         body: {
-          amount,
-          currency: 'INR',
-          receipt,
+          ...(orderId ? { order_id: orderId } : { master_order_id: masterOrderId }),
           notes,
         },
       });
@@ -116,46 +228,73 @@ class RazorpayServiceClass {
           response: (error as any).response,
         });
         
-        // Try to extract more details from the error
-        let errorMessage = 'Failed to create Razorpay order';
-        if (error.message) {
-          errorMessage = error.message;
-        } else if (error.context?.message) {
-          errorMessage = error.context.message;
-        } else if ((error as any).response) {
-          try {
-            const errorBody = typeof (error as any).response === 'string' 
-              ? JSON.parse((error as any).response)
-              : (error as any).response;
-            errorMessage = errorBody.error || errorBody.message || errorMessage;
-          } catch {
-            // Ignore parse errors
+        // Read the function's JSON body (code / message) for classification.
+        // Technical details are logged only; the buyer sees plain text.
+        let errorBody: any = null;
+        try {
+          const ctx: any = (error as any).context;
+          if (ctx && typeof ctx.json === 'function') {
+            errorBody = await (typeof ctx.clone === 'function' ? ctx.clone() : ctx).json();
           }
+        } catch {
+          // Body not JSON or already read.
         }
-        
-        // Check if it's a 404 (function not deployed) or 500 (function error)
-        const statusCode = error.status || (error as any).statusCode;
-        if (statusCode === 404) {
-          throw new Error('Edge Function not found. Please deploy the razorpay-function.');
-        } else if (statusCode === 401 || statusCode === 403) {
-          throw new Error('Authentication failed. Please log in again.');
-        } else if (statusCode === 500) {
-          throw new Error('Edge Function error. Please check Razorpay credentials in Supabase secrets.');
+        const statusCode = (error as any).context?.status || (error as any).status || (error as any).statusCode;
+        const detail = String(errorBody?.message || errorBody?.error || '').toLowerCase();
+        console.error('[RazorpayService] Payment could not start:', {
+          statusCode,
+          code: errorBody?.code,
+          detail,
+        });
+
+        // create_payment_intent refuses an order that is already paid.
+        if (detail.includes('already paid')) {
+          throw new PaymentFlowError('already_paid', undefined, 'ALREADY_PAID');
         }
-        
-        throw new Error(`${errorMessage}. Status: ${statusCode || 'unknown'}`);
+        // The order no longer exists (e.g. removed as abandoned). Only trust
+        // this when the function itself answered, not a gateway 404.
+        if (errorBody?.code === 'PAYMENT_INTENT_FAILED' && statusCode === 404) {
+          throw new PaymentFlowError('order_missing', undefined, 'ORDER_MISSING');
+        }
+        if (statusCode === 401) {
+          throw new PaymentFlowError(
+            'not_started',
+            'Please log in again to pay. No money was taken.',
+            'UNAUTHORIZED'
+          );
+        }
+        // Network failures reaching the function get the no-internet wording.
+        throw notStarted(error, `HTTP_${statusCode || 'unknown'}`);
       }
 
       if (!data || !data.order_id) {
-        console.error('[RazorpayService] Invalid response:', data);
-        throw new Error('Invalid response from order creation API. The Edge Function may not be deployed or configured correctly.');
+        console.error('[RazorpayService] Invalid response from razorpay-function:', data);
+        throw new PaymentFlowError('not_started', undefined, 'INVALID_RESPONSE');
       }
 
-      console.log('[RazorpayService] Razorpay order created successfully:', data.order_id);
-      return data.order_id;
+      const amountInPaise = Number(data.amount);
+      if (!Number.isFinite(amountInPaise) || amountInPaise <= 0) {
+        // Without a server amount there is nothing safe to charge: falling back
+        // to a client figure is the exact hole this flow closes.
+        console.error('[RazorpayService] Server did not return a payable amount:', data);
+        throw new PaymentFlowError('not_started', undefined, 'NO_AMOUNT');
+      }
+
+      console.log('[RazorpayService] Razorpay order ready:', {
+        razorpayOrderId: data.order_id,
+        amountInPaise,
+        reused: data.reused === true,
+      });
+
+      return {
+        razorpayOrderId: data.order_id,
+        amountInPaise,
+        currency: data.currency || 'INR',
+      };
     } catch (error: any) {
       console.error('[RazorpayService] Error in createRazorpayOrder:', error);
-      throw new Error(error.message || 'Failed to create Razorpay order');
+      if (isPaymentFlowError(error)) throw error;
+      throw notStarted(error, 'CREATE_ORDER_FAILED');
     }
   }
 
@@ -164,6 +303,8 @@ class RazorpayServiceClass {
    * This opens the Razorpay checkout UI
    */
   async initializePayment(options: RazorpayPaymentOptions): Promise<RazorpayPaymentResponse> {
+    // Everything that fails before the sheet opens means no money moved.
+    let sheetOpened = false;
     try {
       if (!this.keyId) {
         throw new Error('Razorpay Key ID is not configured');
@@ -183,46 +324,56 @@ class RazorpayServiceClass {
         throw new Error(errorMsg);
       }
 
-      // Convert amount to paise (Razorpay expects amount in smallest currency unit)
-      const amountInPaise = Math.round(options.amount * 100);
+      const internalOrderId = options.orderId;
+      const internalMasterOrderId = options.masterOrderId;
+
+      if (!internalOrderId && !internalMasterOrderId) {
+        throw new Error('Cannot start a payment without an order.');
+      }
+
+      // Used for the description and notes only — never to authorize an amount.
+      const orderReference = (internalOrderId ?? internalMasterOrderId)!;
+
+      // Step 1: the server creates the Razorpay order, binds it to this order,
+      // and tells us what it costs.
+      //
+      // A failure here aborts the payment. Previously the code fell through with
+      // an empty order id "to be helpful", which meant the sheet could open for
+      // a charge that no internal order was bound to. There is no safe way to
+      // continue without the server's answer.
+      const serverOrder = await this.createRazorpayOrder(
+        { orderId: internalOrderId, masterOrderId: internalMasterOrderId },
+        {
+          payment_method: options.paymentMethod,
+          ...options.notes,
+        }
+      );
+
+      const amountInPaise = serverOrder.amountInPaise;
+      const razorpayOrderId = serverOrder.razorpayOrderId;
 
       // Validate amount
       if (amountInPaise < 100) {
         throw new Error('Minimum payment amount is ₹1.00');
       }
 
-      // Step 1: Create Razorpay order via backend (required for production)
-      let razorpayOrderId: string;
-      try {
-        razorpayOrderId = await this.createRazorpayOrder(
-          options.amount,
-          options.orderId.substring(0, 40), // Receipt max 40 chars
-          {
-            order_id: options.orderId,
-            payment_method: options.paymentMethod,
-            ...options.notes,
-          }
-        );
-        console.log('[RazorpayService] Created Razorpay order:', razorpayOrderId);
-      } catch (orderError: any) {
-        console.error('[RazorpayService] Failed to create Razorpay order:', {
-          error: orderError,
-          message: orderError?.message,
-          // Check if it's a deployment issue
-          isDeploymentIssue: orderError?.message?.includes('not found') || 
-                            orderError?.message?.includes('404') ||
-                            orderError?.status === 404,
+      // The buyer must be charged exactly what the screen showed them. A drift
+      // means the cart and the stored order disagree, so stop and let them look
+      // rather than silently charging a different number.
+      const displayedPaise = Math.round(Number(options.amount) * 100);
+      if (
+        Number.isFinite(displayedPaise) &&
+        Math.abs(displayedPaise - amountInPaise) > 1
+      ) {
+        console.error('[RazorpayService] Cart total disagrees with the server order', {
+          displayedPaise,
+          serverPaise: amountInPaise,
         });
-        
-        // If Edge Function is not deployed, show helpful message but continue
-        // The Razorpay SDK can work without order_id, but it's not recommended
-        if (orderError?.message?.includes('not found') || orderError?.status === 404) {
-          console.warn('[RazorpayService] Edge Function not deployed. Continuing without order_id.');
-          console.warn('[RazorpayService] To fix: Deploy the function using: supabase functions deploy razorpay-function');
-        } else {
-          console.warn('[RazorpayService] Continuing without Razorpay order_id - this may cause errors');
-        }
-        razorpayOrderId = '';
+        throw new PaymentFlowError(
+          'not_started',
+          PAYMENT_TOTAL_CHANGED_MESSAGE,
+          'TOTAL_CHANGED'
+        );
       }
 
       // Validate key ID format
@@ -238,7 +389,7 @@ class RazorpayServiceClass {
       // 2. UPI apps are installed on the device
       // 3. User selects UPI as payment method
       const razorpayOptions: any = {
-        description: options.description || `${this.merchantName} - Order ${options.orderId}`,
+        description: options.description || `${this.merchantName} - Order ${orderReference}`,
         currency: 'INR',
         key: this.keyId,
         amount: amountInPaise,
@@ -254,10 +405,12 @@ class RazorpayServiceClass {
         theme: {
           color: '#FF7D00', // Your app's primary color
         },
-        // Use orderId as receipt for tracking (max 40 chars)
-        receipt: options.orderId.substring(0, 40),
+        // The receipt on the Razorpay order is set server-side to the payment
+        // intent id, which is what ties it back to one internal order.
         notes: {
-          order_id: options.orderId,
+          ...(internalOrderId
+            ? { internal_order_id: internalOrderId }
+            : { internal_master_order_id: internalMasterOrderId }),
           payment_method: options.paymentMethod,
           ...options.notes,
         },
@@ -314,7 +467,7 @@ class RazorpayServiceClass {
       console.log('[RazorpayService] Initializing payment with options:', {
         amount: amountInPaise,
         currency: razorpayOptions.currency,
-        orderId: options.orderId,
+        orderId: orderReference,
         razorpayOrderId: razorpayOrderId || 'none',
         paymentMethod: options.paymentMethod,
         keyId: this.keyId.substring(0, 15) + '...', // Log partial key for debugging
@@ -324,6 +477,7 @@ class RazorpayServiceClass {
       // Open Razorpay checkout
       console.log('[RazorpayService] Opening Razorpay checkout...');
       let response;
+      sheetOpened = true;
       try {
         response = await RazorpayCheckout.open(razorpayOptions);
         console.log('[RazorpayService] Payment response received:', {
@@ -349,13 +503,18 @@ class RazorpayServiceClass {
 
       // Check if response is valid
       if (!response || !response.razorpay_payment_id) {
-        throw new Error('Invalid payment response from Razorpay');
+        // The sheet closed "successfully" without a payment id: we cannot tell
+        // whether money moved.
+        console.error('[RazorpayService] Invalid payment response from Razorpay');
+        throw new PaymentFlowError('unknown', undefined, 'NO_PAYMENT_ID');
       }
 
       // Razorpay returns payment details
       return {
         razorpay_payment_id: response.razorpay_payment_id,
-        razorpay_order_id: response.razorpay_order_id || options.orderId,
+        // Fall back to the server-created Razorpay order id, never to the
+        // internal order id: the signature is over the Razorpay order.
+        razorpay_order_id: response.razorpay_order_id || razorpayOrderId,
         razorpay_signature: response.razorpay_signature,
       };
     } catch (error: any) {
@@ -373,66 +532,63 @@ class RazorpayServiceClass {
         errorStringified: JSON.stringify(error, Object.getOwnPropertyNames(error), 2),
       });
       
-      // Parse nested error structure from Razorpay
-      let errorMessage = 'Payment failed. Please try again.';
-      let errorCode = error?.code;
-      
-      // Handle nested error structure (error.error.description)
+      if (isPaymentFlowError(error)) throw error;
+
+      // Anything before the sheet opened (bad key, missing order, server could
+      // not create the Razorpay order) means no money moved.
+      if (!sheetOpened) {
+        throw notStarted(error, 'BEFORE_SHEET');
+      }
+
+      // The sheet opened. Work out what Razorpay told us.
+      let errorCode: any = error?.code;
+      let reason: string | undefined = error?.error?.reason;
+      let description = '';
       if (error?.error) {
-        const nestedError = error.error;
-        errorCode = nestedError.code || errorCode;
-        
-        if (nestedError.description) {
-          errorMessage = nestedError.description;
-        } else if (nestedError.reason) {
-          // Handle specific error reasons
-          switch (nestedError.reason) {
-            case 'payment_cancelled':
-              errorMessage = 'Payment was cancelled. Please try again when ready.';
-              break;
-            case 'payment_failed':
-              errorMessage = 'Payment failed. Please check your payment method and try again.';
-              break;
-            default:
-              errorMessage = nestedError.description || `Payment error: ${nestedError.reason}`;
-          }
-        }
-      } else if (error?.description) {
-        // Try to parse JSON string if description is a JSON string
+        errorCode = error.error.code || errorCode;
+        description = String(error.error.description || '');
+      } else if (typeof error?.description === 'string') {
+        description = error.description;
         try {
-          const parsedDesc = JSON.parse(error.description);
-          if (parsedDesc.error) {
-            errorMessage = parsedDesc.error.description || errorMessage;
-            errorCode = parsedDesc.error.code || errorCode;
+          const parsed = JSON.parse(error.description);
+          if (parsed?.error) {
+            errorCode = parsed.error.code || errorCode;
+            reason = parsed.error.reason || reason;
+            description = String(parsed.error.description || description);
           }
         } catch {
-          // If not JSON, use description as is
-          errorMessage = error.description;
+          // Plain-text description.
         }
       }
-      
-      // Handle specific Razorpay error codes
-      if (errorCode === 'NETWORK_ERROR' || error?.code === 'NETWORK_ERROR') {
-        throw new Error('Network error. Please check your internet connection.');
-      } else if (errorCode === 'BAD_REQUEST_ERROR' || error?.code === 'BAD_REQUEST_ERROR') {
-        // For payment cancellation, show user-friendly message
-        if (error?.error?.reason === 'payment_cancelled' || error?.error?.step === 'payment_authentication') {
-          throw new Error('Payment was cancelled or timed out. Please try again.');
-        }
-        throw new Error(errorMessage);
-      } else if (errorCode === 'SERVER_ERROR' || error?.code === 'SERVER_ERROR') {
-        throw new Error('Payment server error. Please try again later.');
-      } else if (errorCode === 'AUTHORIZATION_ERROR' || error?.code === 'AUTHORIZATION_ERROR') {
-        throw new Error('Payment authorization failed. Please verify your Razorpay Key ID is correct.');
-      } else if (error?.message) {
-        // Check for common error messages
-        if (error.message.includes('key') || error.message.includes('Key')) {
-          throw new Error('Invalid Razorpay Key ID. Please check your configuration.');
-        }
-        throw new Error(error.message);
-      } else {
-        throw new Error(errorMessage);
+      const lowerDescription = description.toLowerCase();
+
+      // "Post payment parsing error" (SDK numeric code 0 with no usable reason):
+      // the SDK could not read the callback after the payment step, commonly a
+      // UPI intent that came back malformed. The payment status is UNKNOWN, so
+      // the buyer must not be invited to pay again.
+      if (lowerDescription.includes('post payment parsing error')) {
+        throw new PaymentFlowError('unknown', undefined, 'POST_PAYMENT_PARSING');
       }
+      // Razorpay explicitly reports a cancel.
+      if (
+        reason === 'payment_cancelled' ||
+        errorCode === 'PAYMENT_CANCELLED' ||
+        lowerDescription.includes('cancelled by user') ||
+        lowerDescription.includes('payment processing cancelled')
+      ) {
+        throw new PaymentFlowError('cancelled', undefined, 'CANCELLED');
+      }
+      // Razorpay explicitly reports a failure.
+      if (reason === 'payment_failed' || reason === 'payment_error') {
+        throw new PaymentFlowError('failed', undefined, 'FAILED');
+      }
+      // Bad options / key: rejected before any payment could be made.
+      if (errorCode === 3 || errorCode === 'INVALID_OPTIONS' || errorCode === 'AUTHORIZATION_ERROR') {
+        throw new PaymentFlowError('failed', undefined, String(errorCode));
+      }
+      // Code 0 without a clear reason, network errors inside the sheet, server
+      // errors and anything else: the outcome is unknown.
+      throw new PaymentFlowError('unknown', undefined, String(errorCode ?? 'UNKNOWN'));
     }
   }
 

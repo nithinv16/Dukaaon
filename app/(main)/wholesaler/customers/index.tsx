@@ -6,6 +6,7 @@ import { supabase } from '../../../../services/supabase/supabase';
 import { useAuthStore } from '../../../../store/auth';
 import { useLanguage } from '../../../../contexts/LanguageContext';
 import { translationService } from '../../../../services/translationService';
+import { userFacingError } from '../../../../utils/userFacingError';
 
 interface Customer {
   id: string;
@@ -47,10 +48,11 @@ export default function CustomerManagement() {
   const user = useAuthStore((state) => state.user);
   const { currentLanguage } = useLanguage();
   const [customers, setCustomers] = useState<Customer[]>([]);
-  const [loading, setLoading] = useState(false); // Start false - will be true only when actually fetching
+  const [loading, setLoading] = useState(true); // Start true so the empty state doesn't flash before the first load finishes.
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [translations, setTranslations] = useState({
     customers: 'Customers',
     addCustomer: 'Add Customer',
@@ -167,57 +169,153 @@ export default function CustomerManagement() {
   }, [user?.id]);
 
   const fetchCustomers = async () => {
+    if (!user?.id) return;
     try {
-      console.log('Fetching customers for seller:', user?.id);
+      // Buyers come from the seller's orders: orders.user_id is the retailer
+      // (orders.retailer_id is almost always empty). Rows the seller added by
+      // hand live in `customers` and are merged in below.
+      const [ordersResult, manualResult] = await Promise.all([
+        supabase
+          .from('orders')
+          .select('user_id, total_amount, status, created_at')
+          .eq('seller_id', user.id)
+          .not('user_id', 'is', null)
+          .order('created_at', { ascending: false })
+          .range(0, 4999),
+        supabase
+          .from('customers')
+          .select('*')
+          .eq('seller_id', user.id)
+          .eq('status', 'active')
+          .order('created_at', { ascending: false }),
+      ]);
 
-      // Fetch customers from the customers table
-      const { data: customersData, error } = await supabase
-        .from('customers')
-        .select('*')
-        .eq('seller_id', user?.id)
-        .eq('status', 'active')
-        .order('created_at', { ascending: false });
-
-      if (error) {
-        console.error('Database error:', error);
-        throw error;
+      if (ordersResult.error) throw ordersResult.error;
+      if (manualResult.error) {
+        // The order-based list is still useful without manual rows.
+        console.warn('CustomerManagement: could not load manual customers', manualResult.error);
       }
 
-      console.log('Customers fetched:', customersData?.length || 0);
-      if (customersData && customersData.length > 0) {
-        console.log('Sample customer:', customersData[0]);
+      type BuyerStats = { total_orders: number; total_spent: number; last_order_date: string };
+      const statsByBuyer = new Map<string, BuyerStats>();
+      for (const order of ordersResult.data || []) {
+        const buyerId = order.user_id as string;
+        const entry = statsByBuyer.get(buyerId) || { total_orders: 0, total_spent: 0, last_order_date: '' };
+        entry.total_orders += 1;
+        // Cancelled / rejected orders count as orders but not as money spent.
+        if (!['cancelled', 'rejected'].includes(String(order.status || '').toLowerCase())) {
+          entry.total_spent += Number(order.total_amount) || 0;
+        }
+        if (!entry.last_order_date || order.created_at > entry.last_order_date) {
+          entry.last_order_date = order.created_at;
+        }
+        statsByBuyer.set(buyerId, entry);
       }
 
-      // Format customers data
-      const formattedCustomers: Customer[] = customersData?.map(customer => ({
-        id: customer.id,
-        business_name: customer.business_name,
-        owner_name: customer.owner_name || '',
-        phone_number: customer.phone_number,
-        email: customer.email || '',
-        address: typeof customer.address === 'object' ?
-          Object.values(customer.address).filter(Boolean).join(', ') :
-          customer.address || '',
-        location_address: customer.location_address,
-        latitude: customer.latitude,
-        longitude: customer.longitude,
-        customer_type: customer.customer_type,
-        retailer_profile_id: customer.retailer_profile_id,
-        credit_limit: customer.credit_limit || 0,
-        payment_terms: customer.payment_terms || 'cash',
-        discount_percentage: customer.discount_percentage || 0,
-        total_orders: customer.total_orders || 0,
-        total_spent: customer.total_spent || 0,
-        last_order_date: customer.last_order_date || customer.created_at,
-        status: customer.status,
-        notes: customer.notes,
-        tags: customer.tags || []
-      })) || [];
+      const manualRows = manualResult.data || [];
+      // Profiles for every buyer, plus retailers linked from manual rows.
+      const profileIds = Array.from(new Set([
+        ...Array.from(statsByBuyer.keys()),
+        ...manualRows.map((row: any) => row.retailer_profile_id).filter(Boolean),
+      ]));
+      const profilesById = new Map<string, any>();
+      if (profileIds.length > 0) {
+        const { data: profiles, error: profilesError } = await supabase
+          .from('profiles')
+          .select('id, phone_number, business_details, location_address, latitude, longitude, created_at')
+          .in('id', profileIds);
+        if (profilesError) throw profilesError;
+        for (const profile of profiles || []) profilesById.set(profile.id, profile);
+      }
 
-      console.log('Formatted customers:', formattedCustomers.length);
-      setCustomers(formattedCustomers);
+      const lastTen = (phone?: string | null) => String(phone || '').replace(/\D/g, '').slice(-10);
+      const formatAddress = (address: any) =>
+        address && typeof address === 'object'
+          ? Object.values(address).filter(Boolean).join(', ')
+          : address || '';
+
+      const byId = new Map<string, Customer>();
+      for (const [buyerId, stats] of Array.from(statsByBuyer.entries())) {
+        const profile = profilesById.get(buyerId);
+        const details = profile?.business_details || {};
+        byId.set(buyerId, {
+          id: buyerId,
+          business_name: details.shopName || details.ownerName || profile?.phone_number || 'Retailer',
+          owner_name: details.ownerName || '',
+          phone_number: profile?.phone_number || '',
+          address: formatAddress(details.address) || profile?.location_address || '',
+          location_address: profile?.location_address || undefined,
+          latitude: profile?.latitude ?? undefined,
+          longitude: profile?.longitude ?? undefined,
+          customer_type: 'retailer',
+          retailer_profile_id: buyerId,
+          credit_limit: 0,
+          payment_terms: 'cash',
+          discount_percentage: 0,
+          total_orders: stats.total_orders,
+          total_spent: stats.total_spent,
+          last_order_date: stats.last_order_date,
+          status: 'active',
+          tags: [],
+        });
+      }
+
+      // Merge customers-table rows: a row linked to (or sharing a phone number
+      // with) a buyer adds its saved terms to that buyer; other rows are listed
+      // on their own.
+      for (const row of manualRows as any[]) {
+        const rowPhone = lastTen(row.phone_number);
+        const match =
+          (row.retailer_profile_id && byId.get(row.retailer_profile_id)) ||
+          (rowPhone
+            ? Array.from(byId.values()).find(c => c.customer_type === 'retailer' && lastTen(c.phone_number) === rowPhone)
+            : undefined);
+        if (match) {
+          match.credit_limit = row.credit_limit || 0;
+          match.payment_terms = row.payment_terms || 'cash';
+          match.discount_percentage = row.discount_percentage || 0;
+          match.notes = row.notes || undefined;
+          match.tags = row.tags || [];
+          if (!match.owner_name && row.owner_name) match.owner_name = row.owner_name;
+          if (row.email) match.email = row.email;
+          continue;
+        }
+        const linkedProfile = row.retailer_profile_id ? profilesById.get(row.retailer_profile_id) : null;
+        const linkedDetails = linkedProfile?.business_details || {};
+        const id = row.retailer_profile_id || row.id;
+        byId.set(id, {
+          id,
+          business_name: row.business_name || linkedDetails.shopName || '',
+          owner_name: row.owner_name || linkedDetails.ownerName || '',
+          phone_number: row.phone_number || linkedProfile?.phone_number || '',
+          email: row.email || '',
+          address: formatAddress(row.address),
+          location_address: row.location_address,
+          latitude: row.latitude,
+          longitude: row.longitude,
+          customer_type: row.customer_type === 'retailer' ? 'retailer' : 'manual',
+          retailer_profile_id: row.retailer_profile_id,
+          credit_limit: row.credit_limit || 0,
+          payment_terms: row.payment_terms || 'cash',
+          discount_percentage: row.discount_percentage || 0,
+          total_orders: row.total_orders || 0,
+          total_spent: Number(row.total_spent) || 0,
+          last_order_date: row.last_order_date || row.created_at,
+          status: row.status,
+          notes: row.notes,
+          tags: row.tags || [],
+        });
+      }
+
+      // Most recent buyers first.
+      const merged = Array.from(byId.values()).sort((a, b) =>
+        String(b.last_order_date || '').localeCompare(String(a.last_order_date || ''))
+      );
+      setCustomers(merged);
+      setLoadError(null);
     } catch (error) {
-      console.error('Error fetching customers:', error);
+      console.warn('Error fetching customers:', error);
+      setLoadError(userFacingError(error, 'Could not load customers. Please try again.'));
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -523,7 +621,7 @@ export default function CustomerManagement() {
             icon="history"
             onPress={() => router.push({
               pathname: '/(main)/wholesaler/customers/orders',
-              params: { customerId: customer.id }
+              params: { id: customer.id }
             })}
             style={styles.actionButton}
           >
@@ -580,16 +678,18 @@ export default function CustomerManagement() {
           <Text variant="bodyMedium" style={styles.emptyText}>
             {translations.noCustomersText}
           </Text>
-          <Text variant="bodySmall" style={styles.debugText}>
-            Debug: Check console logs for more details
-          </Text>
+          {loadError && (
+            <Text variant="bodySmall" style={styles.debugText}>
+              {loadError}
+            </Text>
+          )}
         </View>
       ) : (
         <FlatList
           data={customers.filter(customer =>
-            customer.business_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            customer.owner_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            customer.phone_number.includes(searchQuery)
+            (customer.business_name || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+            (customer.owner_name || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+            (customer.phone_number || '').includes(searchQuery)
           )}
           renderItem={renderCustomer}
           keyExtractor={item => item.id}

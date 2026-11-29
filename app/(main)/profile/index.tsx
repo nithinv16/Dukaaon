@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { View, StyleSheet, ScrollView, Share, Linking, ActivityIndicator, Pressable, Image, Alert, Platform } from 'react-native';
-import { useEdgeToEdge, getSafeAreaStyles } from '../../../utils/android15EdgeToEdge';
+import { View, Text, StyleSheet, ScrollView, Share, Linking, ActivityIndicator, Pressable, Image, Alert, Platform } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { useEdgeToEdge } from '../../../utils/android15EdgeToEdge';
 import { SystemStatusBar } from '../../../components/SystemStatusBar';
-import { Text, Card, Button, Avatar, List, Divider, IconButton } from 'react-native-paper';
 import { useRouter } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { useAuthStore } from '../../../store/auth';
@@ -10,14 +10,55 @@ import { supabase, storage } from '../../../services/supabase/supabase';
 import { useWishlistStore } from '../../../store/wishlist';
 import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
-import { LinearGradient } from 'expo-linear-gradient';
 import { decode } from 'base64-arraybuffer';
 import { OrderTracking } from '../../../components/orders/OrderTracking';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useLanguage } from '../../../contexts/LanguageContext';
-import { translationService } from '../../../services/translationService';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
 import { referralService, ReferralStats, ReferralSettings } from '../../../services/referralService';
+import { callSupport, whatsappSupport } from '../../../constants/support';
+import { userFacingError, translateNow, withTimeout } from '../../../utils/userFacingError';
+import { orderStatusLabel, paymentLabel, isOnlinePaymentMethod } from '../../../constants/orderStatus';
+import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import { Awning } from '../../../components/shopfront/Awning';
+import {
+  GroupTitle,
+  NAV_CLEARANCE,
+  ROW_RIPPLE,
+  RowDivider,
+  SectionBand,
+  SettingsRow,
+  StateMessage,
+} from '../../../components/settings/AccountUI';
+import { formatRupees } from '../../../components/orders/orderFormat';
+import { shortOrderNumber, formatShortDate } from '../../../utils/orderDisplay';
+import { filterVisibleOrders } from '../../../components/navigation/ActiveOrderTracker';
 // Firebase import removed - using Supabase auth only
+
+/**
+ * Order total shown to the buyer = items subtotal + delivery fee.
+ *
+ * This mirrors the calculation in the orders list (app/(main)/orders/index.tsx)
+ * and order details (app/(main)/orders/[id].tsx). The `total_amount` column
+ * stores the items subtotal only (delivery fee is a separate column), so
+ * rendering `order.total_amount` directly here showed a lower figure than the
+ * details screen — the mismatch this fixes.
+ */
+function getOrderDisplayTotal(order: { items?: any[]; delivery_fee?: number | null }): number {
+  const subtotal = (order.items || []).reduce(
+    (sum, item) => sum + ((Number(item?.quantity) || 0) * (Number(item?.price) || 0)),
+    0
+  );
+
+  let deliveryFee = 0;
+  if (order.delivery_fee !== null && order.delivery_fee !== undefined) {
+    const parsed = Number(order.delivery_fee);
+    deliveryFee = isNaN(parsed) ? 0 : parsed;
+  }
+
+  return subtotal + deliveryFee;
+}
 
 
 interface KYCStatus {
@@ -37,38 +78,33 @@ interface Order {
   status: string;
   total_amount: number;
   items: any[];
+  payment_method?: string;
+  payment_status?: string;
 }
 
 const ACTIVE_STATUSES = ['placed', 'pending', 'confirmed', 'accepted', 'processing', 'picked_up', 'in_transit', 'out_for_delivery', 'shipped'];
+
+// Map an order status to a tracking step index (0 = placed ... 4 = delivered).
+function getTrackingStepIndex(s: string): number {
+  const status = s?.toLowerCase()?.trim();
+  if (['placed', 'pending', 'draft'].includes(status)) return 0;
+  if (['confirmed', 'accepted', 'preparing', 'ready'].includes(status)) return 1;
+  if (['processing', 'picked_up'].includes(status)) return 2;
+  if (['shipped', 'in_transit', 'out_for_delivery', 'intransit'].includes(status)) return 3;
+  if (['delivered', 'completed'].includes(status)) return 4;
+  return 0;
+}
 
 // Tracking Step Component
 const TrackingStep = ({ status, currentStatus, isLast, icon }: { status: string, currentStatus: string, isLast: boolean, icon: string }) => {
   // Define granular milestones
   const steps = ['placed', 'confirmed', 'picked_up', 'in_transit', 'delivered'];
 
-  // Map incoming order status to a specific progress index (0 to 4)
-  const getStepIndex = (s: string) => {
-    const status = s?.toLowerCase()?.trim();
-    // 0: Placed (placed, pending, draft)
-    if (['placed', 'pending', 'draft'].includes(status)) return 0;
-    // 1: Confirmed (confirmed, accepted, preparing, ready)
-    if (['confirmed', 'accepted', 'preparing', 'ready'].includes(status)) return 1;
-    // 2: Picked Up (processing, picked_up)
-    if (['processing', 'picked_up'].includes(status)) return 2;
-    // 3: In Transit (shipped, in_transit, out_for_delivery, intransit)
-    if (['shipped', 'in_transit', 'out_for_delivery', 'intransit'].includes(status)) return 3;
-    // 4: Delivered (delivered, completed)
-    if (['delivered', 'completed'].includes(status)) return 4;
-    return 0; // Default to start
-  };
-
-  const currentIndex = getStepIndex(currentStatus);
+  const currentIndex = getTrackingStepIndex(currentStatus);
   const stepIndex = steps.indexOf(status);
 
   // A step is active if we passed it or are currently on it
   const isActive = stepIndex <= currentIndex;
-  // A step is the *current* one if it matches the index exactly
-  const isCurrent = stepIndex === currentIndex;
 
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', flex: isLast ? 0 : 1 }}>
@@ -76,26 +112,21 @@ const TrackingStep = ({ status, currentStatus, isLast, icon }: { status: string,
       <View style={{ alignItems: 'center' }}>
         {isActive ? (
           <View style={{
-            width: 24,
-            height: 24,
-            borderRadius: 12,
-            backgroundColor: '#FF7D00',
+            width: 26,
+            height: 26,
+            borderRadius: 13,
+            backgroundColor: SF.awning,
             justifyContent: 'center',
             alignItems: 'center',
-            elevation: isCurrent ? 4 : 2,
-            shadowColor: '#FF7D00',
-            shadowOffset: { width: 0, height: 2 },
-            shadowOpacity: 0.3,
-            shadowRadius: 4,
           }}>
-            <IconButton icon={icon} size={14} iconColor="#FFF" style={{ margin: 0 }} />
+            <MaterialCommunityIcons name={icon as any} size={15} color={SF.paper} />
           </View>
         ) : (
           <View style={{
             width: 12,
             height: 12,
             borderRadius: 6,
-            backgroundColor: '#E0E0E0',
+            backgroundColor: SF.line,
           }} />
         )}
       </View>
@@ -104,8 +135,9 @@ const TrackingStep = ({ status, currentStatus, isLast, icon }: { status: string,
       {!isLast && (
         <View style={{
           flex: 1,
-          height: 2,
-          backgroundColor: stepIndex < currentIndex ? '#FF7D00' : '#E0E0E0',
+          height: 3,
+          borderRadius: 2,
+          backgroundColor: stepIndex < currentIndex ? SF.awning : SF.line,
           marginHorizontal: 4,
         }} />
       )}
@@ -113,110 +145,79 @@ const TrackingStep = ({ status, currentStatus, isLast, icon }: { status: string,
   );
 };
 
+
+// Module-level so useInstantTranslation gets a stable object.
+const PROFILE_TEXTS = {
+  error: 'Error',
+  userIdNotFound: 'Please log in again.',
+  permissionsRequired: 'Permission needed',
+  mediaPermissionsMessage: 'Please allow photo access to choose a picture. You can turn it on in your phone settings.',
+  ok: 'OK',
+  cancel: 'Cancel',
+  orderHash: 'Order #',
+  retry: 'Retry',
+  unableToLoadProfile: 'Could not load your profile. Please try again.',
+  addCoverPhoto: 'Add a photo of your shop front',
+  takePhoto: 'Take photo',
+  chooseFromGallery: 'Choose from gallery',
+  cameraPermissionNeeded: 'Please allow camera access to take a photo of your shop.',
+  yourShop: 'Your Shop',
+  noPhoneNumber: 'No phone number',
+  kycVerification: 'KYC Verification',
+  kycVerified: 'KYC Verified',
+  kycUnderReview: 'KYC Under Review',
+  completeKycToVerify: 'Complete KYC to verify your account',
+  viewStatus: 'View Status',
+  completeKyc: 'Complete KYC',
+  myOrders: 'My Orders',
+  trackOrders: 'Track Orders',
+  recentOrders: 'Recent Orders',
+  noRecentOrders: 'No recent orders',
+  viewAllOrders: 'View all orders',
+  myWishlist: 'My Wishlist',
+  helpSupport: 'Help & Support',
+  aboutUs: 'About Us',
+  settings: 'Settings',
+  logout: 'Logout',
+  logoutConfirmMessage: 'Are you sure you want to logout?',
+  anErrorOccurred: 'Something went wrong',
+  loadingProfile: 'Loading profile...',
+  referAndEarn: 'Refer & Earn',
+  referFriendReward: 'Get ₹{amount} when your friend places their first order',
+  referralsEarned: '{count} referrals • ₹{amount} earned',
+  specialOffer: 'Special offer available!',
+  shareReferral: 'Share referral code',
+  yourReferralCode: 'Your referral code',
+  navigationError: 'Something went wrong',
+  couldNotNavigateToKyc: 'Could not open this screen. Please try again.',
+  couldNotNavigateToScreen: 'Could not open this screen. Please try again.',
+  imageSelectionFailed: 'Could not open the photo. Please try again.',
+  success: 'Success',
+  imageUploadedSuccessfully: 'Photo uploaded',
+  imageUploadFailed: 'Could not upload the photo. Please try again.',
+  logoutFailed: 'Logout failed. Please try again.',
+  callSupport: 'Call Support',
+  whatsappSupport: 'WhatsApp Support',
+  language: 'Language',
+  textSize: 'Text Size',
+  stepPlaced: 'Placed',
+  stepConfirmed: 'Confirmed',
+  stepPickedUp: 'Picked up',
+  stepOnTheWay: 'On the way',
+  stepDelivered: 'Delivered',
+  changePhoto: 'Change photo',
+  shopPhoto: 'Shop Photo',
+};
+
 export default React.memo(function Profile() {
   const router = useRouter();
   const user = useAuthStore(state => state.user);
   const setUser = useAuthStore(state => state.setUser);
-  const insets = useEdgeToEdge({ statusBarStyle: 'dark' });
+  const { insets } = useEdgeToEdge({ statusBarStyle: 'dark' });
   const { currentLanguage } = useLanguage();
 
-  // Define original texts for translation
-  const originalTexts = {
-    error: 'Error',
-    userIdNotFound: 'User ID not found. Please try logging in again.',
-    permissionsRequired: 'Permissions Required',
-    mediaPermissionsMessage: 'Media library permissions are required to select images. Please grant permissions in your device settings.',
-    ok: 'OK',
-    orderHash: 'Order #',
-    delivered: 'delivered',
-    processing: 'processing',
-    shipped: 'shipped',
-    uploadShopImage: 'Upload Shop Image',
-    retry: 'Retry',
-    loading: 'Loading',
-    unableToLoadProfile: 'Unable to load profile',
-    addCoverPhoto: 'Add a cover photo',
-    noShopImage: 'No shop image',
-    yourShop: 'Your Shop',
-    kycVerification: 'KYC Verification',
-    kycVerified: 'KYC Verified',
-    kycSubmitted: 'KYC Submitted',
-    kycNotSubmitted: 'KYC Not Submitted',
-    kycUnderReview: 'KYC Under Review',
-    completeKycToVerify: 'Complete KYC to verify your account',
-    viewStatus: 'View Status',
-    completeKyc: 'Complete KYC',
-    checkCreditScore: 'Check Credit Score',
-    viewEligibility: 'View Eligibility',
-    myOrders: 'My Orders',
-    trackOrders: 'Track Orders',
-    recentOrders: 'Recent Orders',
-    noRecentOrders: 'No recent orders',
-    viewAndTrackOrderStatus: 'View and track your order status',
-    viewAllOrders: 'View all orders',
-    myWishlist: 'My Wishlist',
-    viewAllWishlist: 'View all wishlist items',
-    helpSupport: 'Help & Support',
-    getHelpAndSupport: 'Get help and support',
-    aboutUs: 'About Us',
-    learnMoreAboutUs: 'Learn more about us',
-    settings: 'Settings',
-    logout: 'Logout',
-    anErrorOccurred: 'An error occurred',
-    loadingProfile: 'Loading profile...',
-    referAndEarn: 'Refer & Earn',
-    referFriendsEarnRewards: 'Refer friends and earn rewards',
-    share: 'Share',
-    noItemsInWishlist: 'No items in wishlist',
-    // Alert messages
-    navigationError: 'Navigation Error',
-    couldNotNavigateToKyc: 'Could not navigate to KYC screen',
-    creditScore: 'Credit Score',
-    notAvailableRightNow: 'Not available right now',
-    eligibility: 'Eligibility',
-    couldNotNavigateToScreen: 'Could not navigate to screen',
-    imageSelectionFailed: 'Image selection failed',
-    success: 'Success',
-    imageUploadedSuccessfully: 'Image uploaded successfully',
-    imageUploadError: 'Image upload error',
-    unknownError: 'Unknown error',
-    logoutFailed: 'Logout failed. Please try again.',
-    itemsSaved: 'items saved',
-    product: 'Product',
-    more: 'more',
-    unableToDisplayWishlist: 'Unable to display wishlist',
-    helpAndSupport: 'Help & Support'
-  };
-
-  // State for translations
-  const [translations, setTranslations] = useState(originalTexts);
-
-  // Load translations when language changes
-  useEffect(() => {
-    const loadTranslations = async () => {
-      try {
-        if (!currentLanguage || currentLanguage === 'en') {
-          setTranslations(originalTexts);
-          return;
-        }
-
-        // Translate each text individually using translateText method (like stock screen)
-        const translationPromises = Object.entries(originalTexts).map(async ([key, value]) => {
-          const translated = await translationService.translateText(value, currentLanguage);
-          return [key, translated.translatedText];
-        });
-
-        const translatedEntries = await Promise.all(translationPromises);
-        const newTranslations = Object.fromEntries(translatedEntries);
-        setTranslations(newTranslations);
-      } catch (error) {
-        console.error('Error loading translations:', error);
-        setTranslations(originalTexts); // Fallback to original texts
-      }
-    };
-
-    loadTranslations();
-  }, [currentLanguage]);
+  // Bundled texts (constants/translations/account.ts) show instantly, offline too.
+  const { t: translations } = useInstantTranslation(PROFILE_TEXTS);
 
   // Translation function
   const getTranslatedText = (key: string) => {
@@ -294,11 +295,14 @@ export default React.memo(function Profile() {
       }
 
       console.log('Fetching profile for user ID:', user.id);
-      const { data: profile, error } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', user.id)
-        .single();
+      const { data: profile, error } = await withTimeout(
+        supabase
+          .from('profiles')
+          .select('*')
+          .eq('id', user.id)
+          .single(),
+        15000
+      );
 
       if (error) {
         console.error('Error fetching profile:', error);
@@ -347,40 +351,9 @@ export default React.memo(function Profile() {
         return;
       }
 
-      // Filter out failed/abandoned online payment orders (same logic as orders screen)
-      // Always show COD/cash orders and placed orders
-      const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
-      const filteredOrders = (data || []).filter(order => {
-        const status = order.status?.toLowerCase()?.trim();
-        const paymentMethod = order.payment_method?.toLowerCase()?.trim();
-
-        // Orders with 'placed' status are confirmed orders - always show them
-        if (status === 'placed') {
-          return true;
-        }
-
-        // Always show COD/cash/online orders (including null/undefined which defaults to COD)
-        // COD can be stored as 'cod', 'cash', or not set at all
-        if (!paymentMethod || paymentMethod === 'cod' || paymentMethod === 'cash' || paymentMethod === 'online') {
-          return true;
-        }
-
-        // Show non-pending payment orders (completed payments)
-        if (order.payment_status !== 'pending') {
-          return true;
-        }
-
-        // Show pending online payment orders created within last 5 minutes
-        // (User might still be completing payment)
-        const orderDate = new Date(order.created_at);
-        if (orderDate > fiveMinutesAgo) {
-          return true;
-        }
-
-        // Filter out old pending online payment orders (abandoned/failed payments)
-        return false;
-      });
-
+      // Same rule as the Orders list and the Home tracker (unpaid online orders older
+      // than 15 minutes are hidden), so the three places agree.
+      const filteredOrders = filterVisibleOrders(data || []);
       setActiveOrders(filteredOrders);
     } catch (error) {
       console.error('Error in fetchActiveOrders:', error);
@@ -423,26 +396,20 @@ export default React.memo(function Profile() {
 
   // Get dynamic UI content from settings (with language support)
   const getBannerTitle = () => {
+    // The settings only carry some languages; otherwise use the app's own translation.
     return referralSettings?.ui_banner_title?.[currentLanguage] ||
-      referralSettings?.ui_banner_title?.['en'] ||
-      translations.referAndEarn;
+      (referralSettings?.ui_banner_title?.['en'] ? translateNow(referralSettings.ui_banner_title['en']) : translations.referAndEarn);
   };
 
   const getBannerSubtitle = () => {
     return referralSettings?.ui_banner_subtitle?.[currentLanguage] ||
-      referralSettings?.ui_banner_subtitle?.['en'] ||
+      (referralSettings?.ui_banner_subtitle?.['en'] ? translateNow(referralSettings.ui_banner_subtitle['en']) : '') ||
       referralSettings?.referrer_reward?.description ||
-      `Get ₹${referralRewardAmount} when your friend places their first order`;
+      translations.referFriendReward.replace('{amount}', String(referralRewardAmount));
   };
 
-  // Get banner colors from settings
-  const bannerColors = referralSettings?.ui_banner_colors || {
-    gradient_start: '#FF9800',
-    gradient_end: '#F57C00',
-    text_color: '#FFFFFF',
-    code_bg_color: '#FFFFFF',
-    code_text_color: '#2575FC',
-  };
+  // referralSettings.ui_banner_colors is not applied: the banner uses the
+  // Shopfront palette (DESIGN.md) so its text always has safe contrast.
 
   const handleShare = async () => {
     try {
@@ -464,7 +431,7 @@ export default React.memo(function Profile() {
       });
     } catch (error) {
       console.error('Error copying code:', error);
-      Alert.alert('Your Code', referralCode);
+      Alert.alert(translations.yourReferralCode, referralCode);
     }
   };
 
@@ -475,14 +442,6 @@ export default React.memo(function Profile() {
       console.error('Error navigating to KYC:', error);
       Alert.alert(getTranslatedText('navigationError'), getTranslatedText('couldNotNavigateToKyc'));
     }
-  };
-
-  const handleCheckCreditScore = () => {
-    Alert.alert(getTranslatedText('creditScore'), getTranslatedText('notAvailableRightNow'));
-  };
-
-  const handleViewEligibility = () => {
-    Alert.alert(getTranslatedText('eligibility'), getTranslatedText('notAvailableRightNow'));
   };
 
   const handleNavigation = (route: string) => {
@@ -503,7 +462,7 @@ export default React.memo(function Profile() {
       }
     } catch (error) {
       console.error(`Error navigating to ${route}:`, error);
-      Alert.alert(getTranslatedText('navigationError'), `${getTranslatedText('couldNotNavigateToScreen')} ${route}`);
+      Alert.alert(getTranslatedText('navigationError'), getTranslatedText('couldNotNavigateToScreen'));
     }
   };
 
@@ -582,7 +541,16 @@ export default React.memo(function Profile() {
     }
   };
 
-  const pickCoverImage = async () => {
+  // Shop owners are usually standing in the shop: offer the camera first.
+  const chooseShopPhotoSource = () => {
+    Alert.alert(translations.shopPhoto, undefined, [
+      { text: translations.takePhoto, onPress: () => pickCoverImage('camera') },
+      { text: translations.chooseFromGallery, onPress: () => pickCoverImage('gallery') },
+      { text: translations.cancel, style: 'cancel' },
+    ]);
+  };
+
+  const pickCoverImage = async (source: 'camera' | 'gallery' = 'gallery') => {
     try {
       console.log('Starting cover image upload process...');
       console.log('Current user ID:', user?.id);
@@ -593,23 +561,37 @@ export default React.memo(function Profile() {
       }
 
       // Request permissions first
-      const hasPermissions = await requestPermissions();
-      if (!hasPermissions) {
-        Alert.alert(
-          getTranslatedText('permissionsRequired'),
-          getTranslatedText('mediaPermissionsMessage'),
-          [{ text: getTranslatedText('ok') }]
-        );
-        return;
+      if (source === 'camera') {
+        // Check first and only ask when needed (same as the sign-up form).
+        let camera = await ImagePicker.getCameraPermissionsAsync();
+        if (!camera.granted && camera.canAskAgain !== false) {
+          camera = await ImagePicker.requestCameraPermissionsAsync();
+        }
+        if (!camera.granted) {
+          Alert.alert(getTranslatedText('permissionsRequired'), translations.cameraPermissionNeeded, [{ text: getTranslatedText('ok') }]);
+          return;
+        }
+      } else {
+        const hasPermissions = await requestPermissions();
+        if (!hasPermissions) {
+          Alert.alert(
+            getTranslatedText('permissionsRequired'),
+            getTranslatedText('mediaPermissionsMessage'),
+            [{ text: getTranslatedText('ok') }]
+          );
+          return;
+        }
       }
 
-      console.log('Launching image library for cover image...');
-      const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ImagePicker.MediaTypeOptions.Images,
+      const pickerOptions = {
+        mediaTypes: ['images'] as ImagePicker.MediaType[],
         allowsEditing: true,
-        aspect: [16, 9], // Cover photo aspect ratio
+        aspect: [16, 9] as [number, number], // Shop-front photo is wide
         quality: 0.8,
-      });
+      };
+      const result = source === 'camera'
+        ? await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], allowsEditing: false, quality: 0.8 })
+        : await ImagePicker.launchImageLibraryAsync(pickerOptions);
 
       if (!result.canceled && result.assets[0]) {
         console.log('Cover image selected successfully, processing...');
@@ -618,7 +600,8 @@ export default React.memo(function Profile() {
         // Resize image for cover photo (wider aspect ratio)
         const manipulatedImage = await ImageManipulator.manipulateAsync(
           asset.uri,
-          [{ resize: { width: 1920, height: 1080 } }],
+          // Width only, so the photo keeps its shape (camera photos are not cropped).
+          [{ resize: { width: 1920 } }],
           { compress: 0.8, format: ImageManipulator.SaveFormat.JPEG }
         );
 
@@ -706,7 +689,7 @@ export default React.memo(function Profile() {
       console.error('Error uploading cover image:', error);
       Alert.alert(
         getTranslatedText('error'),
-        error.message || 'Failed to upload cover image. Please try again.'
+        userFacingError(error, PROFILE_TEXTS.imageUploadFailed)
       );
       setImageUploadInProgress(false);
     }
@@ -786,7 +769,7 @@ export default React.memo(function Profile() {
       const { data: verifyProfile, error: verifyError } = await supabase
         .from('profiles')
         .select('profile_image_url')
-        .eq('user_id', user.id)
+        .eq('id', user.id)
         .single();
 
       console.log('Verification query result:', verifyProfile);
@@ -833,11 +816,24 @@ export default React.memo(function Profile() {
       console.error('Error details:', JSON.stringify(error, null, 2));
       console.log('=== PROFILE IMAGE UPLOAD DEBUG END (WITH ERROR) ===');
       setImageUploadInProgress(false);
-      Alert.alert(getTranslatedText('error'), getTranslatedText('imageUploadError') + ': ' + ((error as any)?.message || getTranslatedText('unknownError')));
+      Alert.alert(getTranslatedText('error'), userFacingError(error, PROFILE_TEXTS.imageUploadFailed));
     }
   };
 
 
+
+  // Same confirmation as the Settings screen: logging out by accident means
+  // going through OTP login again.
+  const confirmLogout = () => {
+    Alert.alert(
+      getTranslatedText('logout'),
+      getTranslatedText('logoutConfirmMessage'),
+      [
+        { text: getTranslatedText('cancel'), style: 'cancel' },
+        { text: getTranslatedText('logout'), style: 'destructive', onPress: handleLogout },
+      ]
+    );
+  };
 
   const handleLogout = async () => {
     try {
@@ -957,221 +953,151 @@ export default React.memo(function Profile() {
   if (loading) {
     return (
       <View style={[styles.container, styles.loadingContainer]}>
-        <ActivityIndicator size="large" color="#2196F3" />
+        <ActivityIndicator size="large" color={SF.awning} />
+        <Text style={styles.loadingText}>{translations.loadingProfile}</Text>
       </View>
     );
   }
 
+  const shopName = user?.business_details?.shopName || getTranslatedText('yourShop');
+  const ownerName = user?.business_details?.ownerName;
+  const kycLabel = kycStatus.isVerified
+    ? getTranslatedText('kycVerified')
+    : kycStatus.isSubmitted
+      ? getTranslatedText('kycUnderReview')
+      : getTranslatedText('completeKycToVerify');
+
+  // Big tiles for the things retailers look for most: help, language, text size, orders.
+  const tiles: { key: string; icon: React.ComponentProps<typeof MaterialCommunityIcons>['name']; label: string; onPress: () => void }[] = [
+    { key: 'call', icon: 'phone-outline', label: translations.callSupport, onPress: callSupport },
+    { key: 'whatsapp', icon: 'whatsapp', label: translations.whatsappSupport, onPress: () => whatsappSupport() },
+    { key: 'language', icon: 'translate', label: translations.language, onPress: () => router.push('/(main)/settings/language') },
+    { key: 'textSize', icon: 'format-size', label: translations.textSize, onPress: () => router.push('/(main)/settings/font') },
+    { key: 'orders', icon: 'package-variant', label: translations.myOrders, onPress: () => router.push('/(main)/orders') },
+  ];
+
   // Render profile content safely
   try {
     return (
-      <View style={[styles.safeArea, getSafeAreaStyles(insets)]}>
+      <View
+        style={[
+          styles.safeArea,
+          {
+            // (main)/_layout pads this screen by the status bar height; pull the
+            // saffron header up into it (it pads itself back), like Home.
+            marginTop: -insets.top,
+          },
+        ]}
+      >
         <SystemStatusBar style="dark" />
 
-        {loading ? (
-          <View style={styles.loadingContainer}>
-            <ActivityIndicator size="large" color="#FF7D00" />
-            <Text>{translations.loadingProfile}</Text>
-          </View>
-        ) : !user ? (
-          <View style={styles.errorContainer}>
-            <Text style={styles.errorText}>{translations.unableToLoadProfile}</Text>
-            <Button mode="contained" onPress={fetchUserProfile} style={styles.retryButton}>
-              {translations.retry}
-            </Button>
+        {!user ? (
+          <View style={[styles.errorContainer, { paddingTop: insets.top }]}>
+            <StateMessage
+              icon="account-alert-outline"
+              message={translations.unableToLoadProfile}
+              danger
+              actionLabel={translations.retry}
+              onAction={fetchUserProfile}
+            />
           </View>
         ) : (
           <>
-            <ScrollView style={styles.container} showsVerticalScrollIndicator={false} contentContainerStyle={styles.contentContainer}>
-              {/* Header Section */}
-              <View style={styles.headerContainer}>
-                <Pressable onPress={pickCoverImage} style={styles.coverContainer}>
-                  {user?.shop_image ? (
-                    <Image
-                      source={{ uri: user.shop_image }}
-                      style={styles.coverImage}
-                      resizeMode="cover"
-                    />
-                  ) : (
-                    <LinearGradient
-                      colors={['#FFAD42', '#FF7D00']}
-                      style={styles.coverPlaceholder}
-                    >
-                      <IconButton
-                        icon="camera-plus"
-                        size={32}
-                        iconColor="#fff"
-                        style={styles.addCoverIcon}
-                      />
-                      <Text style={styles.coverPlaceholderText}>
-                        {translations.addCoverPhoto}
-                      </Text>
-                    </LinearGradient>
-                  )}
-                  <LinearGradient
-                    colors={['transparent', 'rgba(0,0,0,0.6)']}
-                    style={styles.coverGradient}
+            {/* Shopfront header: saffron with the awning, cocoa text only. */}
+            <View style={[styles.header, { paddingTop: insets.top + 12 }]}>
+              <View style={styles.headerRow}>
+                <Pressable
+                  onPress={pickImage}
+                  style={styles.avatarRing}
+                  android_ripple={{ color: SF.cream2, borderless: true }}
+                  accessibilityRole="button"
+                  accessibilityLabel={translations.changePhoto}
+                  disabled={imageUploadInProgress}
+                  accessibilityState={{ busy: imageUploadInProgress, disabled: imageUploadInProgress }}
+                >
+                  <Image
+                    source={
+                      user?.profile_image_url
+                        ? { uri: user.profile_image_url }
+                        : require('../../../assets/images/avatar.png')
+                    }
+                    style={styles.avatar}
                   />
-
-                  <View style={styles.coverButtonOverlay}>
-                    <IconButton
-                      icon="camera"
-                      size={18}
-                      iconColor="#fff"
-                      style={styles.coverButton}
-                      onPress={(e) => {
-                        e.stopPropagation();
-                        pickCoverImage();
-                      }}
-                    />
+                  {imageUploadInProgress ? (
+                    <View style={styles.avatarBusy}>
+                      <ActivityIndicator size="small" color={SF.awning} />
+                    </View>
+                  ) : null}
+                  <View style={styles.avatarBadge} pointerEvents="none">
+                    <MaterialCommunityIcons name="camera" size={13} color={SF.paper} />
                   </View>
                 </Pressable>
 
-                <View style={styles.profileSection}>
-                  <Pressable onPress={pickImage} style={styles.avatarWrapper}>
-                    <Avatar.Image
-                      size={100}
-                      source={
-                        user?.profile_image_url
-                          ? { uri: user.profile_image_url }
-                          : require('../../../assets/images/avatar.png')
-                      }
-                      style={styles.avatar}
-                    />
-                    <View style={styles.editIconContainer}>
-                      <IconButton
-                        icon="camera"
-                        size={14}
-                        iconColor="#fff"
-                        style={styles.editIcon}
-                      />
-                    </View>
-                  </Pressable>
-
-                  <View style={styles.profileDetails}>
-                    <Text variant="headlineSmall" style={styles.shopName}>{user?.business_details?.shopName || getTranslatedText('yourShop')}</Text>
-                    <Text variant="bodyMedium" style={styles.phone}>
-                      {user?.phone_number || 'No phone number'}
+                <View style={styles.headerText}>
+                  <DisplayText style={styles.shopName} numberOfLines={2}>
+                    {shopName}
+                  </DisplayText>
+                  {ownerName ? (
+                    <Text style={styles.ownerName} numberOfLines={1}>
+                      {ownerName}
                     </Text>
-                    {user?.business_details?.address && (
-                      <Text variant="bodySmall" style={styles.address}>
-                        {user.business_details.address}
-                      </Text>
-                    )}
-                  </View>
+                  ) : null}
+                  <Text style={styles.phone} numberOfLines={1}>
+                    {user?.phone_number || translations.noPhoneNumber}
+                  </Text>
+                  {user?.business_details?.address ? (
+                    <Text style={styles.address} numberOfLines={1}>
+                      {user.business_details.address}
+                    </Text>
+                  ) : null}
                 </View>
               </View>
-
-              {/* Quick Actions Grid */}
-              <View style={styles.quickActionsContainer}>
-                <Pressable style={styles.actionItem} onPress={() => router.push('/(main)/orders')}>
-                  <View style={[styles.actionIconProfile, { backgroundColor: '#E3F2FD' }]}>
-                    <IconButton icon="package-variant" iconColor="#2196F3" size={24} style={{ margin: 0 }} />
-                  </View>
-                  <Text style={styles.actionLabel}>{getTranslatedText('myOrders')}</Text>
-                </Pressable>
-
-                <Pressable style={styles.actionItem} onPress={() => {
-                  try {
-                    router.push('/(main)/retailer/wishlist');
-                  } catch (error) { console.error(error); }
-                }}>
-                  <View style={[styles.actionIconProfile, { backgroundColor: '#FFEBEE' }]}>
-                    <IconButton icon="heart" iconColor="#F44336" size={24} style={{ margin: 0 }} />
-                  </View>
-                  <Text style={styles.actionLabel}>{getTranslatedText('myWishlist')}</Text>
-                </Pressable>
-
-                <Pressable style={styles.actionItem} onPress={() => handleNavigation('help')}>
-                  <View style={[styles.actionIconProfile, { backgroundColor: '#E0F2F1' }]}>
-                    <IconButton icon="help-circle" iconColor="#009688" size={24} style={{ margin: 0 }} />
-                  </View>
-                  <Text style={styles.actionLabel}>{getTranslatedText('helpSupport')}</Text>
-                </Pressable>
-
-                <Pressable style={styles.actionItem} onPress={() => handleNavigation('settings')}>
-                  <View style={[styles.actionIconProfile, { backgroundColor: '#F3E5F5' }]}>
-                    <IconButton icon="cog" iconColor="#9C27B0" size={24} style={{ margin: 0 }} />
-                  </View>
-                  <Text style={styles.actionLabel}>{getTranslatedText('settings')}</Text>
-                </Pressable>
+              <View style={styles.awning} pointerEvents="none">
+                <Awning />
               </View>
+            </View>
 
-              {/* KYC Status Card */}
-              <Pressable onPress={handleKYCPress}>
-                <LinearGradient
-                  colors={kycStatus.isVerified ? ['#66BB6A', '#43A047'] : kycStatus.isSubmitted ? ['#FFA726', '#FB8C00'] : ['#FF7043', '#F4511E']}
-                  start={{ x: 0, y: 0 }}
-                  end={{ x: 1, y: 0 }}
-                  style={styles.kycCard}
-                >
-                  <View style={styles.kycContent}>
-                    <View>
-                      <Text style={styles.kycTitle}>{getTranslatedText('kycVerification')}</Text>
-                      <Text style={styles.kycSubtitle}>
-                        {kycStatus.isVerified ? getTranslatedText('kycVerified') : kycStatus.isSubmitted ? getTranslatedText('kycUnderReview') : getTranslatedText('completeKycToVerify')}
-                      </Text>
-                    </View>
-                    <View style={styles.kycIconBadge}>
-                      <IconButton icon={kycStatus.isVerified ? "check-decagram" : "shield-alert"} iconColor={kycStatus.isVerified ? "#43A047" : "#F4511E"} size={24} style={{ margin: 0 }} />
-                    </View>
-                  </View>
-
-                  {!kycStatus.isVerified && (
-                    <View style={styles.kycButton}>
-                      <Text style={styles.kycButtonText}>{kycStatus.isSubmitted ? getTranslatedText('viewStatus') : getTranslatedText('completeKyc')}</Text>
-                      <IconButton icon="arrow-right" size={16} iconColor="#fff" style={{ margin: 0, padding: 0, width: 20, height: 20 }} />
-                    </View>
-                  )}
-
-                  {kycStatus.isVerified && (
-                    <View style={styles.kycActionsRow}>
-                      <Pressable onPress={handleCheckCreditScore} style={styles.kycActionButton}>
-                        <Text style={styles.kycActionText}>{getTranslatedText('checkCreditScore')}</Text>
-                      </Pressable>
-                      <Pressable onPress={handleViewEligibility} style={styles.kycActionButton}>
-                        <Text style={styles.kycActionText}>{getTranslatedText('viewEligibility')}</Text>
-                      </Pressable>
-                    </View>
-                  )}
-                </LinearGradient>
-              </Pressable>
-
-
-              {/* Live Tracking Section */}
+            <ScrollView style={styles.container} showsVerticalScrollIndicator={false} contentContainerStyle={styles.contentContainer}>
+              {/* Live tracking of orders that are still on their way. */}
               {activeOrders.length > 0 && (
-                <View style={[styles.sectionContainer, { marginBottom: 16 }]}>
-                  <View style={styles.sectionHeaderRow}>
-                    <Text variant="titleMedium" style={styles.sectionTitle}>{translations.trackOrders || 'Live Tracking'}</Text>
-                    <Pressable onPress={() => router.push('/(main)/orders')}>
-                      <Text style={styles.seeAllText}>{translations.viewAllOrders}</Text>
+                <>
+                  <View style={styles.groupHeaderRow}>
+                    <GroupTitle style={styles.groupTitleFlex}>{translations.trackOrders}</GroupTitle>
+                    <Pressable
+                      onPress={() => router.push('/(main)/orders')}
+                      style={styles.linkButton}
+                      android_ripple={ROW_RIPPLE}
+                      accessibilityRole="link"
+                    >
+                      <Text style={styles.linkText}>{translations.viewAllOrders}</Text>
                     </Pressable>
                   </View>
 
                   <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.activeOrdersScroll}>
                     {activeOrders.map((order) => {
-                      const getStatusLabel = (s: string) => {
-                        const status = s?.toLowerCase();
-                        if (status === 'placed' || status === 'pending') return 'Order Placed';
-                        if (status === 'confirmed') return 'Confirmed';
-                        if (status === 'processing') return 'Processing';
-                        if (status === 'shipped' || status === 'out_for_delivery') return 'On the Way';
-                        return status;
+                      // Shared plain labels (constants/orderStatus) with bundled translations.
+                      const getStatusLabel = (status: string) => {
+                        if (isOnlinePaymentMethod(order.payment_method) && order.payment_status === 'pending') {
+                          return translateNow(paymentLabel(order.payment_method, order.payment_status));
+                        }
+                        return translateNow(orderStatusLabel(status));
                       };
 
                       return (
                         <Pressable
                           key={order.id}
                           style={styles.trackingCard}
+                          android_ripple={ROW_RIPPLE}
                           onPress={() => router.push(`/(main)/orders/${order.id}`)}
+                          accessibilityRole="button"
                         >
                           <View style={styles.trackingHeader}>
-                            <View>
-                              <Text style={styles.trackingOrderNum}>Order #{order.order_number?.toString().slice(-6) || '...'}</Text>
-                              <Text style={styles.trackingAmount}>₹{order.total_amount?.toFixed(0)}</Text>
+                            <View style={styles.trackingHeaderText}>
+                              <Text style={styles.trackingOrderNum}>{translations.orderHash}{shortOrderNumber(order.order_number) || '...'}</Text>
+                              <DisplayText style={styles.trackingAmount}>{formatRupees(getOrderDisplayTotal(order))}</DisplayText>
                             </View>
-                            <View style={[styles.trackingStatusBadge, { backgroundColor: '#FFF3E0' }]}>
-                              <Text style={[styles.trackingStatusText, { color: '#E65100' }]}>
+                            <View style={styles.trackingStatusBadge}>
+                              <Text style={styles.trackingStatusText}>
                                 {getStatusLabel(order.status)}
                               </Text>
                             </View>
@@ -1185,179 +1111,218 @@ export default React.memo(function Profile() {
                             <TrackingStep status="delivered" currentStatus={order.status} isLast={true} icon="home" />
                           </View>
 
-                          <View style={styles.trackingLabels}>
-                            <Text style={[styles.stepLabel, { flex: 1, textAlign: 'left', fontSize: 9 }]}>Placed</Text>
-                            <Text style={[styles.stepLabel, { flex: 1, textAlign: 'center', fontSize: 9 }]}>Confirm</Text>
-                            <Text style={[styles.stepLabel, { flex: 1, textAlign: 'center', fontSize: 9 }]}>Picked</Text>
-                            <Text style={[styles.stepLabel, { flex: 1, textAlign: 'center', fontSize: 9 }]}>Transit</Text>
-                            <Text style={[styles.stepLabel, { width: 'auto', textAlign: 'right', fontSize: 9 }]}>Delivered</Text>
-                          </View>
+                          {/* Five labels at a readable size do not fit under the
+                              dots on small phones, so name the current step only. */}
+                          <Text style={styles.stepLabel}>
+                            {[
+                              translations.stepPlaced,
+                              translations.stepConfirmed,
+                              translations.stepPickedUp,
+                              translations.stepOnTheWay,
+                              translations.stepDelivered,
+                            ][getTrackingStepIndex(order.status)]}
+                          </Text>
                         </Pressable>
                       );
                     })}
                   </ScrollView>
-                </View>
+                </>
               )}
 
-              {/* Recent Orders Section */}
-              <View style={styles.sectionContainer}>
-                <View style={styles.ordersBox}>
-                  <View style={styles.sectionHeaderRow}>
-                    <Text variant="titleMedium" style={styles.sectionTitle}>{getTranslatedText('recentOrders')}</Text>
-                    <Pressable onPress={() => router.push('/(main)/orders')}>
-                      <Text style={styles.seeAllText}>{getTranslatedText('viewAllOrders')}</Text>
-                    </Pressable>
-                  </View>
-
-                  <Divider style={styles.sectionDivider} />
-
-                  {!recentOrders || recentOrders.length === 0 ? (
-                    <View style={styles.emptyState}>
-                      <IconButton icon="package-variant-closed" size={40} iconColor="#ccc" />
-                      <Text variant="bodyMedium" style={{ color: '#999' }}>{getTranslatedText('noRecentOrders')}</Text>
-                    </View>
-                  ) : (
-                    recentOrders.map((order, index) => (
-                      <View key={order.id}>
-                        <Pressable
-                          style={styles.orderItemRow}
-                          onPress={() => router.push(`/(main)/orders/${order.id}`)}
-                        >
-                          <View style={styles.orderIconBox}>
-                            <IconButton icon="package-variant" iconColor="#FF7D00" size={20} style={{ margin: 0 }} />
-                          </View>
-
-                          <View style={styles.orderInfo}>
-                            <Text variant="titleSmall" style={styles.orderId}>{getTranslatedText('orderHash')}{order.order_number || order.id}</Text>
-                            <Text variant="bodySmall" style={styles.orderDate}>
-                              {new Date(order.created_at).toLocaleDateString()}
-                            </Text>
-                          </View>
-
-                          <View style={[
-                            styles.statusBadge,
-                            {
-                              backgroundColor:
-                                order.status === 'delivered'
-                                  ? '#E8F5E9'
-                                  : order.status === 'processing'
-                                    ? '#FFF3E0'
-                                    : order.status === 'shipped'
-                                      ? '#E3F2FD'
-                                      : '#F5F5F5',
-                            },
-                          ]}>
-                            <Text
-                              style={[
-                                styles.statusText,
-                                {
-                                  color:
-                                    order.status === 'delivered'
-                                      ? '#2E7D32'
-                                      : order.status === 'processing'
-                                        ? '#EF6C00'
-                                        : order.status === 'shipped'
-                                          ? '#1565C0'
-                                          : '#757575',
-                                },
-                              ]}
-                            >
-                              {getTranslatedText(order.status)}
-                            </Text>
-                          </View>
-                          <IconButton icon="chevron-right" size={20} iconColor="#ccc" style={{ margin: 0, marginLeft: 4 }} />
-                        </Pressable>
-                        {index < recentOrders.length - 1 && <Divider style={styles.itemDivider} />}
-                      </View>
-                    ))
-                  )}
-                </View>
+              {/* Recent orders */}
+              <View style={styles.groupHeaderRow}>
+                <GroupTitle style={styles.groupTitleFlex}>{getTranslatedText('recentOrders')}</GroupTitle>
+                <Pressable
+                  onPress={() => router.push('/(main)/orders')}
+                  style={styles.linkButton}
+                  android_ripple={ROW_RIPPLE}
+                  accessibilityRole="link"
+                >
+                  <Text style={styles.linkText}>{getTranslatedText('viewAllOrders')}</Text>
+                </Pressable>
               </View>
 
-              {/* Referral Section banner - Colors and text from Supabase */}
-              <LinearGradient
-                colors={[bannerColors.gradient_start, bannerColors.gradient_end]}
-                start={{ x: 0, y: 0 }}
-                end={{ x: 1, y: 0 }}
-                style={styles.referralBanner}
-              >
-                <View style={styles.referralContent}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.referralTitle, { color: bannerColors.text_color }]}>
-                      {getBannerTitle()}
-                    </Text>
-                    <Text style={[styles.referralDesc, { color: bannerColors.text_color }]}>
-                      {getBannerSubtitle()}
-                    </Text>
-                    <Pressable
-                      style={[styles.codeContainer, { backgroundColor: bannerColors.code_bg_color }]}
-                      onPress={handleCopyCode}
-                    >
-                      <Text style={[styles.referralCode, { color: bannerColors.code_text_color }]}>
-                        {referralCode}
-                      </Text>
-                      <IconButton
-                        icon="content-copy"
-                        size={16}
-                        iconColor={bannerColors.code_text_color}
-                        style={{ margin: 0 }}
-                      />
-                    </Pressable>
-                    {referralStats && (referralStats.total_referrals > 0 || referralStats.total_earnings > 0) && (
-                      <View style={styles.referralStatsRow}>
-                        <Text style={[styles.referralStatText, { color: bannerColors.text_color }]}>
-                          {referralStats.total_referrals} referrals • ₹{referralStats.total_earnings} earned
-                        </Text>
-                      </View>
-                    )}
-                    {/* Show current offer if available and within date range */}
-                    {(() => {
-                      const offer = referralSettings?.current_offer;
-                      if (!offer?.enabled) return null;
-
-                      // Check if offer is within valid date range
-                      const now = new Date();
-                      const startDate = offer.start_date ? new Date(offer.start_date) : null;
-                      const endDate = offer.end_date ? new Date(offer.end_date) : null;
-
-                      if (startDate && now < startDate) return null; // Offer hasn't started
-                      if (endDate && now > endDate) return null; // Offer has expired
-
-                      return (
-                        <View style={styles.currentOfferBadge}>
-                          <Text style={styles.currentOfferText}>
-                            🎁 {offer.description || offer.title || 'Special offer available!'}
+              {!recentOrders || recentOrders.length === 0 ? (
+                <SettingsRow icon="package-variant-closed" label={getTranslatedText('noRecentOrders')} />
+              ) : (
+                recentOrders.map((order, index) => {
+                  const statusText = translateNow(orderStatusLabel(order.status));
+                  const delivered = order.status === 'delivered';
+                  return (
+                    <View key={order.id}>
+                      <SettingsRow
+                        icon="package-variant"
+                        label={`${getTranslatedText('orderHash')}${shortOrderNumber(order.order_number, order.id)}`}
+                        description={formatShortDate(order.created_at, currentLanguage)}
+                        onPress={() => router.push(`/(main)/orders/${order.id}`)}
+                        accessibilityLabel={`${getTranslatedText('orderHash')}${shortOrderNumber(order.order_number, order.id)}, ${statusText}`}
+                        chevron
+                        right={
+                          <Text style={[styles.orderStatus, delivered && styles.orderStatusDone]} numberOfLines={2}>
+                            {statusText}
                           </Text>
-                        </View>
-                      );
-                    })()}
-                  </View>
-                  <IconButton
-                    icon="share-variant"
-                    mode="contained"
-                    containerColor={bannerColors.code_bg_color}
-                    iconColor={bannerColors.gradient_end}
-                    size={24}
-                    onPress={handleShare}
-                  />
-                </View>
-              </LinearGradient>
-
-              {/* Menu List */}
-              <View style={styles.menuContainer}>
-                <Pressable style={styles.menuItem} onPress={() => handleNavigation('about')}>
-                  <View style={styles.menuIconBox}><IconButton icon="information" size={20} iconColor="#555" /></View>
-                  <Text style={styles.menuText}>{translations.aboutUs}</Text>
-                  <IconButton icon="chevron-right" size={20} iconColor="#ccc" />
-                </Pressable>
-                <Divider style={styles.menuDivider} />
-                <Pressable style={styles.menuItem} onPress={handleLogout}>
-                  <View style={[styles.menuIconBox, { backgroundColor: '#FFEBEE' }]}><IconButton icon="logout" size={20} iconColor="#D32F2F" /></View>
-                  <Text style={[styles.menuText, { color: '#D32F2F' }]}>{translations.logout}</Text>
-                </Pressable>
+                        }
+                      />
+                      {index < recentOrders.length - 1 && <RowDivider />}
+                    </View>
+                  );
+                })
+              )}
+              <SectionBand />
+              <View style={styles.tilesGrid}>
+                {tiles.map((tile) => (
+                  <Pressable
+                    key={tile.key}
+                    style={styles.tile}
+                    android_ripple={ROW_RIPPLE}
+                    onPress={tile.onPress}
+                    accessibilityRole="button"
+                    accessibilityLabel={tile.label}
+                  >
+                    <MaterialCommunityIcons name={tile.icon} size={26} color={SF.awning} />
+                    <Text style={styles.tileLabel}>{tile.label}</Text>
+                  </Pressable>
+                ))}
               </View>
 
-              <View style={styles.bottomPadding} />
+              <SectionBand />
+
+              {/* Your shop: KYC first (it unlocks credit), then shop tools. */}
+              <GroupTitle>{translations.yourShop}</GroupTitle>
+              <SettingsRow
+                icon={kycStatus.isVerified ? 'shield-check-outline' : 'shield-alert-outline'}
+                label={getTranslatedText('kycVerification')}
+                description={kycLabel}
+                onPress={handleKYCPress}
+                accessibilityLabel={`${getTranslatedText('kycVerification')}, ${kycLabel}`}
+                accessibilityHint={
+                  kycStatus.isVerified
+                    ? undefined
+                    : kycStatus.isSubmitted
+                      ? getTranslatedText('viewStatus')
+                      : getTranslatedText('completeKyc')
+                }
+                right={
+                  kycStatus.isVerified ? (
+                    <MaterialCommunityIcons name="check-decagram" size={24} color={SF.save} />
+                  ) : (
+                    <View style={styles.kycAction}>
+                      <Text style={styles.kycActionText}>
+                        {kycStatus.isSubmitted ? getTranslatedText('viewStatus') : getTranslatedText('completeKyc')}
+                      </Text>
+                      <MaterialCommunityIcons name="chevron-right" size={22} color={SF.awning} />
+                    </View>
+                  )
+                }
+              />
+              <RowDivider />
+              <SettingsRow
+                icon="image-outline"
+                label={translations.shopPhoto}
+                description={user?.shop_image ? undefined : translations.addCoverPhoto}
+                onPress={chooseShopPhotoSource}
+                disabled={imageUploadInProgress}
+                right={
+                  user?.shop_image ? (
+                    <Image source={{ uri: user.shop_image }} style={styles.shopThumb} resizeMode="cover" />
+                  ) : (
+                    <MaterialCommunityIcons name="camera-plus-outline" size={24} color={SF.ink2} />
+                  )
+                }
+              />
+              <RowDivider />
+              {/* Loans and Stock Sharing are bottom-bar tabs, so they are not repeated here. */}
+              <SettingsRow
+                icon="heart-outline"
+                label={translations.myWishlist}
+                onPress={() => {
+                  try {
+                    router.push('/(main)/retailer/wishlist');
+                  } catch (error) { console.error(error); }
+                }}
+              />
+
+              <SectionBand />
+
+
+              {/* Refer & Earn. Text comes from Supabase settings; colours stay Shopfront. */}
+              <View style={styles.referral}>
+                <View style={styles.referralHead}>
+                  <View style={styles.referralWell}>
+                    <MaterialCommunityIcons name="gift-outline" size={26} color={SF.awning} />
+                  </View>
+                  <View style={styles.referralText}>
+                    <DisplayText style={styles.referralTitle}>{getBannerTitle()}</DisplayText>
+                    <Text style={styles.referralDesc}>{getBannerSubtitle()}</Text>
+                  </View>
+                </View>
+
+                <View style={styles.referralActions}>
+                  <Pressable
+                    style={styles.codeContainer}
+                    android_ripple={ROW_RIPPLE}
+                    onPress={handleCopyCode}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${translations.yourReferralCode}, ${referralCode}`}
+                  >
+                    <DisplayText style={styles.referralCode} numberOfLines={1}>
+                      {referralCode}
+                    </DisplayText>
+                    <MaterialCommunityIcons name="content-copy" size={20} color={SF.awning} />
+                  </Pressable>
+                  <Pressable
+                    style={styles.shareButton}
+                    android_ripple={{ color: 'rgba(255,255,255,0.25)' }}
+                    onPress={handleShare}
+                    accessibilityRole="button"
+                    accessibilityLabel={translations.shareReferral}
+                  >
+                    <MaterialCommunityIcons name="share-variant" size={24} color={SF.paper} />
+                  </Pressable>
+                </View>
+
+                {referralStats && (referralStats.total_referrals > 0 || referralStats.total_earnings > 0) && (
+                  <Text style={styles.referralStatText}>
+                    {translations.referralsEarned
+                      .replace('{count}', String(referralStats.total_referrals))
+                      .replace('{amount}', String(referralStats.total_earnings))}
+                  </Text>
+                )}
+                {/* Show current offer if available and within date range */}
+                {(() => {
+                  const offer = referralSettings?.current_offer;
+                  if (!offer?.enabled) return null;
+
+                  // Check if offer is within valid date range
+                  const now = new Date();
+                  const startDate = offer.start_date ? new Date(offer.start_date) : null;
+                  const endDate = offer.end_date ? new Date(offer.end_date) : null;
+
+                  if (startDate && now < startDate) return null; // Offer hasn't started
+                  if (endDate && now > endDate) return null; // Offer has expired
+
+                  return (
+                    <View style={styles.currentOffer}>
+                      <MaterialCommunityIcons name="tag-outline" size={18} color={SF.awning} />
+                      <Text style={styles.currentOfferText}>
+                        {offer.description || offer.title || translations.specialOffer}
+                      </Text>
+                    </View>
+                  );
+                })()}
+              </View>
+
+              <SectionBand />
+
+              <GroupTitle>{translations.settings}</GroupTitle>
+              <SettingsRow icon="help-circle-outline" label={translations.helpSupport} onPress={() => handleNavigation('help')} />
+              <RowDivider />
+              <SettingsRow icon="cog-outline" label={translations.settings} onPress={() => handleNavigation('settings')} />
+              <RowDivider />
+              <SettingsRow icon="information-outline" label={translations.aboutUs} onPress={() => handleNavigation('about')} />
+              <RowDivider />
+              {/* Logout keeps its confirmation (confirmLogout). */}
+              <SettingsRow icon="logout" label={translations.logout} onPress={confirmLogout} danger />
             </ScrollView>
           </>
         )}
@@ -1374,500 +1339,312 @@ export default React.memo(function Profile() {
 });
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#F5F5F7',
-  },
-  contentContainer: {
-    paddingBottom: 40,
-  },
   safeArea: {
     flex: 1,
-    backgroundColor: '#F5F5F7',
+    backgroundColor: SF.paper,
+  },
+  container: {
+    flex: 1,
+    backgroundColor: SF.paper,
+  },
+  contentContainer: {
+    // The awning hangs 13dp over the content; clear the floating nav + cart bar.
+    paddingTop: 13,
+    paddingBottom: NAV_CLEARANCE,
   },
   loadingContainer: {
-    flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
+    padding: 24,
+  },
+  loadingText: {
+    ...TYPE.body,
+    color: SF.ink2,
+    marginTop: 12,
   },
   errorContainer: {
     flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 20,
   },
-  headerContainer: {
-    backgroundColor: '#fff',
-    borderBottomLeftRadius: 30,
-    borderBottomRightRadius: 30,
-    paddingBottom: 24,
-    marginBottom: 16,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.05,
-    shadowRadius: 10,
-    elevation: 3,
+  errorText: {
+    ...TYPE.body,
+    color: SF.ink,
+    textAlign: 'center',
   },
-  coverContainer: {
-    height: 180,
-    width: '100%',
-    position: 'relative',
-    borderBottomLeftRadius: 30,
-    borderBottomRightRadius: 30,
-    overflow: 'hidden',
+  header: {
+    backgroundColor: SF.saffron,
+    paddingHorizontal: 16,
+    paddingBottom: 16,
+    zIndex: 2,
   },
-  coverImage: {
-    width: '100%',
-    height: '100%',
-  },
-  coverPlaceholder: {
-    width: '100%',
-    height: '100%',
-    justifyContent: 'center',
+  headerRow: {
+    flexDirection: 'row',
     alignItems: 'center',
   },
-  coverPlaceholderText: {
-    color: 'rgba(255,255,255,0.9)',
-    fontSize: 14,
-    fontWeight: '600',
+  avatarRing: {
+    width: 62,
+    height: 62,
+    borderRadius: 31,
+    backgroundColor: SF.paper,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 14,
   },
-  coverGradient: {
+  avatar: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: SF.cream,
+  },
+  avatarBusy: {
+    ...StyleSheet.absoluteFillObject,
+    borderRadius: 31,
+    backgroundColor: 'rgba(255,255,255,0.7)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  avatarBadge: {
+    position: 'absolute',
+    right: -2,
+    bottom: -2,
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: SF.awning,
+    borderWidth: 2,
+    borderColor: SF.paper,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerText: {
+    flex: 1,
+  },
+  shopName: {
+    fontSize: 21,
+    lineHeight: 26,
+    color: SF.cocoa,
+  },
+  ownerName: {
+    ...TYPE.label,
+    color: SF.cocoa,
+  },
+  phone: {
+    ...TYPE.meta,
+    fontWeight: '500',
+    color: SF.cocoa,
+  },
+  address: {
+    ...TYPE.meta,
+    color: SF.cocoa,
+  },
+  awning: {
     position: 'absolute',
     left: 0,
     right: 0,
-    bottom: 0,
-    height: 80,
+    bottom: -13,
   },
-  addCoverIcon: {
-    margin: 0,
-  },
-  coverButtonOverlay: {
-    position: 'absolute',
-    top: 16,
-    right: 16,
-    backgroundColor: 'rgba(0,0,0,0.3)',
-    borderRadius: 20,
-
-  },
-  coverButton: {
-    margin: 0,
-  },
-  profileSection: {
-    alignItems: 'center',
-    marginTop: -50,
-  },
-  avatarWrapper: {
-    position: 'relative',
-    marginBottom: 12,
-  },
-  avatar: {
-    borderWidth: 4,
-    borderColor: '#fff',
-  },
-  editIconContainer: {
-    position: 'absolute',
-    right: 0,
-    bottom: 0,
-    backgroundColor: '#FF7D00',
-    borderRadius: 15,
-    width: 32,
-    height: 32,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 3,
-    borderColor: '#fff',
-    elevation: 2,
-  },
-  editIcon: {
-    margin: 0,
-  },
-  profileDetails: {
-    alignItems: 'center',
-    paddingHorizontal: 20,
-  },
-  shopName: {
-    fontWeight: '700',
-    color: '#1A1A1A',
-    marginBottom: 4,
-    textAlign: 'center',
-  },
-  phone: {
-    color: '#666',
-    marginBottom: 2,
-  },
-  address: {
-    color: '#888',
-    textAlign: 'center',
-    marginTop: 2,
-  },
-  quickActionsContainer: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingHorizontal: 20,
-    marginBottom: 24,
-  },
-  actionItem: {
-    alignItems: 'center',
-    flex: 1,
-  },
-  actionIconProfile: {
-    width: 56,
-    height: 56,
-    borderRadius: 18,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  actionLabel: {
-    fontSize: 12,
-    color: '#444',
-    fontWeight: '500',
-  },
-  kycCard: {
-    marginHorizontal: 16,
-    borderRadius: 24,
-    padding: 20,
-    marginBottom: 24,
-    elevation: 4,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.2,
-    shadowRadius: 8,
-  },
-  kycContent: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'flex-start',
-    marginBottom: 16,
-  },
-  kycTitle: {
-    color: 'rgba(255,255,255,0.9)',
-    fontSize: 14,
-    fontWeight: '600',
-    marginBottom: 4,
-  },
-  kycSubtitle: {
-    color: '#fff',
-    fontSize: 20,
-    fontWeight: '700',
-  },
-  kycIconBadge: {
-    backgroundColor: 'rgba(255,255,255,0.9)',
-    borderRadius: 12,
-    width: 40,
-    height: 40,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  kycButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(255,255,255,0.2)',
-    alignSelf: 'flex-start',
-    paddingVertical: 6,
-    paddingHorizontal: 12,
-    borderRadius: 20,
-  },
-  kycButtonText: {
-    color: '#fff',
-    fontWeight: '600',
-    marginRight: 4,
-  },
-  kycActionsRow: {
+  tilesGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 10,
+    justifyContent: 'space-between',
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.lg,
+    paddingBottom: SPACE.sm,
   },
-  kycActionButton: {
-    backgroundColor: 'rgba(255,255,255,0.25)',
-    paddingVertical: 8,
-    paddingHorizontal: 16,
-    borderRadius: 20,
+  tile: {
+    width: '48.5%',
+    minHeight: 76,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.cream,
+    paddingHorizontal: SPACE.md,
+    paddingVertical: SPACE.md,
+    marginBottom: SPACE.sm,
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  tileLabel: {
+    ...TYPE.label,
+    color: SF.cocoa,
+    marginTop: 6,
+  },
+  kycAction: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    maxWidth: '45%',
   },
   kycActionText: {
-    color: '#fff',
-    fontWeight: '600',
-    fontSize: 13,
+    ...TYPE.label,
+    color: SF.awning,
+    textAlign: 'right',
+    flexShrink: 1,
   },
-  sectionContainer: {
-    paddingHorizontal: 20,
-    marginBottom: 24,
-  },
-  sectionHeaderRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  sectionTitle: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: '#1A1A1A',
-  },
-  seeAllText: {
-    color: '#FF7D00',
-    fontWeight: '600',
-    fontSize: 14,
-  },
-  emptyState: {
-    alignItems: 'center',
-    padding: 20,
-    backgroundColor: '#fff',
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#eee',
-    borderStyle: 'dashed',
-  },
-  orderCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#fff',
-    padding: 16,
-    borderRadius: 16,
-    marginBottom: 12,
-    elevation: 1,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 2,
-  },
-  orderIcon: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: '#FFF3E0',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 16,
-  },
-  orderInfo: {
-    flex: 1,
-  },
-  orderId: {
-    fontWeight: '600',
-    color: '#333',
-    fontSize: 15,
-  },
-  orderDate: {
-    color: '#888',
-    fontSize: 12,
-    marginTop: 2,
-  },
-  statusBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 8,
-  },
-  statusText: {
-    fontSize: 11,
-    fontWeight: '600',
-    textTransform: 'capitalize',
-  },
-  referralBanner: {
-    marginHorizontal: 16,
-    borderRadius: 20,
-    padding: 20,
-    marginBottom: 24,
-    elevation: 3,
-  },
-  referralContent: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  referralTitle: {
-    color: '#fff',
-    fontWeight: '700',
-    fontSize: 16,
-    marginBottom: 4,
-  },
-  referralDesc: {
-    color: 'rgba(255,255,255,0.8)',
-    fontSize: 12,
-    marginBottom: 12,
-    paddingRight: 16,
-  },
-  codeContainer: {
-    flexDirection: 'row',
-    backgroundColor: '#fff',
-    alignSelf: 'flex-start',
-    paddingHorizontal: 12,
-    paddingVertical: 4,
-    borderRadius: 8,
-    alignItems: 'center',
-  },
-  referralCode: {
-    fontWeight: '700',
-    color: '#2575FC',
-    marginRight: 4,
-  },
-  referralStatsRow: {
-    marginTop: 8,
-  },
-  referralStatText: {
-    color: '#fff',
-    fontSize: 12,
-    fontWeight: '500',
-    opacity: 0.9,
-  },
-  currentOfferBadge: {
-    marginTop: 10,
-    backgroundColor: 'rgba(255, 255, 255, 0.2)',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    alignSelf: 'flex-start',
-  },
-  currentOfferText: {
-    color: '#fff',
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  menuContainer: {
-    backgroundColor: '#fff',
-    marginHorizontal: 16,
-    borderRadius: 20,
-    paddingVertical: 8,
-    elevation: 1,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 4,
-  },
-  menuItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-  },
-  menuIconBox: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
-    backgroundColor: '#F5F5F7',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 16,
-  },
-  menuText: {
-    flex: 1,
-    fontSize: 16,
-    color: '#333',
-    fontWeight: '500',
-  },
-  menuDivider: {
-    marginLeft: 68,
-    backgroundColor: '#F0F0F0',
-  },
-  logoutButton: {
-    margin: 16,
-    marginTop: 8,
-  },
-  retryButton: {
-    marginTop: 16,
-  },
-  errorText: {
-    color: '#D32F2F',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  ordersBox: {
-    backgroundColor: '#fff',
-    borderRadius: 20,
-    padding: 16,
-    elevation: 2,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.05,
-    shadowRadius: 8,
-  },
-  sectionDivider: {
-    backgroundColor: '#F0F0F0',
-    marginVertical: 12,
-  },
-  orderItemRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 8,
-  },
-  orderIconBox: {
+  shopThumb: {
     width: 48,
-    height: 48,
-    borderRadius: 14,
-    backgroundColor: '#FFF3E0', // Light orange background
+    height: 40,
+    borderRadius: RADIUS.sm,
+    backgroundColor: SF.cream,
+  },
+  groupHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    paddingRight: SPACE.sm,
+  },
+  groupTitleFlex: {
+    flex: 1,
+  },
+  linkButton: {
+    minHeight: MIN_TOUCH,
     justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 16,
+    paddingHorizontal: SPACE.sm,
+    borderRadius: RADIUS.md,
   },
-  itemDivider: {
-    backgroundColor: '#F5F5F7',
-    marginLeft: 64, // Align with text start
-    marginVertical: 4,
+  linkText: {
+    ...TYPE.label,
+    color: SF.awning,
+    textDecorationLine: 'underline',
   },
-  bottomPadding: {
-    height: 30,
-  },
-
-  // Live Tracking Styles
   activeOrdersScroll: {
-    paddingRight: 16,
-    paddingBottom: 8,
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.xs,
+    paddingBottom: SPACE.md,
+    gap: SPACE.md,
   },
   trackingCard: {
-    backgroundColor: '#fff',
-    borderRadius: 16,
-    padding: 16,
-    marginRight: 16,
-    width: 300,
-    elevation: 3,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.08,
-    shadowRadius: 8,
+    width: 280,
+    backgroundColor: SF.paper,
+    borderRadius: RADIUS.lg,
     borderWidth: 1,
-    borderColor: 'rgba(0,0,0,0.03)',
+    borderColor: SF.line,
+    padding: SPACE.lg,
+    overflow: 'hidden',
   },
   trackingHeader: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'flex-start',
-    marginBottom: 20,
+    marginBottom: SPACE.md,
+  },
+  trackingHeaderText: {
+    flex: 1,
   },
   trackingOrderNum: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#1A1A1A',
-    marginBottom: 4,
+    ...TYPE.meta,
+    color: SF.ink2,
   },
   trackingAmount: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: '#FF7D00',
+    fontSize: 20,
+    lineHeight: 25,
+    color: SF.cocoa,
   },
   trackingStatusBadge: {
+    backgroundColor: SF.cream,
+    borderRadius: RADIUS.sm,
     paddingHorizontal: 10,
     paddingVertical: 4,
-    borderRadius: 8,
+    maxWidth: '55%',
   },
   trackingStatusText: {
-    fontSize: 12,
-    fontWeight: '600',
-    textTransform: 'capitalize',
+    ...TYPE.label,
+    fontSize: 14,
+    color: SF.awning,
   },
   trackingProgress: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 8,
-    paddingHorizontal: 2,
-  },
-  trackingLabels: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingHorizontal: 0,
   },
   stepLabel: {
-    fontSize: 10,
-    color: '#8E8E93',
-    fontWeight: '500',
+    ...TYPE.label,
+    color: SF.cocoa,
+    marginTop: SPACE.sm,
+  },
+  orderStatus: {
+    ...TYPE.meta,
+    color: SF.ink2,
+    maxWidth: 120,
+    textAlign: 'right',
+  },
+  orderStatusDone: {
+    color: SF.save,
+    fontWeight: '600',
+  },
+  referral: {
+    marginHorizontal: SPACE.lg,
+    marginVertical: SPACE.lg,
+    padding: SPACE.lg,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.cream,
+  },
+  referralHead: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+  },
+  referralWell: {
+    width: 44,
+    height: 44,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.paper,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: SPACE.md,
+  },
+  referralText: {
+    flex: 1,
+  },
+  referralTitle: {
+    fontSize: 18,
+    lineHeight: 24,
+    color: SF.cocoa,
+  },
+  referralDesc: {
+    ...TYPE.meta,
+    color: SF.ink,
+    marginTop: 2,
+  },
+  referralActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: SPACE.md,
+    gap: SPACE.sm,
+  },
+  codeContainer: {
+    flex: 1,
+    minHeight: 52,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: SF.paper,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 14,
+    overflow: 'hidden',
+  },
+  referralCode: {
+    fontSize: 20,
+    lineHeight: 26,
+    color: SF.awning,
+    letterSpacing: 1,
+    flexShrink: 1,
+  },
+  shareButton: {
+    width: 52,
+    height: 52,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.awning,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  referralStatText: {
+    ...TYPE.label,
+    color: SF.cocoa,
+    marginTop: SPACE.md,
+  },
+  currentOffer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: SPACE.sm,
+    gap: 6,
+  },
+  currentOfferText: {
+    ...TYPE.label,
+    color: SF.awning,
+    flex: 1,
   },
 });

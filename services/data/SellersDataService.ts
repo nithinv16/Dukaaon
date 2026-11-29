@@ -110,13 +110,22 @@ class SellersDataServiceClass {
       let error: any = null;
 
       const rpcFunction = sellerType === 'wholesaler' ? 'get_wholesalers' : 'get_manufacturers';
-      
-      // Prepare RPC parameters - pass location and radius if available
+
+      // Prepare RPC parameters - pass location and radius if available.
+      // NOTE: calling the RPC with no params hits its "no location filtering"
+      // branch, which returns EVERY seller with no distance filter and no
+      // limit. So only do that when we genuinely have no location to filter by.
+      const hasLocationFilter = !!(userLocation && radiusKm && radiusKm > 0);
       const rpcParams: any = {};
-      if (userLocation && radiusKm) {
-        rpcParams.user_lat = userLocation.latitude;
-        rpcParams.user_lng = userLocation.longitude;
+      if (hasLocationFilter) {
+        rpcParams.user_lat = userLocation!.latitude;
+        rpcParams.user_lng = userLocation!.longitude;
         rpcParams.radius_km = radiusKm;
+      } else {
+        console.warn(
+          `[SellersDataService] No usable location/radius for ${sellerType}s ` +
+          `(location: ${!!userLocation}, radiusKm: ${radiusKm}) - results will NOT be distance filtered`
+        );
       }
       
       // Try RPC function with location filtering
@@ -179,25 +188,38 @@ class SellersDataServiceClass {
         description: item.description || null,
       }));
 
-      // If RPC didn't calculate distance (no location params), calculate it client-side
-      if (userLocation && radiusKm && (!sellers[0]?.distance)) {
+      // Enforce the radius client-side whenever we have a location filter.
+      // This used to be gated on `!sellers[0]?.distance`, i.e. it probed a
+      // single element: if the first row happened to carry a distance the whole
+      // list was accepted unfiltered, and the direct-query fallback only filters
+      // by a bounding box (whose corners reach ~1.41x the radius). Recomputing
+      // is cheap and makes the guarantee unconditional: nothing beyond radiusKm
+      // is ever returned.
+      if (hasLocationFilter) {
+        const originalCount = sellers.length;
         sellers = sellers
           .map((seller) => ({
             ...seller,
             distance: seller.latitude && seller.longitude
               ? this.calculateDistance(
-                  userLocation.latitude,
-                  userLocation.longitude,
-                  seller.latitude,
-                  seller.longitude
+                  userLocation!.latitude,
+                  userLocation!.longitude,
+                  Number(seller.latitude),
+                  Number(seller.longitude)
                 )
-              : 999999
+              // No coordinates means we cannot prove the seller is in range,
+              // so treat it as out of range rather than showing it.
+              : Number.POSITIVE_INFINITY
           }))
-          .filter((seller) => seller.distance <= radiusKm)
+          .filter((seller) => seller.distance <= radiusKm!)
           .sort((a, b) => (a.distance || 0) - (b.distance || 0));
-      } else if (userLocation && radiusKm) {
-        // Distance already calculated by RPC, just ensure it's sorted
-        sellers = sellers.sort((a, b) => (a.distance || 0) - (b.distance || 0));
+
+        if (sellers.length !== originalCount) {
+          console.log(
+            `[SellersDataService] Distance filter removed ${originalCount - sellers.length} ` +
+            `${sellerType}(s) beyond ${radiusKm}km`
+          );
+        }
       }
 
       // Cache results
@@ -227,8 +249,25 @@ class SellersDataServiceClass {
   /**
    * Get cached sellers (searches for any cached entry for this seller type)
    */
-  async getCachedSellers(userId: string, sellerType: 'wholesaler' | 'manufacturer'): Promise<SellersFetchResult | null> {
-    // Try to find any cache entry for this seller type
+  async getCachedSellers(
+    userId: string,
+    sellerType: 'wholesaler' | 'manufacturer',
+    userLocation?: { latitude: number; longitude: number },
+    radiusKm?: number
+  ): Promise<SellersFetchResult | null> {
+    // When we know the location and radius, only the cache entry for exactly
+    // that location+radius is usable. Returning "any entry for this seller
+    // type" (the previous behaviour) meant a cached 100km result could be
+    // served for a 5km request, showing sellers far outside the radius.
+    if (userLocation && radiusKm && radiusKm > 0) {
+      const entry = this.cache.get(this.getCacheKey(sellerType, userLocation, radiusKm));
+      if (entry && entry.data.length > 0) {
+        return { sellers: entry.data, fromCache: true };
+      }
+      return null;
+    }
+
+    // No location context: fall back to any entry for this seller type.
     for (const [key, entry] of this.cache.entries()) {
       if (key.startsWith(sellerType) && entry.data.length > 0) {
         return { sellers: entry.data, fromCache: true };

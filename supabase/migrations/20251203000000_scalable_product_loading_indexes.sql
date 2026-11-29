@@ -35,7 +35,7 @@ COMMENT ON INDEX idx_products_seller_category_subcategory_id IS 'Composite index
 ANALYZE products;
 
 -- Log the migration completion
-DO $
+DO $$
 BEGIN
     RAISE NOTICE 'Created composite indexes for cursor-based pagination on products table';
-END $;
+END $$;

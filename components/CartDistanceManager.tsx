@@ -1,8 +1,36 @@
-import React, { useState } from 'react';
-import { View, StyleSheet, Alert } from 'react-native';
-import { Text, Button, Card, Divider, List, IconButton } from 'react-native-paper';
-import { useCartStore } from '../store/cart';
+import React, { useState, useEffect } from 'react';
+import { View, StyleSheet, Alert, ScrollView, Text, Pressable } from 'react-native';
+import { ActivityIndicator } from 'react-native-paper';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { useCartStore, SELLER_TOO_FAR_MESSAGE } from '../store/cart';
 import { useRouter } from 'expo-router';
+import { supabase } from '../services/supabase/supabase';
+import { useInstantTranslation } from '../hooks/useInstantTranslation';
+import { SF, RADIUS, SPACE, TYPE } from '../constants/shopfront';
+import { DisplayText } from './shopfront/DisplayText';
+
+const TEXTS = {
+  title: 'Shop too far',
+  subtitle: 'These shops are too far apart for one delivery',
+  tooFar: SELLER_TOO_FAR_MESSAGE,
+  cartSummary: 'Your cart now',
+  itemsFromSellers: '{items} · {sellers}',
+  itemsCount: '{count} items',
+  itemCount: '{count} item',
+  shopsCount: '{count} shops',
+  shopCount: '{count} shop',
+  unknownSeller: 'Unknown Seller',
+  whatToDo: 'What would you like to do?',
+  completeOrder: 'Place current order',
+  manageItems: 'Manage cart items',
+  clearAll: 'Clear all items',
+  cancel: 'Cancel',
+  clearTitle: 'Clear cart?',
+  clearMessage: 'All items will be removed from your cart.',
+  clear: 'Clear cart',
+  clearFailed: 'Could not clear the cart. Please try again.',
+  error: 'Error',
+};
 
 interface CartDistanceManagerProps {
   visible: boolean;
@@ -18,6 +46,10 @@ export const CartDistanceManager: React.FC<CartDistanceManagerProps> = ({
   const { items, removeItem, clearCart, splitCartBySeller } = useCartStore();
   const router = useRouter();
   const [loading, setLoading] = useState(false);
+  const { t } = useInstantTranslation(TEXTS);
+  // errorMessage is the store's technical English text; the buyer sees the
+  // short translated message instead. Kept in the props for compatibility.
+  void errorMessage;
 
   const handleCompleteCurrentOrder = () => {
     onDismiss();
@@ -26,12 +58,12 @@ export const CartDistanceManager: React.FC<CartDistanceManagerProps> = ({
 
   const handleClearCart = async () => {
     Alert.alert(
-      'Clear Cart',
-      'Are you sure you want to remove all items from your cart?',
+      t.clearTitle,
+      t.clearMessage,
       [
-        { text: 'Cancel', style: 'cancel' },
+        { text: t.cancel, style: 'cancel' },
         {
-          text: 'Clear',
+          text: t.clear,
           style: 'destructive',
           onPress: async () => {
             setLoading(true);
@@ -40,7 +72,7 @@ export const CartDistanceManager: React.FC<CartDistanceManagerProps> = ({
               onDismiss();
             } catch (error) {
               console.error('Error clearing cart:', error);
-              Alert.alert('Error', 'Failed to clear cart. Please try again.');
+              Alert.alert(t.error, t.clearFailed);
             } finally {
               setLoading(false);
             }
@@ -51,93 +83,138 @@ export const CartDistanceManager: React.FC<CartDistanceManagerProps> = ({
   };
 
   const handleRemoveDistantSellers = async () => {
-    // This would require more complex logic to identify which sellers are distant
-    // For now, we'll show the cart and let users manually remove items
+    // The distance screen lists each shop with its distance to the others and
+    // lets the buyer remove a whole shop's items in one tap.
     onDismiss();
-    router.push('/(main)/cart');
+    router.push('/(main)/cart/manage-distance');
   };
 
   const sellerGroups = splitCartBySeller();
   const sellerCount = Object.keys(sellerGroups).length;
 
+  // Resolve seller business names. Cart items carry seller_name when loaded
+  // from DB, but items added in-session may not have it yet.
+  const [sellerNames, setSellerNames] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!visible) return;
+
+    const idsWithoutName = Object.entries(sellerGroups)
+      .filter(([id, items]) => !items[0]?.seller_name)
+      .map(([id]) => id);
+
+    if (idsWithoutName.length === 0) return;
+
+    (async () => {
+      try {
+        const { data } = await supabase
+          .from('seller_details')
+          .select('user_id, business_name')
+          .in('user_id', idsWithoutName);
+
+        if (data) {
+          const map: Record<string, string> = {};
+          data.forEach((s: any) => { map[s.user_id] = s.business_name; });
+          setSellerNames(map);
+        }
+      } catch (e) {
+        // Non-critical: worst case the name stays "Unknown Seller"
+      }
+    })();
+  }, [visible]);
+
   if (!visible) return null;
 
   return (
     <View style={styles.overlay}>
-      <Card style={styles.card}>
-        <Card.Title 
-          title="Distance Constraint" 
-          subtitle="Sellers are too far apart for delivery"
-          left={(props) => <IconButton {...props} icon="map-marker-distance" />}
-        />
-        
-        <Card.Content>
-          <Text style={styles.errorText}>{errorMessage || 'An error occurred'}</Text>
-          
-          <Divider style={styles.divider} />
-          
-          <Text style={styles.sectionTitle}>Current Cart Summary:</Text>
+      <View style={styles.sheet}>
+        <ScrollView>
+          <View style={styles.titleRow}>
+            <View style={styles.iconWell}>
+              <MaterialCommunityIcons name="map-marker-distance" size={24} color={SF.awning} />
+            </View>
+            <View style={styles.titleText}>
+              <DisplayText style={styles.cardTitle}>{t.title}</DisplayText>
+              <Text style={styles.cardSubtitle}>{t.subtitle}</Text>
+            </View>
+          </View>
+
+          <Text style={styles.errorText}>{t.tooFar}</Text>
+
+          <View style={styles.divider} />
+
+          <Text style={styles.sectionTitle}>{t.cartSummary}</Text>
           <Text style={styles.cartInfo}>
-            • {items.length} items from {sellerCount} seller{sellerCount !== 1 ? 's' : ''}
+            {t.itemsFromSellers
+              .replace('{items}', (items.length === 1 ? t.itemCount : t.itemsCount).replace('{count}', String(items.length)))
+              .replace('{sellers}', (sellerCount === 1 ? t.shopCount : t.shopsCount).replace('{count}', String(sellerCount)))}
           </Text>
-          
-          {Object.entries(sellerGroups).map(([sellerId, sellerItems]) => (
-            <View key={sellerId} style={styles.sellerGroup}>
+
+          {Object.entries(sellerGroups).map(([sellerId, sellerItems], index) => (
+            <View key={sellerId} style={[styles.sellerGroup, index > 0 && styles.sellerDivider]}>
               <Text style={styles.sellerName}>
-                Seller: {sellerItems[0]?.seller_id || 'Unknown'}
+                {sellerItems[0]?.seller_name || sellerNames[sellerId] || t.unknownSeller}
               </Text>
               <Text style={styles.itemCount}>
-                {sellerItems.length} item{sellerItems.length !== 1 ? 's' : ''}
+                {(sellerItems.length === 1 ? t.itemCount : t.itemsCount).replace('{count}', String(sellerItems.length))}
               </Text>
             </View>
           ))}
-          
-          <Divider style={styles.divider} />
-          
-          <Text style={styles.sectionTitle}>What would you like to do?</Text>
-        </Card.Content>
-        
-        <Card.Actions style={styles.actions}>
-          <View style={styles.buttonContainer}>
-            <Button 
-              mode="contained" 
-              onPress={handleCompleteCurrentOrder}
-              style={styles.button}
-              icon="cart-check"
-            >
-              Complete Current Order
-            </Button>
-            
-            <Button 
-              mode="outlined" 
-              onPress={handleRemoveDistantSellers}
-              style={styles.button}
-              icon="map-marker-remove"
-            >
-              Manage Cart Items
-            </Button>
-            
-            <Button 
-              mode="text" 
-              onPress={handleClearCart}
-              style={styles.button}
-              icon="cart-remove"
-              loading={loading}
-              disabled={loading}
-            >
-              Clear All Items
-            </Button>
-            
-            <Button 
-              mode="text" 
-              onPress={onDismiss}
-              style={styles.button}
-            >
-              Cancel
-            </Button>
-          </View>
-        </Card.Actions>
-      </Card>
+
+          <View style={styles.divider} />
+
+          <Text style={styles.sectionTitle}>{t.whatToDo}</Text>
+
+          <Pressable
+            onPress={handleCompleteCurrentOrder}
+            android_ripple={{ color: SF.cream2 }}
+            style={[styles.button, styles.buttonPrimary]}
+            accessibilityRole="button"
+            accessibilityLabel={t.completeOrder}
+          >
+            <MaterialCommunityIcons name="cart-check" size={20} color={SF.paper} style={styles.buttonIcon} />
+            <DisplayText style={styles.buttonLabelPrimary}>{t.completeOrder}</DisplayText>
+          </Pressable>
+
+          <Pressable
+            onPress={handleRemoveDistantSellers}
+            android_ripple={{ color: SF.cream2 }}
+            style={[styles.button, styles.buttonSecondary]}
+            accessibilityRole="button"
+            accessibilityLabel={t.manageItems}
+          >
+            <MaterialCommunityIcons name="map-marker-remove-outline" size={20} color={SF.cocoa} style={styles.buttonIcon} />
+            <Text style={styles.buttonLabelSecondary}>{t.manageItems}</Text>
+          </Pressable>
+
+          <Pressable
+            onPress={handleClearCart}
+            disabled={loading}
+            android_ripple={{ color: SF.cream2 }}
+            style={[styles.button, styles.buttonSecondary]}
+            accessibilityRole="button"
+            accessibilityLabel={t.clearAll}
+            accessibilityState={{ disabled: loading, busy: loading }}
+          >
+            {loading ? (
+              <ActivityIndicator size="small" color={SF.danger} style={styles.buttonIcon} />
+            ) : (
+              <MaterialCommunityIcons name="cart-remove" size={20} color={SF.danger} style={styles.buttonIcon} />
+            )}
+            <Text style={[styles.buttonLabelSecondary, styles.dangerLabel]}>{t.clearAll}</Text>
+          </Pressable>
+
+          <Pressable
+            onPress={onDismiss}
+            android_ripple={{ color: SF.cream2 }}
+            style={styles.button}
+            accessibilityRole="button"
+            accessibilityLabel={t.cancel}
+          >
+            <Text style={[styles.buttonLabelSecondary, styles.underline]}>{t.cancel}</Text>
+          </Pressable>
+        </ScrollView>
+      </View>
     </View>
   );
 };
@@ -149,59 +226,126 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
-    justifyContent: 'center',
-    alignItems: 'center',
+    backgroundColor: 'rgba(46, 33, 29, 0.5)', // SF.cocoa scrim
+    justifyContent: 'flex-end',
     zIndex: 1000,
   },
-  card: {
-    margin: 20,
-    maxWidth: 400,
-    width: '90%',
+  // Sheet: white, top radius 20
+  sheet: {
+    backgroundColor: SF.paper,
+    borderTopLeftRadius: RADIUS.xl,
+    borderTopRightRadius: RADIUS.xl,
+    paddingHorizontal: 20,
+    paddingTop: 20,
+    paddingBottom: SPACE.lg,
+    maxHeight: '90%',
+  },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: SPACE.md,
+  },
+  iconWell: {
+    width: 44,
+    height: 44,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: SPACE.md,
+  },
+  titleText: {
+    flex: 1,
+  },
+  cardTitle: {
+    fontSize: 22,
+    lineHeight: 28,
+    color: SF.cocoa,
+  },
+  cardSubtitle: {
+    ...TYPE.meta,
+    color: SF.ink2,
   },
   errorText: {
-    color: '#d32f2f',
-    marginBottom: 16,
-    lineHeight: 20,
+    ...TYPE.body,
+    color: SF.danger,
   },
   divider: {
-    marginVertical: 16,
+    height: 1,
+    backgroundColor: SF.line,
+    marginVertical: SPACE.lg,
   },
   sectionTitle: {
-    fontWeight: 'bold',
-    marginBottom: 8,
+    ...TYPE.label,
     fontSize: 16,
+    color: SF.cocoa,
+    marginBottom: SPACE.sm,
   },
   cartInfo: {
-    marginBottom: 12,
-    color: '#666',
+    ...TYPE.meta,
+    color: SF.ink2,
+    marginBottom: SPACE.sm,
   },
   sellerGroup: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 4,
-    paddingHorizontal: 8,
-    backgroundColor: '#f5f5f5',
-    borderRadius: 4,
-    marginBottom: 4,
+    minHeight: 44,
+    paddingVertical: SPACE.sm,
+  },
+  sellerDivider: {
+    borderTopWidth: 1,
+    borderTopColor: SF.line,
   },
   sellerName: {
+    ...TYPE.body,
     flex: 1,
-    fontSize: 14,
+    color: SF.cocoa,
+    marginRight: SPACE.sm,
   },
   itemCount: {
-    fontSize: 12,
-    color: '#666',
-  },
-  actions: {
-    padding: 16,
-  },
-  buttonContainer: {
-    width: '100%',
+    ...TYPE.meta,
+    color: SF.ink2,
   },
   button: {
-    marginBottom: 8,
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 18,
+    paddingVertical: SPACE.sm,
+    marginBottom: 10,
+    overflow: 'hidden',
+  },
+  buttonPrimary: {
+    backgroundColor: SF.awning,
+  },
+  buttonSecondary: {
+    backgroundColor: SF.paper,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+  },
+  buttonIcon: {
+    marginRight: SPACE.sm,
+  },
+  buttonLabelPrimary: {
+    ...TYPE.button,
+    color: SF.paper,
+    textAlign: 'center',
+  },
+  buttonLabelSecondary: {
+    ...TYPE.label,
+    fontSize: 16,
+    color: SF.cocoa,
+    textAlign: 'center',
+    flexShrink: 1,
+  },
+  dangerLabel: {
+    color: SF.danger,
+  },
+  underline: {
+    textDecorationLine: 'underline',
   },
 });
 

@@ -11,7 +11,7 @@ import React, { useState, useCallback } from 'react';
 import {
   View,
   Text,
-  TouchableOpacity,
+  Pressable,
   StyleSheet,
   ScrollView,
 } from 'react-native';
@@ -22,7 +22,18 @@ import {
   calculatePriceDifference,
   isVariantInStock,
 } from '../../services/products/VariantService';
-import { WHOLESALER_COLORS } from '../../constants/colors';
+import { SF, RADIUS, TYPE } from '../../constants/shopfront';
+import { tapHaptic } from '../../utils/haptics';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+
+const TEXTS = {
+  outOfStock: 'Out of stock',
+  size: 'Size',
+  flavor: 'Flavor',
+  color: 'Color',
+  weight: 'Weight',
+  pack: 'Pack',
+};
 
 interface VariantSelectorProps {
   /** Available variants for the product */
@@ -54,6 +65,14 @@ const VariantSelector: React.FC<VariantSelectorProps> = ({
   displayMode = 'chips',
   showPriceDiff = true,
 }) => {
+  const { t } = useInstantTranslation(TEXTS);
+  const groupLabels: Record<string, string> = {
+    Size: t.size,
+    Flavor: t.flavor,
+    Color: t.color,
+    Weight: t.weight,
+    Pack: t.pack,
+  };
   // Group variants by type for organized display
   const getVariantsByType = useCallback((type: VariantType): ProductVariant[] => {
     return variants
@@ -73,7 +92,7 @@ const VariantSelector: React.FC<VariantSelectorProps> = ({
     const priceDiff = calculatePriceDifference(basePrice, variant.price);
 
     return (
-      <TouchableOpacity
+      <Pressable
         key={variant.id}
         style={[
           styles.chip,
@@ -81,12 +100,16 @@ const VariantSelector: React.FC<VariantSelectorProps> = ({
           !inStock && styles.chipOutOfStock,
           displayMode === 'compact' && styles.chipCompact,
         ]}
-        onPress={() => onVariantSelect(variant)}
+        onPress={() => {
+          tapHaptic();
+          onVariantSelect(variant);
+        }}
         disabled={!inStock}
-        activeOpacity={0.7}
+        hitSlop={CHIP_SLOP}
+        android_ripple={{ color: SF.cream2 }}
         accessibilityRole="button"
         accessibilityState={{ selected, disabled: !inStock }}
-        accessibilityLabel={`${variant.variant_value}${!inStock ? ', out of stock' : ''}`}
+        accessibilityLabel={`${variant.variant_value}${!inStock ? `, ${t.outOfStock}` : ''}`}
       >
         <Text
           style={[
@@ -106,6 +129,7 @@ const VariantSelector: React.FC<VariantSelectorProps> = ({
             style={[
               styles.priceDiff,
               priceDiff.difference > 0 ? styles.priceDiffPositive : styles.priceDiffNegative,
+              selected && styles.priceDiffSelected,
               displayMode === 'compact' && styles.priceDiffCompact,
             ]}
           >
@@ -115,9 +139,9 @@ const VariantSelector: React.FC<VariantSelectorProps> = ({
 
         {/* Out of stock label */}
         {!inStock && (
-          <Text style={styles.outOfStockLabel}>Out of Stock</Text>
+          <Text style={styles.outOfStockLabel}>{t.outOfStock}</Text>
         )}
-      </TouchableOpacity>
+      </Pressable>
     );
   };
 
@@ -129,7 +153,7 @@ const VariantSelector: React.FC<VariantSelectorProps> = ({
 
     return (
       <View key={group.type} style={styles.groupContainer}>
-        <Text style={styles.groupLabel}>{group.display_name}</Text>
+        <Text style={styles.groupLabel}>{groupLabels[group.display_name] || group.display_name}</Text>
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -187,86 +211,89 @@ function createGroupsFromVariants(variants: ProductVariant[]): VariantGroup[] {
   return groups;
 }
 
+// Chips are 44dp tall; hitSlop brings the touch target to 48dp.
+const CHIP_HEIGHT = 44;
+const CHIP_SLOP = { top: 2, bottom: 2, left: 0, right: 0 };
+
 const styles = StyleSheet.create({
   container: {
-    marginVertical: 8,
+    marginVertical: 4,
   },
   groupContainer: {
     marginBottom: 12,
   },
   groupLabel: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: WHOLESALER_COLORS.darkGrey,
+    ...TYPE.label,
+    color: SF.cocoa,
     marginBottom: 8,
-    paddingHorizontal: 4,
   },
   chipsContainer: {
     flexDirection: 'row',
-    paddingHorizontal: 4,
-    gap: 8,
+    paddingVertical: 2,
   },
   chip: {
     paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 20,
-    backgroundColor: WHOLESALER_COLORS.surface,
-    borderWidth: 1,
-    borderColor: WHOLESALER_COLORS.lightGrey,
+    minHeight: CHIP_HEIGHT,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.paper,
+    borderWidth: 1.5,
+    borderColor: SF.line,
     flexDirection: 'row',
     alignItems: 'center',
     marginRight: 8,
+    overflow: 'hidden',
   },
   chipCompact: {
     paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 16,
   },
   chipSelected: {
-    backgroundColor: WHOLESALER_COLORS.primaryLight,
-    borderColor: WHOLESALER_COLORS.primary,
+    backgroundColor: SF.cocoa,
+    borderColor: SF.cocoa,
   },
   chipOutOfStock: {
-    backgroundColor: WHOLESALER_COLORS.surface,
-    borderColor: WHOLESALER_COLORS.lightGrey,
-    opacity: 0.6,
+    backgroundColor: SF.wash,
+    borderColor: SF.line,
   },
   chipText: {
-    fontSize: 14,
-    color: WHOLESALER_COLORS.darkGrey,
-    fontWeight: '500',
-  },
-  chipTextCompact: {
-    fontSize: 12,
-  },
-  chipTextSelected: {
-    color: WHOLESALER_COLORS.primary,
+    fontSize: 16,
+    lineHeight: 21,
+    color: SF.cocoa,
     fontWeight: '600',
   },
+  chipTextCompact: {
+    fontSize: 14,
+    lineHeight: 19,
+  },
+  chipTextSelected: {
+    color: SF.onCocoa,
+  },
   chipTextOutOfStock: {
-    color: WHOLESALER_COLORS.mediumGrey,
+    color: SF.ink2,
     textDecorationLine: 'line-through',
   },
   priceDiff: {
-    fontSize: 12,
+    fontSize: 14,
+    lineHeight: 19,
     marginLeft: 6,
-    fontWeight: '500',
+    fontWeight: '600',
   },
   priceDiffCompact: {
-    fontSize: 10,
     marginLeft: 4,
   },
   priceDiffPositive: {
-    color: WHOLESALER_COLORS.error,
+    color: SF.ink2,
   },
   priceDiffNegative: {
-    color: WHOLESALER_COLORS.success,
+    color: SF.save,
+  },
+  priceDiffSelected: {
+    color: SF.onCocoa2,
   },
   outOfStockLabel: {
-    fontSize: 10,
-    color: WHOLESALER_COLORS.error,
+    fontSize: 14,
+    lineHeight: 19,
+    color: SF.ink2,
     marginLeft: 6,
-    fontWeight: '500',
   },
 });
 

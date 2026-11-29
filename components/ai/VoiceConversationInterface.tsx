@@ -9,9 +9,12 @@
  * User: "I want to order rice"
  * AI: "Sure! What type of rice would you like? We have Basmati, Sona Masoori, and Ponni rice."
  * User: "5kg of nirmal rice, 10 pieces"
- * AI: "I found Nirmal atta rice. Adding 10 pieces of 5kg each to your cart. The total is ₹4,500. Should I place this order?"
- * User: "Yes, place the order"
- * AI: "Order placed successfully! Your order ID is #12345. Anything else?"
+ * AI: "I found Nirmal atta rice. Adding 10 pieces of 5kg each. Please check the list on your screen and tap Confirm Order."
+ * User taps "Confirm Order" on the review card -> order is placed.
+ *
+ * Safety: an order is only ever placed when the user taps Confirm Order on the
+ * OrderReviewCard. A spoken "yes" shows the card instead of placing the order, and
+ * the AI is told never to call place_order in this mode.
  */
 
 import React, { useState, useEffect, useRef } from 'react';
@@ -25,14 +28,25 @@ import {
     Animated,
     Dimensions,
     ActivityIndicator,
-    Alert,
 } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { LinearGradient } from 'expo-linear-gradient';
-import { COLORS } from '../../constants/theme';
+import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
+import { DisplayText } from '../shopfront/DisplayText';
+import { isReducedMotion } from '../../hooks/useReducedMotion';
 import { getNativeVoiceService } from '../../services/voice/nativeVoiceService';
 import { useLanguage } from '../../contexts/LanguageContext';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { callSupport } from '../../constants/support';
+import { classifyError, userFacingError, withTimeout } from '../../utils/userFacingError';
+import OrderReviewCard, { OrderReviewItem } from './OrderReviewCard';
+import {
+    classifyVoiceError,
+    ensureMicPermission,
+    isConfirmIntent,
+    openAppSettings,
+} from './voiceHelpers';
+import { bedrockAIService } from '../../services/aiAgent/bedrockAIService';
 
 interface ConversationMessage {
     id: string;
@@ -59,95 +73,203 @@ type ConversationState =
     | 'order_complete'
     | 'error';
 
+type VoiceProblemState = 'permission' | 'blocked' | 'unavailable' | 'other' | null;
+
+const ORDER_FAILED_EN = 'Could not place your order. Please try again.';
+
+const TEXTS = {
+    headerTitle: 'Order by voice',
+    headerSubtitle: 'Talk to Dai to place your order',
+    welcome: "Hi! I'm Dai. Tell me what you want to order. For example, say: I want 5 kg rice.",
+    tapMicToStart: 'Tap the microphone to start',
+    tapMicToSpeak: 'Tap the microphone to speak',
+    daiSpeaking: 'Dai is speaking...',
+    daiThinking: 'Dai is thinking...',
+    listening: 'Listening... speak now',
+    processing: 'Processing...',
+    noSpeech: "I didn't catch that. Tap the microphone and try again.",
+    troubleProcessing: 'Sorry, I could not understand that. Please try again.',
+    checkAndConfirm: 'Please check the list on your screen and tap Confirm Order.',
+    nothingToConfirm: 'There is nothing to order yet. Tell me what you want, for example: 5 kg rice.',
+    orderPlaced: 'Order placed successfully!',
+    orderNumber: 'Order number',
+    orderUncertain: 'We could not confirm your order. Please check My Orders before trying again.',
+    orderCancelled: 'Order cancelled. Tell me if you want anything else.',
+    micDenied: 'We need the microphone to hear your order. Tap Try Again to allow it, or call us to order.',
+    micBlocked: 'The microphone is turned off for Dukaaon. Open Settings and allow the microphone, or call us to order.',
+    voiceUnavailable: 'Voice ordering does not work on this phone. Please type your order or call us.',
+    voiceTrouble: 'Voice is not working right now. Please try again, or call us to order.',
+    callUsInstead: 'Call us instead',
+    openSettings: 'Open Settings',
+    tryAgain: 'Try Again',
+    done: 'Done',
+    skip: 'Skip',
+    endConversation: 'End Conversation',
+    close: 'Close',
+    myOrders: 'My Orders',
+};
+type TextKey = keyof typeof TEXTS;
+
+// Instructions for the AI in voice mode. Sent as the first (system) message.
+const buildSystemContext = (spokenLanguage: string) => `You are Dai, a helpful voice shopping assistant for Dukaaon marketplace.
+You are having a voice conversation with a customer who wants to order products.
+Keep your responses concise and conversational (2-3 sentences max) since they will be spoken aloud.
+
+IMPORTANT: When the user wants to order something:
+1. First, use the search_products function to find products. Include a quantity parameter if the user mentions one.
+2. When products are found, mention the top 1-2 options with their prices and seller info.
+3. If the user confirms or selects a product, use the add_to_cart function with the product_id and quantity.
+4. NEVER call the place_order function in this voice mode. The app shows the customer an order list with a Confirm Order button, and only the customer can place the order by tapping it.
+5. When the customer says they want to place the order, tell them to check the list on their screen and tap Confirm Order.
+
+When searching for products, ALWAYS specify the requested_quantity parameter if the user mentions a quantity.
+When adding to cart, use the product_id from the search results.
+
+Current context: Voice conversation mode - keep responses brief and natural.
+IMPORTANT: Respond in the SAME language the user is speaking. The user is speaking in ${spokenLanguage === 'en' ? 'English' : spokenLanguage}.`;
+
+// Map short language codes to speech recognition codes
+const getSpeechCode = (langCode: string): string => {
+    const speechCodeMap: Record<string, string> = {
+        'en': 'en-US',
+        'hi': 'hi-IN',
+        'ml': 'ml-IN',
+        'ta': 'ta-IN',
+        'te': 'te-IN',
+        'kn': 'kn-IN',
+        'mr': 'mr-IN',
+        'bn': 'bn-IN',
+        'pa': 'pa-IN',
+    };
+    return speechCodeMap[langCode] || langCode;
+};
+
+// Simple language detection based on character patterns
+const detectLanguage = (text: string): string => {
+    if (!text) return 'en';
+
+    // Check for non-ASCII characters (regional languages)
+    const hasDevanagari = /[\u0900-\u097F]/.test(text); // Hindi, Marathi
+    const hasMalayalam = /[\u0D00-\u0D7F]/.test(text);
+    const hasTamil = /[\u0B80-\u0BFF]/.test(text);
+    const hasTelugu = /[\u0C00-\u0C7F]/.test(text);
+    const hasKannada = /[\u0C80-\u0CFF]/.test(text);
+    const hasBengali = /[\u0980-\u09FF]/.test(text);
+    const hasGurmukhi = /[\u0A00-\u0A7F]/.test(text); // Punjabi
+
+    if (hasMalayalam) return 'ml';
+    if (hasTamil) return 'ta';
+    if (hasTelugu) return 'te';
+    if (hasKannada) return 'kn';
+    if (hasBengali) return 'bn';
+    if (hasGurmukhi) return 'pa';
+    if (hasDevanagari) return 'hi'; // Could also be Marathi
+
+    // Default to English if no regional script detected
+    return 'en';
+};
+
+// Remove markdown, JSON and emojis so TTS reads only words.
+const cleanForSpeech = (raw: string): string => {
+    let content = raw;
+    // Truncate long responses for voice
+    if (content.length > 400) {
+        const sentences = content.split(/[.!?]+/).filter(s => s.trim());
+        content = sentences.slice(0, 4).join('. ') + '.';
+    }
+    return content
+        .replace(/\*\*/g, '')
+        .replace(/\*/g, '')
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/\{[\s\S]*?\}/g, '')
+        .replace(/\[[\s\S]*?\]/g, '')
+        .replace(/\n\n+/g, ' ')
+        .replace(/[\u{1F600}-\u{1F64F}]/gu, '') // Emoticons
+        .replace(/[\u{1F300}-\u{1F5FF}]/gu, '') // Misc Symbols and Pictographs
+        .replace(/[\u{1F680}-\u{1F6FF}]/gu, '') // Transport and Map
+        .replace(/[\u{1F700}-\u{1F77F}]/gu, '') // Alchemical Symbols
+        .replace(/[\u{1F780}-\u{1F7FF}]/gu, '') // Geometric Shapes Extended
+        .replace(/[\u{1F800}-\u{1F8FF}]/gu, '') // Supplemental Arrows-C
+        .replace(/[\u{1F900}-\u{1F9FF}]/gu, '') // Supplemental Symbols and Pictographs
+        .replace(/[\u{1FA00}-\u{1FA6F}]/gu, '') // Chess Symbols
+        .replace(/[\u{1FA70}-\u{1FAFF}]/gu, '') // Symbols and Pictographs Extended-A
+        .replace(/[\u{2600}-\u{26FF}]/gu, '')   // Misc symbols (sun, cloud, etc.)
+        .replace(/[\u{2700}-\u{27BF}]/gu, '')   // Dingbats (✓, ✗, etc.)
+        .replace(/[\u{2300}-\u{23FF}]/gu, '')   // Misc Technical
+        .replace(/[\u{2B50}-\u{2B55}]/gu, '')   // Stars
+        .replace(/[\u{200D}]/gu, '')            // Zero width joiner
+        .replace(/[\u{FE0F}]/gu, '')            // Variation selector
+        .replace(/\s+/g, ' ')                   // Collapse multiple spaces
+        .trim();
+};
+
 const VoiceConversationInterface: React.FC<VoiceConversationInterfaceProps> = ({
     userId,
     visible,
     onClose,
     onOrderComplete,
-    language = 'en-US',
 }) => {
     const { currentLanguage } = useLanguage();
+    const { t } = useInstantTranslation(TEXTS);
     const [conversationState, setConversationState] = useState<ConversationState>('idle');
+    // Messages live in a ref so the auto-listen loop (whose callbacks were created on an
+    // earlier render) always sends the full conversation; state mirrors it for rendering.
     const [messages, setMessages] = useState<ConversationMessage[]>([]);
+    const messagesRef = useRef<ConversationMessage[]>([]);
     const [currentTranscript, setCurrentTranscript] = useState('');
+    const transcriptRef = useRef('');
     const [isListening, setIsListening] = useState(false);
     const [isSpeaking, setIsSpeaking] = useState(false);
-    const [statusText, setStatusText] = useState('Tap the microphone to start');
+    const [statusKey, setStatusKey] = useState<TextKey>('tapMicToStart');
+    const [voiceProblem, setVoiceProblem] = useState<VoiceProblemState>(null);
     const [voiceService] = useState(() => getNativeVoiceService());
-    const [detectedLanguage, setDetectedLanguage] = useState<string>('en');
 
-    // Map short language codes to speech recognition codes
-    const getSpeechCode = (langCode: string): string => {
-        const speechCodeMap: Record<string, string> = {
-            'en': 'en-US',
-            'hi': 'hi-IN',
-            'ml': 'ml-IN',
-            'ta': 'ta-IN',
-            'te': 'te-IN',
-            'kn': 'kn-IN',
-            'mr': 'mr-IN',
-            'bn': 'bn-IN',
-            'pa': 'pa-IN',
-        };
-        return speechCodeMap[langCode] || langCode;
-    };
+    // Items the user has chosen; shown on the review card. Placing the order needs a tap.
+    const [reviewItems, setReviewItems] = useState<OrderReviewItem[]>([]);
+    const reviewItemsRef = useRef<OrderReviewItem[]>([]);
+    const [reviewVersion, setReviewVersion] = useState(0);
+    const [isPlacingOrder, setIsPlacingOrder] = useState(false);
+    const searchIndexRef = useRef<Map<string, any>>(new Map());
 
-    // Simple language detection based on character patterns
-    const detectLanguage = (text: string): string => {
-        if (!text) return 'en';
-
-        // Check for non-ASCII characters (regional languages)
-        const hasDevanagari = /[\u0900-\u097F]/.test(text); // Hindi, Marathi
-        const hasMalayalam = /[\u0D00-\u0D7F]/.test(text);
-        const hasTamil = /[\u0B80-\u0BFF]/.test(text);
-        const hasTelugu = /[\u0C00-\u0C7F]/.test(text);
-        const hasKannada = /[\u0C80-\u0CFF]/.test(text);
-        const hasBengali = /[\u0980-\u09FF]/.test(text);
-        const hasGurmukhi = /[\u0A00-\u0A7F]/.test(text); // Punjabi
-
-        if (hasMalayalam) return 'ml';
-        if (hasTamil) return 'ta';
-        if (hasTelugu) return 'te';
-        if (hasKannada) return 'kn';
-        if (hasBengali) return 'bn';
-        if (hasGurmukhi) return 'pa';
-        if (hasDevanagari) return 'hi'; // Could also be Marathi
-
-        // Default to English if no regional script detected
-        return 'en';
-    };
-
-    // Get the speech recognition code for the current language
+    // Latest values for async callbacks created on earlier renders.
+    const tRef = useRef(t);
+    tRef.current = t;
     const speechCode = getSpeechCode(currentLanguage);
+    const speechCodeRef = useRef(speechCode);
+    speechCodeRef.current = speechCode;
+    const activeRef = useRef(false);
+    const conversationIdRef = useRef<string>('');
+    const listenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     // Animation values
     const pulseAnimation = useRef(new Animated.Value(1)).current;
     const waveAnimation = useRef(new Animated.Value(0)).current;
     const scrollViewRef = useRef<ScrollView>(null);
 
-    // Conversation context for AI
-    const conversationContextRef = useRef<{
-        cart: any[];
-        currentIntent: string | null;
-        awaitingConfirmation: boolean;
-    }>({
-        cart: [],
-        currentIntent: null,
-        awaitingConfirmation: false,
-    });
+    const appendMessage = (message: ConversationMessage) => {
+        messagesRef.current = [...messagesRef.current, message];
+        setMessages(messagesRef.current);
+    };
+
+    const updateReviewItems = (items: OrderReviewItem[]) => {
+        reviewItemsRef.current = items;
+        setReviewItems(items);
+        setReviewVersion(v => v + 1);
+    };
 
     // Auto-scroll to bottom when messages change
     useEffect(() => {
-        if (scrollViewRef.current && messages.length > 0) {
+        if (scrollViewRef.current && (messages.length > 0 || reviewItems.length > 0)) {
             setTimeout(() => {
                 scrollViewRef.current?.scrollToEnd({ animated: true });
             }, 100);
         }
-    }, [messages]);
+    }, [messages, reviewItems]);
 
     // Cleanup on unmount or close
     useEffect(() => {
         return () => {
+            activeRef.current = false;
             stopAllAudio();
         };
     }, []);
@@ -155,13 +277,18 @@ const VoiceConversationInterface: React.FC<VoiceConversationInterfaceProps> = ({
     // Start conversation when modal becomes visible
     useEffect(() => {
         if (visible) {
+            activeRef.current = true;
+            conversationIdRef.current = `voice_${userId}_${Date.now()}`;
             startConversation();
         } else {
+            activeRef.current = false;
             resetConversation();
         }
     }, [visible]);
 
+    // Listening indicators: they loop only while listening, and not at all under Reduce Motion.
     const startPulseAnimation = () => {
+        if (isReducedMotion()) return;
         Animated.loop(
             Animated.sequence([
                 Animated.timing(pulseAnimation, {
@@ -184,6 +311,10 @@ const VoiceConversationInterface: React.FC<VoiceConversationInterfaceProps> = ({
     };
 
     const startWaveAnimation = () => {
+        if (isReducedMotion()) {
+            waveAnimation.setValue(0.5);
+            return;
+        }
         Animated.loop(
             Animated.timing(waveAnimation, {
                 toValue: 1,
@@ -198,7 +329,15 @@ const VoiceConversationInterface: React.FC<VoiceConversationInterfaceProps> = ({
         waveAnimation.setValue(0);
     };
 
+    const clearListenTimer = () => {
+        if (listenTimerRef.current) {
+            clearTimeout(listenTimerRef.current);
+            listenTimerRef.current = null;
+        }
+    };
+
     const stopAllAudio = async () => {
+        clearListenTimer();
         try {
             await voiceService.stopSpeaking();
             await voiceService.cancel();
@@ -212,81 +351,98 @@ const VoiceConversationInterface: React.FC<VoiceConversationInterfaceProps> = ({
     };
 
     const resetConversation = () => {
+        messagesRef.current = [];
         setMessages([]);
+        transcriptRef.current = '';
         setCurrentTranscript('');
         setConversationState('idle');
-        setStatusText('Tap the microphone to start');
-        conversationContextRef.current = {
-            cart: [],
-            currentIntent: null,
-            awaitingConfirmation: false,
-        };
+        setStatusKey('tapMicToStart');
+        setVoiceProblem(null);
+        reviewItemsRef.current = [];
+        setReviewItems([]);
+        searchIndexRef.current = new Map();
+        setIsPlacingOrder(false);
         stopAllAudio();
     };
 
-    const startConversation = async () => {
-        // Add welcome message from AI
-        const welcomeMessage: ConversationMessage = {
-            id: `ai_welcome_${Date.now()}`,
-            role: 'assistant',
-            content: "Hi! I'm Dai, your shopping assistant. How can I help you today? You can say things like 'I want to order rice' or 'Show me vegetables'.",
-            timestamp: new Date(),
-        };
-
-        setMessages([welcomeMessage]);
-        setConversationState('speaking');
-        setStatusText('Dai is speaking...');
+    const speak = async (text: string, code: string = speechCodeRef.current) => {
+        if (!text) return;
         setIsSpeaking(true);
-
         try {
-            // Speak the welcome message
-            await voiceService.speak(welcomeMessage.content, speechCode);
-            setIsSpeaking(false);
-
-            // Automatically start listening after welcome
-            await startListening();
+            await voiceService.speak(cleanForSpeech(text), code);
         } catch (error) {
-            console.error('[VoiceConversation] Error speaking welcome:', error);
+            console.error('[VoiceConversation] Error speaking:', error);
+        } finally {
             setIsSpeaking(false);
-            setConversationState('waiting_for_input');
-            setStatusText('Tap the microphone to speak');
         }
     };
 
+    const startConversation = async () => {
+        // Welcome is spoken in the app language, so it must be translated first.
+        const welcomeText = tRef.current.welcome;
+        appendMessage({
+            id: `ai_welcome_${Date.now()}`,
+            role: 'assistant',
+            content: welcomeText,
+            timestamp: new Date(),
+        });
+        setConversationState('speaking');
+        setStatusKey('daiSpeaking');
+
+        await speak(welcomeText);
+        if (!activeRef.current) return;
+
+        // Automatically start listening after welcome
+        await startListening();
+    };
+
+    const showVoiceProblem = (problem: Exclude<VoiceProblemState, null>) => {
+        setVoiceProblem(problem);
+        setConversationState('waiting_for_input');
+        setStatusKey('tapMicToSpeak');
+    };
+
     const startListening = async () => {
+        if (!activeRef.current) return;
+        setVoiceProblem(null);
         try {
             if (!voiceService.isAvailable()) {
-                Alert.alert(
-                    'Voice Not Available',
-                    'Voice recognition requires a native build (APK). Please type your message instead.'
-                );
+                showVoiceProblem('unavailable');
                 return;
             }
 
-            // Stop any ongoing speech first
-            if (isSpeaking) {
-                await voiceService.stopSpeaking();
-                setIsSpeaking(false);
+            const permission = await ensureMicPermission();
+            if (permission !== 'granted') {
+                showVoiceProblem(permission === 'blocked' ? 'blocked' : 'permission');
+                return;
             }
+            if (!activeRef.current) return;
+
+            // Stop any ongoing speech first
+            await voiceService.stopSpeaking();
+            setIsSpeaking(false);
 
             setConversationState('listening');
             setIsListening(true);
+            transcriptRef.current = '';
             setCurrentTranscript('');
-            setStatusText('Listening... speak now');
+            setStatusKey('listening');
             startPulseAnimation();
             startWaveAnimation();
 
-            console.log('[VoiceConversation] Starting to listen with language:', speechCode);
+            console.log('[VoiceConversation] Starting to listen with language:', speechCodeRef.current);
 
+            let errorReported = false;
             const started = await voiceService.startListening(
-                speechCode,
+                speechCodeRef.current,
                 // onResult callback
                 (result) => {
-                    console.log('[VoiceConversation] Speech result:', result.text, 'isFinal:', result.isFinal);
+                    transcriptRef.current = result.text;
                     setCurrentTranscript(result.text);
 
                     if (result.isFinal && result.text.trim()) {
                         // Stop listening and process the result
+                        clearListenTimer();
                         setIsListening(false);
                         stopPulseAnimation();
                         stopWaveAnimation();
@@ -295,55 +451,56 @@ const VoiceConversationInterface: React.FC<VoiceConversationInterfaceProps> = ({
                 },
                 // onError callback
                 (error) => {
+                    errorReported = true;
+                    clearListenTimer();
                     console.log('[VoiceConversation] Speech recognition ended:', error);
                     setIsListening(false);
                     stopPulseAnimation();
                     stopWaveAnimation();
 
-                    // Check if this is a "no match" error (user didn't speak or speech wasn't recognized)
-                    const isNoMatch = error.includes('No match') || error.includes('7/');
-                    const isTimeout = error.includes('timeout') || error.includes('Timeout');
-
-                    if (isNoMatch || isTimeout) {
-                        // This is normal - user just didn't speak or wasn't recognized
+                    const kind = classifyVoiceError(error);
+                    if (kind === 'no_match') {
+                        // Normal: the user didn't speak or wasn't understood
                         setConversationState('waiting_for_input');
-                        setStatusText("I didn't catch that. Tap the mic to try again.");
+                        setStatusKey('noSpeech');
                     } else {
-                        // Actual error
-                        console.error('[VoiceConversation] Actual speech error:', error);
-                        setConversationState('waiting_for_input');
-                        setStatusText('Voice recognition issue. Tap to retry.');
+                        console.error('[VoiceConversation] Speech error:', error);
+                        showVoiceProblem(kind);
                     }
                 }
             );
 
             if (!started) {
-                throw new Error('Failed to start speech recognition');
+                setIsListening(false);
+                stopPulseAnimation();
+                stopWaveAnimation();
+                if (!errorReported) showVoiceProblem('other');
+                return;
             }
 
             // Auto-stop after 15 seconds if no final result
-            setTimeout(() => {
+            clearListenTimer();
+            listenTimerRef.current = setTimeout(() => {
                 if (voiceService.isCurrentlyListening()) {
                     console.log('[VoiceConversation] Auto-stopping after timeout');
                     stopListeningAndProcess();
                 }
             }, 15000);
 
-        } catch (error: any) {
+        } catch (error) {
             console.error('[VoiceConversation] Error starting listening:', error);
             setIsListening(false);
             stopPulseAnimation();
             stopWaveAnimation();
-            setConversationState('waiting_for_input');
-            setStatusText('Tap the microphone to speak');
-
-            Alert.alert('Voice Error', error.message || 'Failed to start voice recognition');
+            const kind = classifyVoiceError(error);
+            showVoiceProblem(kind === 'no_match' ? 'other' : kind);
         }
     };
 
     const stopListeningAndProcess = async () => {
+        clearListenTimer();
         try {
-            setStatusText('Processing...');
+            setStatusKey('processing');
             const finalText = await voiceService.stopListening();
             setIsListening(false);
             stopPulseAnimation();
@@ -351,267 +508,324 @@ const VoiceConversationInterface: React.FC<VoiceConversationInterfaceProps> = ({
 
             if (finalText && finalText.trim()) {
                 handleUserInput(finalText.trim());
-            } else if (currentTranscript.trim()) {
-                handleUserInput(currentTranscript.trim());
+            } else if (transcriptRef.current.trim()) {
+                handleUserInput(transcriptRef.current.trim());
             } else {
                 setConversationState('waiting_for_input');
-                setStatusText('No speech detected. Tap to try again.');
+                setStatusKey('noSpeech');
             }
         } catch (error) {
             console.error('[VoiceConversation] Error stopping:', error);
             setConversationState('waiting_for_input');
-            setStatusText('Tap the microphone to speak');
+            setStatusKey('tapMicToSpeak');
         }
     };
 
     const handleUserInput = async (text: string) => {
+        if (!activeRef.current) return;
         // Detect language from the user's speech
         const spokenLanguage = detectLanguage(text);
-        setDetectedLanguage(spokenLanguage);
-        console.log('[VoiceConversation] Detected language:', spokenLanguage, 'from text:', text.substring(0, 50));
 
-        // Add user message to conversation
-        const userMessage: ConversationMessage = {
+        appendMessage({
             id: `user_${Date.now()}`,
             role: 'user',
             content: text,
             timestamp: new Date(),
-        };
-
-        setMessages(prev => [...prev, userMessage]);
+        });
+        transcriptRef.current = '';
         setCurrentTranscript('');
+
+        // A spoken "yes" never places an order: point the user at the review card
+        // (or say there is nothing to confirm yet).
+        if (isConfirmIntent(text) && (reviewItemsRef.current.length > 0 || messagesRef.current.length <= 2)) {
+            const reply = reviewItemsRef.current.length > 0 ? tRef.current.checkAndConfirm : tRef.current.nothingToConfirm;
+            appendMessage({ id: `ai_confirm_${Date.now()}`, role: 'assistant', content: reply, timestamp: new Date() });
+            setConversationState('speaking');
+            setStatusKey('daiSpeaking');
+            await speak(reply);
+            if (reviewItemsRef.current.length > 0) {
+                setConversationState('waiting_for_input');
+                setStatusKey('checkAndConfirm');
+            } else {
+                await startListening();
+            }
+            return;
+        }
+
         setConversationState('processing');
-        setStatusText('Dai is thinking...');
+        setStatusKey('daiThinking');
 
         try {
-            // Get AI response with detected language
-            const aiResponse = await getAIResponse(text, spokenLanguage);
+            const aiResponse = await getAIResponse(spokenLanguage);
+            if (!activeRef.current) return;
 
-            // Add AI message to conversation
-            const aiMessage: ConversationMessage = {
+            appendMessage({
                 id: `ai_${Date.now()}`,
                 role: 'assistant',
                 content: aiResponse.content,
                 timestamp: new Date(),
-            };
-
-            setMessages(prev => [...prev, aiMessage]);
+            });
 
             // Speak the AI response in the detected spoken language
             setConversationState('speaking');
-            setStatusText('Dai is speaking...');
-            setIsSpeaking(true);
+            setStatusKey('daiSpeaking');
+            await speak(aiResponse.content, getSpeechCode(spokenLanguage));
+            if (!activeRef.current) return;
 
-            try {
-                // Use the detected spoken language for TTS response
-                const ttsSpeechCode = getSpeechCode(spokenLanguage);
-                await voiceService.speak(aiResponse.content, ttsSpeechCode);
-            } catch (speakError) {
-                console.error('[VoiceConversation] Error speaking response:', speakError);
-            }
+            // Continue the conversation - start listening again
+            await startListening();
 
-            setIsSpeaking(false);
-
-            // Check if order is complete
-            if (aiResponse.orderComplete) {
-                setConversationState('order_complete');
-                setStatusText('Order placed successfully!');
-
-                if (onOrderComplete && aiResponse.orderId) {
-                    onOrderComplete(aiResponse.orderId, aiResponse.orderItems || []);
-                }
-
-                // Auto-close after showing success
-                setTimeout(() => {
-                    onClose();
-                }, 3000);
-            } else {
-                // Continue the conversation - start listening again
-                await startListening();
-            }
-
-        } catch (error: any) {
+        } catch (error) {
             console.error('[VoiceConversation] Error processing:', error);
+            if (!activeRef.current) return;
 
-            const errorMessage: ConversationMessage = {
+            const errorText = userFacingError(error, TEXTS.troubleProcessing);
+            appendMessage({
                 id: `ai_error_${Date.now()}`,
                 role: 'assistant',
-                content: "I'm sorry, I had trouble processing that. Could you please try again?",
+                content: errorText,
                 timestamp: new Date(),
-            };
-
-            setMessages(prev => [...prev, errorMessage]);
+            });
             setConversationState('waiting_for_input');
-            setStatusText('Tap the microphone to try again');
-
-            // Speak the error message
-            try {
-                setIsSpeaking(true);
-                await voiceService.speak(errorMessage.content, speechCode);
-                setIsSpeaking(false);
-            } catch (speakError) {
-                console.error('[VoiceConversation] Error speaking error message:', speakError);
-                setIsSpeaking(false);
-            }
+            setStatusKey('tapMicToSpeak');
+            await speak(errorText);
         }
     };
 
-    const getAIResponse = async (userInput: string, spokenLanguage: string = 'en'): Promise<{
-        content: string;
-        orderComplete?: boolean;
-        orderId?: string;
-        orderItems?: any[];
-        searchResults?: any[];
-    }> => {
-        try {
-            // Import the AI service
-            const { reactNativeAIService } = await import('../../services/aiAgent/reactNativeAIService');
+    // Turn add_to_cart calls / order_items from the AI into review-card items.
+    const collectReviewItems = (response: any) => {
+        const searchResults: any[] = response?.search_results || [];
+        searchResults.forEach(item => {
+            if (item?.product_id) searchIndexRef.current.set(item.product_id, item);
+        });
 
-            // Build conversation history for AI context
-            const aiMessages = messages.map(msg => ({
+        const next = [...reviewItemsRef.current];
+        const upsert = (item: OrderReviewItem) => {
+            const existing = next.findIndex(i => i.product_id === item.product_id);
+            if (existing >= 0) next[existing] = { ...next[existing], quantity: item.quantity };
+            else next.push(item);
+        };
+
+        for (const call of response?.function_calls || []) {
+            if (call?.name !== 'add_to_cart') continue;
+            const productId = call.parameters?.product_id;
+            const product = productId ? searchIndexRef.current.get(productId) : null;
+            if (!product) {
+                console.log('[VoiceConversation] add_to_cart for unknown product, not shown:', productId);
+                continue;
+            }
+            const minQty = product.min_quantity || 1;
+            upsert({
+                id: `voice_${productId}`,
+                product_id: productId,
+                name: product.name,
+                quantity: Math.max(Number(call.parameters?.quantity) || minQty, minQty),
+                unit_price: product.price || product.unit_price || 0,
+                unit: product.unit,
+                image_url: product.image_url,
+                min_quantity: minQty,
+                seller_name: product.seller_name,
+            });
+        }
+
+        for (const item of response?.order_items || []) {
+            if (!item?.product_id) continue;
+            upsert({
+                id: item.id || `voice_${item.product_id}`,
+                product_id: item.product_id,
+                name: item.name,
+                quantity: item.quantity || item.min_quantity || 1,
+                unit_price: item.unit_price || item.price || 0,
+                unit: item.unit,
+                image_url: item.image_url,
+                min_quantity: item.min_quantity || 1,
+                seller_name: item.seller_name,
+            });
+        }
+
+        const changed =
+            next.length !== reviewItemsRef.current.length ||
+            next.some((item, i) => item.product_id !== reviewItemsRef.current[i]?.product_id || item.quantity !== reviewItemsRef.current[i]?.quantity);
+        if (changed) updateReviewItems(next);
+    };
+
+    // Index raw search_products / get_products_by_category rows so add_to_cart calls can be shown.
+    const indexRawProducts = (rows: any) => {
+        if (!Array.isArray(rows)) return;
+        rows.forEach((product: any) => {
+            const productId = product?.id || product?.product_id;
+            if (!productId) return;
+            searchIndexRef.current.set(productId, {
+                product_id: productId,
+                name: product.name,
+                price: product.price ?? product.unit_price ?? 0,
+                unit: product.unit,
+                image_url: product.image_url || product.images?.[0] || '',
+                min_quantity: product.min_quantity || 1,
+                seller_name: product.profiles?.seller_details?.business_name || product.seller_name,
+            });
+        });
+    };
+
+    const getAIResponse = async (spokenLanguage: string = 'en'): Promise<{ content: string }> => {
+        // Talk to the model directly and run its function calls here, so that
+        // place_order is NEVER executed from speech. (reactNativeAIService.sendMessage
+        // executes every call the model asks for, including place_order.)
+        // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
+
+        // Full conversation so far (the user's latest message is already in the ref).
+        // The system message goes first; bedrockAIService passes it on to the model.
+        let aiMessages: any[] = [
+            { role: 'system', content: buildSystemContext(spokenLanguage), timestamp: new Date() },
+            ...messagesRef.current.map(msg => ({
                 role: msg.role,
                 content: msg.content,
                 timestamp: msg.timestamp,
-            }));
+            })),
+        ];
+        const conversationId = conversationIdRef.current || undefined;
 
-            // Add the current user message
-            aiMessages.push({
-                role: 'user' as const,
-                content: userInput,
-                timestamp: new Date(),
-            });
+        // Use the spoken language, not the app language, so the AI answers in the
+        // language the user is actually speaking.
+        let response = await withTimeout(
+            bedrockAIService.chat(aiMessages, userId, conversationId, false, spokenLanguage),
+            45000
+        );
+        const executedCalls: any[] = [];
+        let placeOrderBlocked = false;
 
-            // Add system context for voice conversation - more detailed for ordering
-            const systemContext = `You are Dai, a helpful voice shopping assistant for Dukaaon marketplace. 
-You are having a voice conversation with a customer who wants to order products.
-Keep your responses concise and conversational (2-3 sentences max) since they will be spoken aloud.
+        for (let round = 0; round < 5 && response.function_calls && response.function_calls.length > 0; round++) {
+            const calls = response.function_calls;
+            const allowed = calls.filter((call: any) => call?.name !== 'place_order');
+            const blocked = calls.length - allowed.length;
+            if (blocked > 0) placeOrderBlocked = true;
 
-IMPORTANT: When the user wants to order something:
-1. First, use the search_products function to find products. Include a quantity parameter if the user mentions one.
-2. When products are found, mention the top 1-2 options with their prices and seller info.
-3. If the user confirms or selects a product, use the add_to_cart function with the product_id and quantity.
-4. After adding to cart, ask if they want to confirm the order.
-5. When the user confirms, use the place_order function.
+            let resultsText = '';
+            if (allowed.length > 0) {
+                const { formattedResult, rawResults } = await withTimeout(
+                    bedrockAIService.executeFunctionCallsWithRaw(allowed, userId),
+                    45000
+                );
+                indexRawProducts(rawResults?.search_products);
+                indexRawProducts(rawResults?.get_products_by_category);
+                allowed.forEach((call: any) => {
+                    // Only count add_to_cart calls that did not fail.
+                    const raw = rawResults?.[call.name];
+                    if (call.name !== 'add_to_cart' || !raw?.error) executedCalls.push(call);
+                });
+                resultsText = formattedResult
+                    .replace(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g, '[IMAGE]')
+                    .substring(0, 15000);
+            }
+            if (blocked > 0) {
+                resultsText += '\n\nplace_order: NOT DONE. In voice mode only the customer can place the order, by tapping Confirm Order on the list shown on their screen. Tell them to check the list and tap Confirm Order.';
+            }
 
-When searching for products, ALWAYS specify the requested_quantity parameter if the user mentions a quantity.
-When adding to cart, use the product_id from the search results.
-
-Current context: Voice conversation mode - keep responses brief and natural.
-IMPORTANT: Respond in the SAME language the user is speaking. The user is speaking in ${spokenLanguage === 'en' ? 'English' : spokenLanguage}.`;
-
-            // Get AI response - use the spoken language, not the app language
-            // This ensures the AI responds in the language the user is actually speaking
-            const response = await reactNativeAIService.sendMessage(
-                aiMessages,
-                userId,
-                undefined,
-                spokenLanguage  // Use detected spoken language instead of app language
+            aiMessages = [
+                ...aiMessages,
+                {
+                    role: 'assistant',
+                    content: response.content && response.content.trim()
+                        ? response.content
+                        : `Executing ${calls.map((call: any) => call.name).join(', ')}...`,
+                    timestamp: new Date(),
+                },
+                {
+                    role: 'user',
+                    content: `[Function Results]\n${resultsText}\n\nBased on these results, please provide a helpful response to the user.`,
+                    timestamp: new Date(),
+                },
+            ];
+            response = await withTimeout(
+                bedrockAIService.chat(aiMessages, userId, conversationId, false, spokenLanguage),
+                45000
             );
-
-            console.log('[VoiceConversation] AI Response:', {
-                content: response.content?.substring(0, 100),
-                hasSearchResults: !!(response as any).search_results?.length,
-                hasOrderItems: !!(response as any).order_items?.length,
-                functionCalls: response.function_calls?.map(f => f.name)
-            });
-
-            // Check if order was placed
-            let orderComplete = false;
-            let orderId: string | undefined;
-            let orderItems: any[] = [];
-            let searchResults: any[] = [];
-
-            // Get search results and order items from response
-            if ((response as any).search_results) {
-                searchResults = (response as any).search_results;
-                console.log('[VoiceConversation] Found', searchResults.length, 'search results');
-            }
-
-            if ((response as any).order_items) {
-                orderItems = (response as any).order_items;
-                console.log('[VoiceConversation] Found', orderItems.length, 'order items');
-            }
-
-            if (response.function_calls) {
-                for (const call of response.function_calls) {
-                    // Cast to any to access result property which may be added at runtime
-                    const callWithResult = call as any;
-
-                    if (call.name === 'place_order' && callWithResult.result?.success) {
-                        orderComplete = true;
-                        orderId = callWithResult.result.orderId || callWithResult.result.order_id;
-                        orderItems = callWithResult.result.items || [];
-                    }
-
-                    // Log function calls for debugging
-                    console.log('[VoiceConversation] Function call:', call.name,
-                        callWithResult.result ? 'success' : 'no result');
-                }
-            }
-
-            // Keep response concise for voice
-            let content = response.content || "I'm processing your request.";
-
-            // Truncate long responses for voice
-            if (content.length > 400) {
-                const sentences = content.split(/[.!?]+/).filter(s => s.trim());
-                content = sentences.slice(0, 4).join('. ') + '.';
-            }
-
-            // Remove any markdown or special formatting
-            content = content
-                .replace(/\*\*/g, '')
-                .replace(/\*/g, '')
-                .replace(/```[\s\S]*?```/g, '')
-                .replace(/\{[\s\S]*?\}/g, '')
-                .replace(/\[[\s\S]*?\]/g, '')
-                .replace(/\n\n+/g, ' ')
-                // Remove emojis so TTS doesn't read them as words
-                .replace(/[\u{1F600}-\u{1F64F}]/gu, '') // Emoticons
-                .replace(/[\u{1F300}-\u{1F5FF}]/gu, '') // Misc Symbols and Pictographs
-                .replace(/[\u{1F680}-\u{1F6FF}]/gu, '') // Transport and Map
-                .replace(/[\u{1F700}-\u{1F77F}]/gu, '') // Alchemical Symbols
-                .replace(/[\u{1F780}-\u{1F7FF}]/gu, '') // Geometric Shapes Extended
-                .replace(/[\u{1F800}-\u{1F8FF}]/gu, '') // Supplemental Arrows-C
-                .replace(/[\u{1F900}-\u{1F9FF}]/gu, '') // Supplemental Symbols and Pictographs
-                .replace(/[\u{1FA00}-\u{1FA6F}]/gu, '') // Chess Symbols
-                .replace(/[\u{1FA70}-\u{1FAFF}]/gu, '') // Symbols and Pictographs Extended-A
-                .replace(/[\u{2600}-\u{26FF}]/gu, '')   // Misc symbols (sun, cloud, etc.)
-                .replace(/[\u{2700}-\u{27BF}]/gu, '')   // Dingbats (✓, ✗, etc.)
-                .replace(/[\u{2300}-\u{23FF}]/gu, '')   // Misc Technical
-                .replace(/[\u{2B50}-\u{2B55}]/gu, '')   // Stars
-                .replace(/[\u{200D}]/gu, '')            // Zero width joiner
-                .replace(/[\u{FE0F}]/gu, '')            // Variation selector
-                .replace(/\s+/g, ' ')                   // Collapse multiple spaces
-                .trim();
-
-            return {
-                content,
-                orderComplete,
-                orderId,
-                orderItems,
-                searchResults,
-            };
-
-        } catch (error) {
-            console.error('[VoiceConversation] AI service error:', error);
-            throw error;
         }
+
+        console.log('[VoiceConversation] AI Response:', {
+            content: response.content?.substring(0, 100),
+            functionCalls: executedCalls.map(call => call.name),
+            placeOrderBlocked,
+        });
+
+        collectReviewItems({ function_calls: executedCalls, order_items: response.order_items });
+
+        // If the model still wants to order, point the user at the review card.
+        const content = cleanForSpeech(response.content || '')
+            || (placeOrderBlocked ? tRef.current.checkAndConfirm : tRef.current.troubleProcessing);
+
+        // Nothing was placed: place_order is never executed here.
+        return { content };
+    };
+
+    // The only path that places an order: the user tapped Confirm Order.
+    const handleConfirmOrder = async (items: OrderReviewItem[]) => {
+        if (items.length === 0 || isPlacingOrder) return;
+        clearListenTimer();
+        await stopAllAudio();
+        setIsPlacingOrder(true);
+        setConversationState('processing');
+        setStatusKey('processing');
+        try {
+            // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
+            const { rawResults } = await withTimeout(
+                bedrockAIService.executeFunctionCallsWithRaw(
+                    [{
+                        name: 'place_order',
+                        parameters: {
+                            items: items.map(item => ({
+                                product_id: item.product_id,
+                                quantity: item.quantity,
+                                unit_price: item.unit_price,
+                            })),
+                        },
+                    }],
+                    userId
+                ),
+                60000
+            );
+            const result = rawResults?.place_order;
+            if (!result || result.error || !Array.isArray(result.order_ids) || result.order_ids.length === 0) {
+                throw new Error(result?.error || 'place_order returned no order');
+            }
+
+            const numbers: string[] = (result.order_numbers?.length ? result.order_numbers : result.order_ids).map(String);
+            const successText = `${tRef.current.orderPlaced} ${tRef.current.orderNumber}: ${numbers.join(', ')}`;
+            appendMessage({ id: `ai_order_${Date.now()}`, role: 'assistant', content: successText, timestamp: new Date() });
+            updateReviewItems([]);
+            setConversationState('order_complete');
+            setStatusKey('orderPlaced');
+            onOrderComplete?.(String(numbers[0]), items);
+            await speak(tRef.current.orderPlaced);
+        } catch (error) {
+            console.error('[VoiceConversation] Place order failed:', error);
+            // On a timeout the order may still have gone through: don't invite a blind retry.
+            const message = classifyError(error) === 'timeout'
+                ? tRef.current.orderUncertain
+                : userFacingError(error, ORDER_FAILED_EN);
+            appendMessage({ id: `ai_order_error_${Date.now()}`, role: 'assistant', content: message, timestamp: new Date() });
+            setConversationState('waiting_for_input');
+            setStatusKey('tapMicToSpeak');
+        } finally {
+            setIsPlacingOrder(false);
+        }
+    };
+
+    const handleCancelReview = () => {
+        updateReviewItems([]);
+        appendMessage({ id: `ai_cancel_${Date.now()}`, role: 'assistant', content: tRef.current.orderCancelled, timestamp: new Date() });
     };
 
     const handleMicPress = async () => {
         if (isListening) {
             await stopListeningAndProcess();
-        } else if (isSpeaking) {
-            await voiceService.stopSpeaking();
-            setIsSpeaking(false);
-            await startListening();
         } else {
             await startListening();
         }
     };
 
     const handleClose = () => {
+        activeRef.current = false;
         stopAllAudio();
         onClose();
     };
@@ -629,12 +843,10 @@ IMPORTANT: Respond in the SAME language the user is speaking. The user is speaki
             >
                 {!isUser && (
                     <View style={styles.avatarContainer}>
-                        <LinearGradient
-                            colors={[COLORS.orange, COLORS.lightOrange]}
-                            style={styles.avatar}
+                        <View style={styles.avatar}
                         >
-                            <MaterialCommunityIcons name="robot" size={16} color={COLORS.white} />
-                        </LinearGradient>
+                            <MaterialCommunityIcons name="robot-outline" size={16} color={SF.awning} />
+                        </View>
                     </View>
                 )}
 
@@ -652,7 +864,7 @@ IMPORTANT: Respond in the SAME language the user is speaking. The user is speaki
                 {isUser && (
                     <View style={styles.avatarContainer}>
                         <View style={styles.userAvatar}>
-                            <Ionicons name="person" size={16} color={COLORS.white} />
+                            <Ionicons name="person" size={16} color={SF.onCocoa} />
                         </View>
                     </View>
                 )}
@@ -677,7 +889,7 @@ IMPORTANT: Respond in the SAME language the user is speaking. The user is speaki
                         {
                             height: baseHeight,
                             transform: [{ scaleY: scale }],
-                            backgroundColor: isListening ? COLORS.orange : COLORS.grey,
+                            backgroundColor: isListening ? SF.awning : SF.ink2,
                         },
                     ]}
                 />
@@ -687,7 +899,46 @@ IMPORTANT: Respond in the SAME language the user is speaking. The user is speaki
         return <View style={styles.waveContainer}>{waves}</View>;
     };
 
+    const renderVoiceProblem = () => {
+        if (!voiceProblem) return null;
+        const message =
+            voiceProblem === 'blocked' ? t.micBlocked
+                : voiceProblem === 'permission' ? t.micDenied
+                    : voiceProblem === 'unavailable' ? t.voiceUnavailable
+                        : t.voiceTrouble;
+        return (
+            <View style={styles.problemBox} accessibilityLiveRegion="polite">
+                <Text style={styles.problemText}>{message}</Text>
+                <View style={styles.problemActions}>
+                    {voiceProblem === 'blocked' && (
+                        <TouchableOpacity style={styles.problemButtonPrimary} onPress={openAppSettings} accessibilityRole="button">
+                            <Ionicons name="settings-outline" size={20} color={SF.paper} />
+                            <DisplayText style={styles.problemButtonPrimaryText}>{t.openSettings}</DisplayText>
+                        </TouchableOpacity>
+                    )}
+                    {(voiceProblem === 'permission' || voiceProblem === 'other') && (
+                        <TouchableOpacity style={styles.problemButtonPrimary} onPress={startListening} accessibilityRole="button">
+                            <Ionicons name="refresh" size={20} color={SF.paper} />
+                            <DisplayText style={styles.problemButtonPrimaryText}>{t.tryAgain}</DisplayText>
+                        </TouchableOpacity>
+                    )}
+                    <TouchableOpacity style={styles.problemButtonSecondary} onPress={callSupport} accessibilityRole="button">
+                        <Ionicons name="call-outline" size={20} color={SF.awning} />
+                        <Text style={styles.problemButtonSecondaryText}>{t.callUsInstead}</Text>
+                    </TouchableOpacity>
+                </View>
+            </View>
+        );
+    };
+
     if (!visible) return null;
+
+    const micDisabled =
+        conversationState === 'processing' ||
+        conversationState === 'order_complete' ||
+        isPlacingOrder ||
+        voiceProblem === 'unavailable' ||
+        voiceProblem === 'blocked';
 
     return (
         <Modal
@@ -698,22 +949,27 @@ IMPORTANT: Respond in the SAME language the user is speaking. The user is speaki
         >
             <SafeAreaView style={styles.container}>
                 {/* Header */}
-                <LinearGradient
-                    colors={[COLORS.orange, COLORS.lightOrange]}
-                    style={styles.header}
+                <View style={styles.header}
                 >
-                    <TouchableOpacity onPress={handleClose} style={styles.closeButton}>
-                        <Ionicons name="close" size={24} color={COLORS.white} />
+                    <TouchableOpacity
+                        onPress={handleClose}
+                        style={styles.closeButton}
+                        accessibilityRole="button"
+                        accessibilityLabel={t.close}
+                    >
+                        <Ionicons name="close" size={28} color={SF.cocoa} />
                     </TouchableOpacity>
 
                     <View style={styles.headerContent}>
-                        <MaterialCommunityIcons name="robot" size={28} color={COLORS.white} />
-                        <Text style={styles.headerTitle}>Voice Ordering</Text>
-                        <Text style={styles.headerSubtitle}>Talk to Dai to place your order</Text>
+                        <View style={styles.headerWell}>
+                            <MaterialCommunityIcons name="robot-outline" size={26} color={SF.awning} />
+                        </View>
+                        <DisplayText style={styles.headerTitle} accessibilityRole="header">{t.headerTitle}</DisplayText>
+                        <Text style={styles.headerSubtitle}>{t.headerSubtitle}</Text>
                     </View>
 
                     <View style={styles.headerPlaceholder} />
-                </LinearGradient>
+                </View>
 
                 {/* Messages */}
                 <ScrollView
@@ -725,17 +981,17 @@ IMPORTANT: Respond in the SAME language the user is speaking. The user is speaki
                     {messages.map(renderMessage)}
 
                     {/* Current transcript while listening */}
-                    {isListening && currentTranscript && (
+                    {isListening && !!currentTranscript && (
                         <View style={[styles.messageContainer, styles.userMessageContainer]}>
                             <View style={[styles.messageBubble, styles.userBubble, styles.listeningBubble]}>
                                 <Text style={[styles.messageText, styles.userText, styles.listeningText]}>
                                     {currentTranscript}
                                 </Text>
-                                <ActivityIndicator size="small" color={COLORS.white} style={styles.listeningIndicator} />
+                                <ActivityIndicator size="small" color={SF.onCocoa} style={styles.listeningIndicator} />
                             </View>
                             <View style={styles.avatarContainer}>
                                 <View style={styles.userAvatar}>
-                                    <Ionicons name="person" size={16} color={COLORS.white} />
+                                    <Ionicons name="person" size={16} color={SF.onCocoa} />
                                 </View>
                             </View>
                         </View>
@@ -745,28 +1001,39 @@ IMPORTANT: Respond in the SAME language the user is speaking. The user is speaki
                     {conversationState === 'processing' && (
                         <View style={[styles.messageContainer, styles.aiMessageContainer]}>
                             <View style={styles.avatarContainer}>
-                                <LinearGradient
-                                    colors={[COLORS.orange, COLORS.lightOrange]}
-                                    style={styles.avatar}
+                                <View style={styles.avatar}
                                 >
-                                    <MaterialCommunityIcons name="robot" size={16} color={COLORS.white} />
-                                </LinearGradient>
+                                    <MaterialCommunityIcons name="robot-outline" size={16} color={SF.awning} />
+                                </View>
                             </View>
                             <View style={[styles.messageBubble, styles.aiBubble]}>
                                 <View style={styles.processingDots}>
-                                    <View style={[styles.dot, { backgroundColor: COLORS.orange }]} />
-                                    <View style={[styles.dot, { backgroundColor: COLORS.lightOrange }]} />
-                                    <View style={[styles.dot, { backgroundColor: COLORS.orange }]} />
+                                    <View style={[styles.dot, { backgroundColor: SF.awning }]} />
+                                    <View style={[styles.dot, { backgroundColor: SF.cream2 }]} />
+                                    <View style={[styles.dot, { backgroundColor: SF.awning }]} />
                                 </View>
                             </View>
                         </View>
+                    )}
+
+                    {/* Order review: the order is placed only when the user taps Confirm Order */}
+                    {reviewItems.length > 0 && conversationState !== 'order_complete' && (
+                        <OrderReviewCard
+                            key={`voice_review_${reviewVersion}`}
+                            items={reviewItems}
+                            onConfirmOrder={handleConfirmOrder}
+                            onCancel={handleCancelReview}
+                            isLoading={isPlacingOrder}
+                        />
                     )}
                 </ScrollView>
 
                 {/* Input Area */}
                 <View style={styles.inputArea}>
                     {/* Status Text */}
-                    <Text style={styles.statusText}>{statusText}</Text>
+                    <Text style={styles.statusText} accessibilityLiveRegion="polite">{t[statusKey]}</Text>
+
+                    {renderVoiceProblem()}
 
                     {/* Waveform */}
                     {isListening && renderWaveform()}
@@ -775,8 +1042,10 @@ IMPORTANT: Respond in the SAME language the user is speaking. The user is speaki
                     <TouchableOpacity
                         style={styles.micButtonContainer}
                         onPress={handleMicPress}
-                        disabled={conversationState === 'processing' || conversationState === 'order_complete'}
+                        disabled={micDisabled}
                         activeOpacity={0.7}
+                        accessibilityRole="button"
+                        accessibilityLabel={isListening ? t.done : t.tapMicToSpeak}
                     >
                         <Animated.View
                             style={[
@@ -784,12 +1053,13 @@ IMPORTANT: Respond in the SAME language the user is speaking. The user is speaki
                                 { transform: [{ scale: pulseAnimation }] },
                                 isListening && styles.micButtonActive,
                                 isSpeaking && styles.micButtonSpeaking,
+                                micDisabled && styles.micButtonDisabled,
                             ]}
                         >
                             <Ionicons
                                 name={isListening ? 'mic' : isSpeaking ? 'volume-high' : 'mic-outline'}
-                                size={32}
-                                color={COLORS.white}
+                                size={36}
+                                color={SF.paper}
                             />
                         </Animated.View>
                     </TouchableOpacity>
@@ -800,9 +1070,10 @@ IMPORTANT: Respond in the SAME language the user is speaking. The user is speaki
                             <TouchableOpacity
                                 style={styles.controlButton}
                                 onPress={stopListeningAndProcess}
+                                accessibilityRole="button"
                             >
-                                <Ionicons name="checkmark-circle" size={24} color={COLORS.success} />
-                                <Text style={styles.controlButtonText}>Done</Text>
+                                <Ionicons name="checkmark-circle" size={28} color={SF.save} />
+                                <Text style={styles.controlButtonText}>{t.done}</Text>
                             </TouchableOpacity>
                         )}
 
@@ -814,26 +1085,28 @@ IMPORTANT: Respond in the SAME language the user is speaking. The user is speaki
                                     setIsSpeaking(false);
                                     startListening();
                                 }}
+                                accessibilityRole="button"
                             >
-                                <Ionicons name="hand-left" size={24} color={COLORS.orange} />
-                                <Text style={styles.controlButtonText}>Skip</Text>
+                                <Ionicons name="hand-left" size={28} color={SF.awning} />
+                                <Text style={styles.controlButtonText}>{t.skip}</Text>
                             </TouchableOpacity>
                         )}
 
-                        {conversationState === 'waiting_for_input' && (
+                        {conversationState === 'waiting_for_input' && !voiceProblem && (
                             <TouchableOpacity
                                 style={styles.controlButton}
                                 onPress={startListening}
+                                accessibilityRole="button"
                             >
-                                <Ionicons name="refresh" size={24} color={COLORS.grey} />
-                                <Text style={styles.controlButtonText}>Retry</Text>
+                                <Ionicons name="refresh" size={28} color={SF.ink2} />
+                                <Text style={styles.controlButtonText}>{t.tryAgain}</Text>
                             </TouchableOpacity>
                         )}
                     </View>
 
                     {/* Exit Button */}
-                    <TouchableOpacity style={styles.exitButton} onPress={handleClose}>
-                        <Text style={styles.exitButtonText}>End Conversation</Text>
+                    <TouchableOpacity style={styles.exitButton} onPress={handleClose} accessibilityRole="button">
+                        <Text style={styles.exitButtonText}>{t.endConversation}</Text>
                     </TouchableOpacity>
                 </View>
             </SafeAreaView>
@@ -846,33 +1119,50 @@ const { width } = Dimensions.get('window');
 const styles = StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: COLORS.offWhite,
+        backgroundColor: SF.paper,
     },
     header: {
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'space-between',
-        paddingHorizontal: 16,
-        paddingVertical: 16,
+        paddingHorizontal: SPACE.xs,
+        paddingVertical: SPACE.sm,
+        backgroundColor: SF.paper,
+        borderBottomWidth: 1,
+        borderBottomColor: SF.line,
+    },
+    headerWell: {
+        width: 44,
+        height: 44,
+        borderRadius: 22,
+        backgroundColor: SF.cream,
+        alignItems: 'center',
+        justifyContent: 'center',
     },
     closeButton: {
-        padding: 8,
+        minWidth: MIN_TOUCH,
+        minHeight: MIN_TOUCH,
+        alignItems: 'center',
+        justifyContent: 'center',
     },
     headerContent: {
         alignItems: 'center',
+        flex: 1,
     },
     headerTitle: {
-        fontSize: 18,
-        fontWeight: '700',
-        color: COLORS.white,
+        fontSize: 21,
+        lineHeight: 27,
+        color: SF.cocoa,
         marginTop: 4,
+        textAlign: 'center',
     },
     headerSubtitle: {
-        fontSize: 12,
-        color: 'rgba(255,255,255,0.8)',
+        ...TYPE.meta,
+        color: SF.ink2,
+        textAlign: 'center',
     },
     headerPlaceholder: {
-        width: 40,
+        width: MIN_TOUCH,
     },
     messagesContainer: {
         flex: 1,
@@ -899,6 +1189,7 @@ const styles = StyleSheet.create({
         width: 32,
         height: 32,
         borderRadius: 16,
+        backgroundColor: SF.cream,
         justifyContent: 'center',
         alignItems: 'center',
     },
@@ -906,39 +1197,38 @@ const styles = StyleSheet.create({
         width: 32,
         height: 32,
         borderRadius: 16,
-        backgroundColor: COLORS.grey,
+        backgroundColor: SF.cocoa,
         justifyContent: 'center',
         alignItems: 'center',
     },
     messageBubble: {
-        maxWidth: width * 0.7,
-        padding: 12,
-        borderRadius: 16,
+        maxWidth: width * 0.75,
+        paddingHorizontal: 14,
+        paddingVertical: 10,
+        borderRadius: RADIUS.lg,
     },
     userBubble: {
-        backgroundColor: COLORS.orange,
+        backgroundColor: SF.cocoa,
         borderBottomRightRadius: 4,
     },
     aiBubble: {
-        backgroundColor: COLORS.white,
+        backgroundColor: SF.cream,
         borderBottomLeftRadius: 4,
-        borderWidth: 1,
-        borderColor: COLORS.lightGrey,
     },
     listeningBubble: {
-        opacity: 0.8,
+        opacity: 0.9,
         flexDirection: 'row',
         alignItems: 'center',
     },
     messageText: {
-        fontSize: 15,
-        lineHeight: 22,
+        fontSize: 17,
+        lineHeight: 24,
     },
     userText: {
-        color: COLORS.white,
+        color: SF.onCocoa,
     },
     aiText: {
-        color: COLORS.darkBlueGrey,
+        color: SF.cocoa,
     },
     listeningText: {
         fontStyle: 'italic',
@@ -957,18 +1247,70 @@ const styles = StyleSheet.create({
         marginHorizontal: 2,
     },
     inputArea: {
-        backgroundColor: COLORS.white,
+        backgroundColor: SF.paper,
         paddingVertical: 20,
         paddingHorizontal: 16,
         borderTopWidth: 1,
-        borderTopColor: COLORS.lightGrey,
+        borderTopColor: SF.line,
         alignItems: 'center',
     },
     statusText: {
-        fontSize: 14,
-        color: COLORS.grey,
+        fontSize: 16,
+        color: SF.cocoa,
+        fontWeight: '500',
         marginBottom: 16,
         textAlign: 'center',
+    },
+    problemBox: {
+        width: '100%',
+        backgroundColor: SF.cream,
+        borderRadius: RADIUS.md,
+        padding: 14,
+        marginBottom: 16,
+    },
+    problemText: {
+        fontSize: 16,
+        lineHeight: 22,
+        color: SF.cocoa,
+        marginBottom: 12,
+    },
+    problemActions: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        gap: 10,
+    },
+    problemButtonPrimary: {
+        flexGrow: 1,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 8,
+        minHeight: 52,
+        paddingHorizontal: 16,
+        borderRadius: RADIUS.lg,
+        backgroundColor: SF.awning,
+    },
+    problemButtonPrimaryText: {
+        ...TYPE.button,
+        color: SF.paper,
+    },
+    problemButtonSecondary: {
+        flexGrow: 1,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 8,
+        minHeight: 52,
+        paddingHorizontal: 16,
+        borderRadius: RADIUS.lg,
+        borderWidth: 1.5,
+        borderColor: SF.line,
+        backgroundColor: SF.paper,
+    },
+    problemButtonSecondaryText: {
+        ...TYPE.label,
+        fontSize: 16,
+        color: SF.cocoa,
     },
     waveContainer: {
         flexDirection: 'row',
@@ -986,47 +1328,51 @@ const styles = StyleSheet.create({
         marginBottom: 16,
     },
     micButton: {
-        width: 80,
-        height: 80,
-        borderRadius: 40,
-        backgroundColor: COLORS.orange,
+        width: 84,
+        height: 84,
+        borderRadius: 42,
+        backgroundColor: SF.awning,
         justifyContent: 'center',
         alignItems: 'center',
-        shadowColor: COLORS.orange,
-        shadowOffset: { width: 0, height: 4 },
-        shadowOpacity: 0.3,
-        shadowRadius: 8,
-        elevation: 8,
     },
     micButtonActive: {
-        backgroundColor: COLORS.success,
+        backgroundColor: SF.cocoa,
     },
     micButtonSpeaking: {
-        backgroundColor: COLORS.info,
+        backgroundColor: SF.ink,
+    },
+    micButtonDisabled: {
+        opacity: 0.4,
     },
     controlButtons: {
         flexDirection: 'row',
         justifyContent: 'center',
-        marginBottom: 16,
+        marginBottom: 12,
         gap: 24,
     },
     controlButton: {
         alignItems: 'center',
+        justifyContent: 'center',
+        minWidth: 72,
+        minHeight: 56,
         padding: 8,
     },
     controlButtonText: {
-        fontSize: 12,
-        color: COLORS.grey,
+        fontSize: 16,
+        fontWeight: '600',
+        color: SF.cocoa,
         marginTop: 4,
     },
     exitButton: {
+        minHeight: MIN_TOUCH,
+        justifyContent: 'center',
         paddingVertical: 12,
         paddingHorizontal: 24,
     },
     exitButtonText: {
-        fontSize: 14,
-        color: COLORS.error,
-        fontWeight: '500',
+        fontSize: 16,
+        color: SF.danger,
+        fontWeight: '700',
     },
 });
 

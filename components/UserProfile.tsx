@@ -1,9 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { View, StyleSheet, TouchableOpacity, Alert } from 'react-native';
-import { Avatar, Text, Button } from 'react-native-paper';
+import { View, StyleSheet, Pressable, Alert, Image, Text } from 'react-native';
+import { Button } from 'react-native-paper';
 import { useRouter } from 'expo-router';
 import { supabase } from '../services/supabase/supabase';
 import { useAuthStore } from '../store/auth';
+import { translateNow, userFacingError } from '../utils/userFacingError';
+import { SF, TYPE } from '../constants/shopfront';
+import { DisplayText } from './shopfront/DisplayText';
 
 interface UserProfileProps {
   size?: 'small' | 'medium' | 'large';
@@ -185,7 +188,7 @@ export function UserProfile({
       
       if (error) {
         console.error('Error updating profile:', error);
-        Alert.alert('Error', `Failed to update profile: ${error.message}`);
+        Alert.alert(translateNow('Error'), userFacingError(error, 'Failed to update profile. Please try again.'));
         return;
       }
       
@@ -223,8 +226,8 @@ export function UserProfile({
   };
 
   // Use these values directly from the user store if not available from the profiles query
-  const fallbackShopName = user?.business_details?.shopName || 'Your Shop';
-  const fallbackOwnerName = user?.business_details?.ownerName || 'Shop Owner';
+  const fallbackShopName = user?.business_details?.shopName || translateNow('Your Shop');
+  const fallbackOwnerName = user?.business_details?.ownerName || translateNow('Shop Owner');
 
   // The shop name to display - try data from query first, then fall back to user object
   const displayShopName = shopName || fallbackShopName;
@@ -234,44 +237,43 @@ export function UserProfile({
 
   return (
     <View>
-      <TouchableOpacity 
-        style={styles.container} 
+      <Pressable
+        style={styles.container}
         onPress={handlePress}
         disabled={!onPress && !showName}
+        android_ripple={{ color: SF.cream2 }}
+        accessibilityRole="button"
+        accessibilityLabel={showName ? displayShopName : undefined}
       >
-        <Avatar.Image
-          size={getAvatarSize()}
+        <Image
           source={
             avatarUrl 
               ? { uri: avatarUrl } 
               : require('../assets/images/avatar.png')
           }
-          style={styles.avatar}
+          style={[
+            styles.avatar,
+            { width: getAvatarSize(), height: getAvatarSize(), borderRadius: getAvatarSize() / 2 },
+          ]}
         />
-        
         {showName && (
           <View style={styles.textContainer}>
-            <Text 
-              variant={size === 'large' ? 'titleLarge' : 'titleMedium'} 
-              style={styles.shopName}
+            <DisplayText
+              style={size === 'large' ? styles.shopNameLarge : styles.shopName}
               numberOfLines={1}
             >
               {displayShopName}
-            </Text>
-            
+            </DisplayText>
             {showOwnerName && (
               <Text 
-                variant="bodySmall" 
                 style={styles.ownerName}
                 numberOfLines={1}
               >
                 {displayOwnerName}
               </Text>
             )}
-            
             {__DEV__ && error && (
               <Text
-                variant="bodySmall"
                 style={styles.errorText}
                 numberOfLines={1}
               >
@@ -280,15 +282,15 @@ export function UserProfile({
             )}
           </View>
         )}
-      </TouchableOpacity>
+      </Pressable>
 
       {/* Debug buttons - only shown in dev mode and when enabled */}
       {__DEV__ && showDebugButtons && (
         <View style={styles.debugButtons}>
-          <Text variant="bodySmall" style={styles.debugText}>
+          <Text style={styles.debugText}>
             Shop Name: {displayShopName} (from {shopName ? 'query' : 'fallback'})
           </Text>
-          <Text variant="bodySmall" style={styles.debugText}>
+          <Text style={styles.debugText}>
             Owner Name: {displayOwnerName} (from {ownerName ? 'query' : 'fallback'})
           </Text>
           <Button 
@@ -318,31 +320,40 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     padding: 4,
+    minHeight: 48,
   },
   avatar: {
-    backgroundColor: '#f0f0f0',
+    backgroundColor: SF.cream,
   },
   textContainer: { 
     marginLeft: 12,
     flex: 1,
   },
   shopName: {
-    fontWeight: '600',
+    fontSize: 18,
+    lineHeight: 23,
+    color: SF.cocoa,
+  },
+  shopNameLarge: {
+    fontSize: 21,
+    lineHeight: 27,
+    color: SF.cocoa,
   },
   ownerName: {
+    ...TYPE.meta,
     marginTop: 2,
-    opacity: 0.7,
+    color: SF.ink2,
   },
   errorText: {
-    color: 'red',
-    fontSize: 10,
+    ...TYPE.meta,
+    color: SF.danger,
     marginTop: 2,
   },
   debugButtons: {
     flexDirection: 'column',
     marginTop: 8, 
     padding: 4,
-    backgroundColor: '#f5f5f5',
+    backgroundColor: SF.wash,
     borderRadius: 4,
   },
   debugButton: {

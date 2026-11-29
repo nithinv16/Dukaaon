@@ -3,6 +3,7 @@ import { StyleSheet, View } from 'react-native';
 import { Badge, IconButton } from 'react-native-paper';
 import { useRouter } from 'expo-router';
 import { useCartStore } from '../store/cart';
+import { translateNow } from '../utils/userFacingError';
 
 export default function CartIcon() {
   const router = useRouter();
@@ -25,13 +26,14 @@ export default function CartIcon() {
     <View style={styles.container}>
       <IconButton
         icon="cart"
-        size={24}
+        size={26}
         onPress={() => router.push('/(main)/cart')}
         style={styles.icon}
+        accessibilityLabel={translateNow('Cart')}
       />
       {productCount > 0 && !loading && (
         <Badge
-          size={16}
+          size={20}
           style={styles.badge}
         >
           {productCount}
@@ -48,14 +50,17 @@ const styles = StyleSheet.create({
   },
   icon: {
     margin: 0,
+    width: 48,
+    height: 48,
   },
   badge: {
     position: 'absolute',
     top: 0,
     right: 0,
-    backgroundColor: '#ff4444',
+    backgroundColor: '#C62828',
     color: 'white',
     fontSize: 12,
+    fontWeight: '700',
     zIndex: 1,
   },
 }); 

@@ -27,6 +27,7 @@ import {
 import { Product } from '../../services/products/ProductQueryService';
 import ProductListSkeleton from './ProductListSkeleton';
 import ProductCardSkeleton from '../common/ProductCardSkeleton';
+import { SF } from '../../constants/shopfront';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
@@ -112,14 +113,7 @@ const VirtualizedProductList: React.FC<VirtualizedProductListProps> = ({
    * Get item layout for better scroll performance
    * Requirements 6.3: Use fixed-height items for accurate scroll position calculation
    */
-  const getItemLayout = useCallback(
-    (_data: ArrayLike<Product> | null | undefined, index: number) => ({
-      length: itemHeight,
-      offset: itemHeight * Math.floor(index / numColumns),
-      index,
-    }),
-    [itemHeight, numColumns]
-  );
+
 
   /**
    * Handle end reached with threshold
@@ -191,9 +185,9 @@ const VirtualizedProductList: React.FC<VirtualizedProductListProps> = ({
         <View style={styles.inlineSkeletonContainer} testID="inline-skeleton-footer">
           <View style={styles.inlineSkeletonRow}>
             {Array.from({ length: Math.min(INLINE_SKELETON_COUNT, numColumns) }).map((_, index) => (
-              <ProductCardSkeleton 
-                key={`loading-skeleton-${index}`} 
-                isWholesaler={isWholesaler} 
+              <ProductCardSkeleton
+                key={`loading-skeleton-${index}`}
+                style={styles.inlineSkeletonCard}
               />
             ))}
           </View>
@@ -234,7 +228,10 @@ const VirtualizedProductList: React.FC<VirtualizedProductListProps> = ({
       updateCellsBatchingPeriod={50}
       windowSize={WINDOW_SIZE}
       initialNumToRender={numColumns * ITEMS_PER_SCREEN}
-      getItemLayout={getItemLayout}
+      // No getItemLayout: card height now depends on the app text-size setting and
+      // on translated text (cards use minHeight), so a fixed row height would
+      // misplace rows. Nothing here calls scrollToIndex, so FlatList measuring
+      // rows itself costs only a little layout work.
       /**
        * Infinite scroll - Requirements 7.3
        * onEndReachedThreshold of 0.2 means trigger when 80% scrolled
@@ -250,8 +247,8 @@ const VirtualizedProductList: React.FC<VirtualizedProductListProps> = ({
           <RefreshControl
             refreshing={refreshing}
             onRefresh={onRefresh}
-            colors={['#4CAF50']}
-            tintColor="#4CAF50"
+            colors={[SF.awning]}
+            tintColor={SF.awning}
           />
         ) : undefined
       }
@@ -285,6 +282,10 @@ const styles = StyleSheet.create({
   inlineSkeletonRow: {
     flexDirection: 'row',
     justifyContent: 'flex-start',
+    gap: 10,
+  },
+  inlineSkeletonCard: {
+    flex: 1,
   },
 });
 

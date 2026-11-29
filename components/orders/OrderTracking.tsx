@@ -2,6 +2,12 @@ import React from 'react';
 import { View, StyleSheet } from 'react-native';
 import { Text, Card, ProgressBar, IconButton } from 'react-native-paper';
 import { OrderStatus } from '../../types/orders';
+import { useLanguage } from '../../contexts/LanguageContext';
+import { orderStatusLabel } from '../../constants/orderStatus';
+import { translateNow } from '../../utils/userFacingError';
+import { RADIUS, SF, TYPE } from '../../constants/shopfront';
+import { DisplayText } from '../shopfront/DisplayText';
+import { formatOrderDate } from './orderFormat';
 
 interface OrderTrackingProps {
   status: OrderStatus;
@@ -17,32 +23,28 @@ const statusOrder: OrderStatus[] = [
   'delivered'
 ];
 
-const statusLabels: Record<OrderStatus, string> = {
-  pending: 'Order Placed',
-  confirmed: 'Order Confirmed',
-  processing: 'Processing',
-  shipped: 'Out for Delivery',
-  delivered: 'Delivered',
-  cancelled: 'Cancelled'
-};
+// English labels come from constants/orderStatus (bundled translations).
+const statusLabel = (status: string) => translateNow(orderStatusLabel(status));
 
 export function OrderTracking({ status, orderNumber, estimatedDelivery }: OrderTrackingProps) {
-  const currentStatusIndex = statusOrder.indexOf(status);
+  const { currentLanguage } = useLanguage();
+  // 'placed' (checkout) is the same step as 'pending'.
+  const currentStatusIndex = statusOrder.indexOf(status === 'placed' ? 'pending' : status);
   const progress = currentStatusIndex >= 0 ? (currentStatusIndex + 1) / statusOrder.length : 0;
 
   return (
-    <Card style={styles.card}>
+    <Card style={styles.card} mode="outlined">
       <Card.Content>
         <View style={styles.header}>
-          <Text variant="titleMedium">Order #{orderNumber}</Text>
-          <Text variant="bodySmall" style={styles.status}>
-            {statusLabels[status]}
+          <DisplayText style={styles.title}>{translateNow('Order')} #{orderNumber}</DisplayText>
+          <Text style={styles.status}>
+            {statusLabel(status)}
           </Text>
         </View>
 
         <ProgressBar 
           progress={progress} 
-          color="#4CAF50"
+          color={SF.awning}
           style={styles.progressBar}
         />
 
@@ -58,24 +60,23 @@ export function OrderTracking({ status, orderNumber, estimatedDelivery }: OrderT
               <IconButton
                 icon={index <= currentStatusIndex ? 'check-circle' : 'circle-outline'}
                 size={24}
-                iconColor={index <= currentStatusIndex ? '#4CAF50' : '#666'}
+                iconColor={index <= currentStatusIndex ? SF.awning : SF.ink2}
               />
-              <Text 
-                variant="bodySmall"
+              <Text
                 style={[
                   styles.stepLabel,
                   index <= currentStatusIndex && styles.activeStepLabel
                 ]}
               >
-                {statusLabels[step]}
+                {statusLabel(step)}
               </Text>
             </View>
           ))}
         </View>
 
         {estimatedDelivery && (
-          <Text variant="bodySmall" style={styles.estimatedDelivery}>
-            Estimated Delivery: {new Date(estimatedDelivery).toLocaleDateString()}
+          <Text style={styles.estimatedDelivery}>
+            {translateNow('Expected delivery')}: {formatOrderDate(estimatedDelivery, currentLanguage)}
           </Text>
         )}
       </Card.Content>
@@ -86,21 +87,32 @@ export function OrderTracking({ status, orderNumber, estimatedDelivery }: OrderT
 const styles = StyleSheet.create({
   card: {
     marginBottom: 16,
-    elevation: 2,
+    backgroundColor: SF.paper,
+    borderColor: SF.line,
+    borderRadius: RADIUS.lg,
   },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    flexWrap: 'wrap',
     marginBottom: 16,
   },
+  title: {
+    ...TYPE.priceSm,
+    color: SF.cocoa,
+    marginRight: 8,
+  },
   status: {
-    color: '#4CAF50',
+    color: SF.awning,
+    fontSize: 16,
+    fontWeight: '700',
   },
   progressBar: {
     height: 4,
     borderRadius: 2,
     marginBottom: 16,
+    backgroundColor: SF.line,
   },
   statusSteps: {
     flexDirection: 'row',
@@ -110,24 +122,25 @@ const styles = StyleSheet.create({
   step: {
     flex: 1,
     alignItems: 'center',
-    opacity: 0.5,
   },
   activeStep: {
     opacity: 1,
   },
   stepLabel: {
     textAlign: 'center',
-    fontSize: 10,
-    color: '#666',
+    fontSize: 14,
+    color: SF.ink2,
     marginTop: -8,
   },
   activeStepLabel: {
-    color: '#4CAF50',
+    color: SF.cocoa,
     fontWeight: '600',
   },
   estimatedDelivery: {
     textAlign: 'center',
     marginTop: 16,
-    color: '#666',
+    fontSize: 16,
+    fontWeight: '600',
+    color: SF.cocoa,
   },
-}); 
+});

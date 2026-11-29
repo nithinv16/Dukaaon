@@ -5,6 +5,7 @@ import { useRouter } from 'expo-router';
 import { supabase } from '../../../../services/supabase/supabase';
 import { useAuthStore } from '../../../../store/auth';
 import * as Location from 'expo-location';
+import { requestLocationWithFallbacks } from '../../../../utils/location';
 import { WHOLESALER_COLORS } from '../../../../constants/colors';
 import { useLanguage } from '../../../../contexts/LanguageContext';
 import { translationService } from '../../../../services/translationService';
@@ -55,7 +56,7 @@ export default function BookDelivery() {
   const [retailers, setRetailers] = useState<Retailer[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRetailer, setSelectedRetailer] = useState<Retailer | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true); // Start true so the empty state doesn't flash before the first load finishes.
   const [entryMode, setEntryMode] = useState<'select' | 'manual'>('select');
 
   const [translations, setTranslations] = useState({
@@ -177,16 +178,11 @@ export default function BookDelivery() {
       setLoading(true);
 
       // Get current location
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      let currentLocation = null;
-
-      if (status === 'granted') {
-        const location = await Location.getCurrentPositionAsync({});
-        currentLocation = {
-          latitude: location.coords.latitude,
-          longitude: location.coords.longitude
-        };
-      }
+      const coords = await requestLocationWithFallbacks({ maximumAge: 60000 });
+      const currentLocation = coords ? {
+        latitude: coords.latitude,
+        longitude: coords.longitude
+      } : null;
 
       // Fetch retailers from profiles table
       const { data, error } = await supabase

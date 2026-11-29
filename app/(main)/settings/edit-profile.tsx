@@ -1,32 +1,79 @@
 import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, ScrollView, Alert, Platform } from 'react-native';
-import { Text, TextInput, Button, IconButton, ActivityIndicator } from 'react-native-paper';
+import { View, Text, StyleSheet, ScrollView, Alert, Platform, ActivityIndicator, Linking } from 'react-native';
 import { useRouter } from 'expo-router';
-import { useEdgeToEdge, getSafeAreaStyles } from '../../../utils/android15EdgeToEdge';
+import { useEdgeToEdge } from '../../../utils/android15EdgeToEdge';
 import { supabase } from '../../../services/supabase/supabase';
 import { useAuthStore } from '../../../store/auth';
-import { useLanguage } from '../../../contexts/LanguageContext';
-import { translationService } from '../../../services/translationService';
-import * as Location from 'expo-location';
-import * as Haptics from 'expo-haptics';
-import { LinearGradient } from 'expo-linear-gradient';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
+import { getPreciseLocation, reverseGeocodeDetails } from '../../../utils/location';
+import { stripPlusCode } from '../../../utils/plusCode';
+import { successHaptic, tapHaptic, warningHaptic } from '../../../utils/haptics';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { callSupport } from '../../../constants/support';
+import { userFacingError, withTimeout } from '../../../utils/userFacingError';
+import { RADIUS, SF, SPACE, TYPE } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import {
+    FormField,
+    NAV_CLEARANCE,
+    PrimaryButton,
+    SecondaryButton,
+    StateMessage,
+    TaskHeader,
+} from '../../../components/settings/AccountUI';
 
-// Theme colors for retailer
-const THEME = {
-    primary: '#FF7D00',
-    secondary: '#FF9F40',
-    background: '#F8F9FC',
-    card: '#FFFFFF',
-    text: '#1A1A2E',
-    textSecondary: '#6B7280',
-    border: '#E5E7EB',
-    success: '#10B981',
+const EDIT_PROFILE_TEXTS = {
+    editProfile: 'Edit Shop & Profile',
+    personalInfo: 'Personal Information',
+    businessInfo: 'Business Information',
+    phoneNumber: 'Phone Number',
+    phoneReadOnly: 'This is your login number. To change your phone number, call support.',
+    callSupport: 'Call Support',
+    shopName: 'Shop Name',
+    ownerName: 'Owner Name',
+    address: 'Address',
+    gstNumber: 'GST Number',
+    location: 'Location',
+    updateLocation: 'Update Location',
+    currentLocation: 'Current Location',
+    notSet: 'Not set',
+    locationSaved: 'Location saved',
+    locationHint: 'Stand inside your shop, then tap Update Location. We save the place where your phone is right now.',
+    confirmShopTitle: 'Is this your shop?',
+    confirmShopNoAddress: 'We found your location but could not read the address.',
+    confirmShopSave: 'Yes, save',
+    cancel: 'Cancel',
+    approvalInfo: 'Changes to your profile are checked by our team before they show up.',
+    submitChanges: 'Submit Changes for Approval',
+    noChanges: 'No Changes',
+    noChangesMessage: 'No changes were made to your profile.',
+    changesSubmitted: 'Changes Submitted',
+    changesSubmittedMessage: 'Your changes are sent for approval. We will update your profile after checking them.',
+    pendingBanner: 'Your changes are sent for approval. Fields marked "Waiting for approval" will update after our team checks them.',
+    waitingForApproval: 'Waiting for approval',
+    locationSubmitted: 'Location Update Submitted',
+    locationSubmittedMessage: 'Your location update has been submitted for approval.',
+    locationFailed: 'Could not get your location. Try again near a door or window.',
+    locationPermissionOff: 'Location permission is off. Allow it in Settings to update your shop location.',
+    locationServicesOff: 'Location (GPS) is turned off on your phone. Turn it on and try again.',
+    openSettings: 'Open Settings',
+    error: 'Error',
+    failedToLoad: 'Could not load your profile. Please try again.',
+    failedToSubmit: 'Could not send your changes. Please try again.',
+    loadingProfile: 'Loading profile...',
+    retry: 'Retry',
+    ok: 'OK',
+    goBack: 'Go back',
 };
+
+// No email field: `profiles` has no email column and apply_profile_change_request
+// ignores email, so it could never load or be saved (it made this screen fail
+// with "column profiles.email does not exist").
+type EditableField = 'shopName' | 'ownerName' | 'address' | 'gstNumber';
+const EDITABLE_FIELDS: EditableField[] = ['shopName', 'ownerName', 'address', 'gstNumber'];
 
 interface ProfileForm {
     phone_number: string;
-    email: string;
     shopName: string;
     ownerName: string;
     address: string;
@@ -37,7 +84,6 @@ export default function EditProfile() {
     const router = useRouter();
     const user = useAuthStore(state => state.user);
     const { insets } = useEdgeToEdge({ statusBarStyle: 'dark' });
-    const { currentLanguage } = useLanguage();
 
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -46,7 +92,6 @@ export default function EditProfile() {
     // Current profile values (from database)
     const [currentProfile, setCurrentProfile] = useState<ProfileForm>({
         phone_number: '',
-        email: '',
         shopName: '',
         ownerName: '',
         address: '',
@@ -56,7 +101,6 @@ export default function EditProfile() {
     // Form values (editable)
     const [form, setForm] = useState<ProfileForm>({
         phone_number: '',
-        email: '',
         shopName: '',
         ownerName: '',
         address: '',
@@ -64,138 +108,119 @@ export default function EditProfile() {
     });
 
     // Current location
-    const [currentLocation, setCurrentLocation] = useState<{ latitude: number | null; longitude: number | null }>({
+    const [currentLocation, setCurrentLocation] = useState<{ latitude: number | null; longitude: number | null; address: string | null }>({
         latitude: null,
         longitude: null,
+        address: null,
     });
 
-    const [translations, setTranslations] = useState({
-        editProfile: 'Edit Profile',
-        personalInfo: 'Personal Information',
-        businessInfo: 'Business Information',
-        phoneNumber: 'Phone Number',
-        email: 'Email',
-        shopName: 'Shop Name',
-        ownerName: 'Owner Name',
-        address: 'Address',
-        gstNumber: 'GST Number',
-        location: 'Location',
-        updateLocation: 'Update Location',
-        currentLocation: 'Current Location',
-        submitChanges: 'Submit Changes for Approval',
-        noChanges: 'No Changes',
-        noChangesMessage: 'No changes were made to your profile.',
-        changesSubmitted: 'Changes Submitted',
-        changesSubmittedMessage: 'Your profile changes have been submitted for approval. You will be notified once they are reviewed.',
-        locationSubmitted: 'Location Update Submitted',
-        locationSubmittedMessage: 'Your location update has been submitted for approval.',
-        error: 'Error',
-        failedToLoad: 'Failed to load profile',
-        failedToSubmit: 'Failed to submit changes',
-        locationPermissionRequired: 'Location permission is required',
-        cancel: 'Cancel',
-    });
+    const { t: translations } = useInstantTranslation(EDIT_PROFILE_TEXTS);
 
-    // Load translations
-    useEffect(() => {
-        const loadTranslations = async () => {
-            if (!currentLanguage || currentLanguage === 'en') return;
+    // Values sent for approval but not yet applied. Shown in the form with a
+    // "Waiting for approval" marker so the user can see what they submitted.
+    const [pendingChanges, setPendingChanges] = useState<Partial<Record<EditableField, string>>>({});
+    const [pendingLocation, setPendingLocation] = useState(false);
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const [reloadKey, setReloadKey] = useState(0);
 
-            try {
-                const keys = Object.keys(translations);
-                const promises = keys.map(key =>
-                    translationService.translateText((translations as any)[key], currentLanguage)
-                );
-                const results = await Promise.all(promises);
-                const newTranslations: any = {};
-                keys.forEach((key, index) => {
-                    newTranslations[key] = results[index].translatedText;
-                });
-                setTranslations(newTranslations);
-            } catch (error) {
-                console.error('Error loading translations:', error);
-            }
-        };
-
-        loadTranslations();
-    }, [currentLanguage]);
-
-    // Fetch current profile
+    // Fetch current profile and any pending change requests
     useEffect(() => {
         const fetchProfile = async () => {
-            if (!user?.id) return;
+            if (!user?.id) {
+                setLoading(false);
+                setLoadError(EDIT_PROFILE_TEXTS.failedToLoad);
+                return;
+            }
 
             try {
                 setLoading(true);
-                const { data, error } = await supabase
-                    .from('profiles')
-                    .select('phone_number, email, business_details, latitude, longitude')
-                    .eq('id', user.id)
-                    .single();
+                setLoadError(null);
+                const { data, error } = await withTimeout(
+                    supabase
+                        .from('profiles')
+                        .select('phone_number, business_details, latitude, longitude, location_address')
+                        .eq('id', user.id)
+                        .single(),
+                    15000
+                );
 
                 if (error) throw error;
 
                 const businessDetails = data?.business_details || {};
                 const profile: ProfileForm = {
                     phone_number: data?.phone_number || '',
-                    email: data?.email || '',
                     shopName: businessDetails.shopName || '',
                     ownerName: businessDetails.ownerName || '',
                     address: businessDetails.address || '',
                     gstNumber: businessDetails.gstNumber || businessDetails.gstin || '',
                 };
 
+                // Pending requests are optional extra info: if this read fails
+                // the form still works, it just won't show the pending marker.
+                let pending: Partial<Record<EditableField, string>> = {};
+                let locationPending = false;
+                try {
+                    const { data: requests, error: requestsError } = await withTimeout(
+                        supabase
+                            .from('profile_change_requests')
+                            .select('requested_changes, created_at')
+                            .eq('user_id', user.id)
+                            .eq('status', 'pending')
+                            .order('created_at', { ascending: true }),
+                        10000
+                    );
+                    if (requestsError) throw requestsError;
+                    for (const request of requests || []) {
+                        const changes = (request as any)?.requested_changes || {};
+                        for (const field of EDITABLE_FIELDS) {
+                            if (typeof changes[field] === 'string') pending[field] = changes[field];
+                        }
+                        if (changes.latitude !== undefined || changes.longitude !== undefined) {
+                            locationPending = true;
+                        }
+                    }
+                } catch (pendingError) {
+                    console.warn('Could not load pending profile changes:', pendingError);
+                }
+
                 setCurrentProfile(profile);
-                setForm(profile);
+                setForm({ ...profile, ...pending });
+                setPendingChanges(pending);
+                setPendingLocation(locationPending);
                 setCurrentLocation({
                     latitude: data?.latitude || null,
                     longitude: data?.longitude || null,
+                    address: stripPlusCode(data?.location_address),
                 });
             } catch (error) {
                 console.error('Error fetching profile:', error);
-                Alert.alert(translations.error, translations.failedToLoad);
+                setLoadError(userFacingError(error, EDIT_PROFILE_TEXTS.failedToLoad));
             } finally {
                 setLoading(false);
             }
         };
 
         fetchProfile();
-    }, [user?.id]);
+    }, [user?.id, reloadKey]);
 
     // Handle form submission
     const handleSubmit = async () => {
         try {
             setSaving(true);
-            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+            tapHaptic();
 
             // Build current values and requested changes
             const currentValues: Record<string, any> = {};
             const requestedChanges: Record<string, any> = {};
 
-            // Check which fields have changed
-            if (form.phone_number !== currentProfile.phone_number) {
-                currentValues.phone_number = currentProfile.phone_number;
-                requestedChanges.phone_number = form.phone_number;
-            }
-            if (form.email !== currentProfile.email) {
-                currentValues.email = currentProfile.email;
-                requestedChanges.email = form.email;
-            }
-            if (form.shopName !== currentProfile.shopName) {
-                currentValues.shopName = currentProfile.shopName;
-                requestedChanges.shopName = form.shopName;
-            }
-            if (form.ownerName !== currentProfile.ownerName) {
-                currentValues.ownerName = currentProfile.ownerName;
-                requestedChanges.ownerName = form.ownerName;
-            }
-            if (form.address !== currentProfile.address) {
-                currentValues.address = currentProfile.address;
-                requestedChanges.address = form.address;
-            }
-            if (form.gstNumber !== currentProfile.gstNumber) {
-                currentValues.gstNumber = currentProfile.gstNumber;
-                requestedChanges.gstNumber = form.gstNumber;
+            // Check which fields have changed. The phone number is the login
+            // identity and can only be changed by support, so it is never sent.
+            for (const field of EDITABLE_FIELDS) {
+                const baseline = pendingChanges[field] ?? currentProfile[field];
+                if (form[field] !== baseline) {
+                    currentValues[field] = currentProfile[field];
+                    requestedChanges[field] = form[field];
+                }
             }
 
             // If no changes, show message
@@ -205,244 +230,301 @@ export default function EditProfile() {
             }
 
             // Submit change request for approval
-            const { error } = await supabase
-                .from('profile_change_requests')
-                .insert({
-                    user_id: user?.id,
-                    user_role: 'retailer',
-                    current_values: currentValues,
-                    requested_changes: requestedChanges,
-                    status: 'pending'
-                });
+            const { error } = await withTimeout(
+                supabase
+                    .from('profile_change_requests')
+                    .insert({
+                        user_id: user?.id,
+                        user_role: 'retailer',
+                        current_values: currentValues,
+                        requested_changes: requestedChanges,
+                        status: 'pending'
+                    }),
+                15000
+            );
 
             if (error) throw error;
 
-            // Reset form to current values
-            setForm(currentProfile);
+            // Keep the submitted values on screen, marked as pending.
+            setPendingChanges(prev => ({ ...prev, ...requestedChanges }));
 
-            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+            successHaptic();
             Alert.alert(
                 translations.changesSubmitted,
                 translations.changesSubmittedMessage,
-                [{ text: 'OK', onPress: () => router.back() }]
+                [{ text: translations.ok }]
             );
         } catch (error) {
             console.error('Error submitting changes:', error);
-            Alert.alert(translations.error, translations.failedToSubmit);
+            warningHaptic();
+            Alert.alert(translations.error, userFacingError(error, EDIT_PROFILE_TEXTS.failedToSubmit));
         } finally {
             setSaving(false);
         }
     };
 
-    // Handle location update
-    const handleUpdateLocation = async () => {
+    // Location update: find where the phone is, show the address and ask the
+    // user to confirm it is the shop before anything is sent. Retailers often
+    // open this screen at home, and a wrong spot changes which sellers they see.
+    const submitLocation = async (latitude: number, longitude: number, address: string | null) => {
         try {
             setUpdatingLocation(true);
-
-            const { status } = await Location.requestForegroundPermissionsAsync();
-            if (status !== 'granted') {
-                Alert.alert(translations.error, translations.locationPermissionRequired);
-                return;
-            }
-
-            const location = await Location.getCurrentPositionAsync({});
-            const { latitude, longitude } = location.coords;
-
-            // Submit location change for approval
-            const { error } = await supabase
-                .from('profile_change_requests')
-                .insert({
-                    user_id: user?.id,
-                    user_role: 'retailer',
-                    current_values: {
-                        latitude: currentLocation.latitude,
-                        longitude: currentLocation.longitude
-                    },
-                    requested_changes: {
-                        latitude,
-                        longitude
-                    },
-                    status: 'pending'
-                });
+            const { error } = await withTimeout(
+                supabase
+                    .from('profile_change_requests')
+                    .insert({
+                        user_id: user?.id,
+                        user_role: 'retailer',
+                        current_values: {
+                            latitude: currentLocation.latitude,
+                            longitude: currentLocation.longitude,
+                            location_address: currentLocation.address,
+                        },
+                        requested_changes: {
+                            latitude,
+                            longitude,
+                            ...(address ? { location_address: address } : {}),
+                        },
+                        status: 'pending'
+                    }),
+                15000
+            );
 
             if (error) throw error;
+            setPendingLocation(true);
 
-            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+            successHaptic();
             Alert.alert(
                 translations.locationSubmitted,
                 translations.locationSubmittedMessage,
-                [{ text: 'OK' }]
+                [{ text: translations.ok }]
             );
         } catch (error) {
             console.error('Error updating location:', error);
-            Alert.alert(translations.error, translations.failedToSubmit);
+            warningHaptic();
+            Alert.alert(translations.error, userFacingError(error, EDIT_PROFILE_TEXTS.failedToSubmit));
         } finally {
             setUpdatingLocation(false);
         }
     };
 
+    const handleUpdateLocation = async () => {
+        if (updatingLocation) return;
+        setUpdatingLocation(true);
+        // Fresh High/Balanced fix only: a coarse or day-old position must not
+        // become the shop location (it decides which sellers deliver to you).
+        const result = await getPreciseLocation();
+        const details = result.status === 'ok'
+            ? await reverseGeocodeDetails(result.coords.latitude, result.coords.longitude)
+            : null;
+        setUpdatingLocation(false);
+
+        if (result.status !== 'ok') {
+            warningHaptic();
+            if (result.status === 'denied') {
+                Alert.alert(translations.error, translations.locationPermissionOff, [
+                    { text: translations.cancel, style: 'cancel' },
+                    { text: translations.openSettings, onPress: () => Linking.openSettings().catch(() => undefined) },
+                ]);
+            } else {
+                const message = result.status === 'services_off'
+                    ? translations.locationServicesOff
+                    : translations.locationFailed;
+                Alert.alert(translations.error, message, [{ text: translations.ok }]);
+            }
+            return;
+        }
+
+        const { latitude, longitude } = result.coords;
+        const address = details?.address ?? null;
+        Alert.alert(
+            translations.confirmShopTitle,
+            address ?? translations.confirmShopNoAddress,
+            [
+                { text: translations.cancel, style: 'cancel' },
+                { text: translations.confirmShopSave, onPress: () => submitLocation(latitude, longitude, address) },
+            ]
+        );
+    };
+
     if (loading) {
         return (
-            <View style={[styles.container, styles.loadingContainer, getSafeAreaStyles(insets)]}>
-                <ActivityIndicator size="large" color={THEME.primary} />
-                <Text style={styles.loadingText}>Loading profile...</Text>
+            <View style={styles.container}>
+                <TaskHeader title={translations.editProfile} onBack={() => router.back()} backLabel={translations.goBack} />
+                <View style={styles.loadingContainer}>
+                    <ActivityIndicator size="large" color={SF.awning} />
+                    <Text style={styles.loadingText}>{translations.loadingProfile}</Text>
+                </View>
             </View>
         );
     }
 
-    return (
-        <View style={[styles.container, getSafeAreaStyles(insets)]}>
-            {/* Header */}
-            <View style={styles.header}>
-                <IconButton
-                    icon="arrow-left"
-                    size={24}
-                    onPress={() => router.back()}
-                />
-                <Text style={styles.headerTitle}>{translations.editProfile}</Text>
-                <View style={{ width: 48 }} />
+    if (loadError) {
+        return (
+            <View style={styles.container}>
+                <TaskHeader title={translations.editProfile} onBack={() => router.back()} backLabel={translations.goBack} />
+                <StateMessage
+                    icon="alert-circle-outline"
+                    message={loadError}
+                    danger
+                    actionLabel={translations.retry}
+                    onAction={() => setReloadKey(k => k + 1)}
+                >
+                    <SecondaryButton
+                        label={translations.goBack}
+                        onPress={() => router.back()}
+                        style={styles.stateSecondary}
+                    />
+                </StateMessage>
             </View>
+        );
+    }
+
+    const hasPending = Object.keys(pendingChanges).length > 0 || pendingLocation;
+    const pendingNote = (field: EditableField) =>
+        pendingChanges[field] !== undefined ? (
+            <View style={styles.pendingNote}>
+                <MaterialCommunityIcons name="clock-outline" size={18} color={SF.awning} />
+                <Text style={styles.pendingNoteText}>{translations.waitingForApproval}</Text>
+            </View>
+        ) : null;
+
+    return (
+        <View style={styles.container}>
+            <TaskHeader title={translations.editProfile} onBack={() => router.back()} backLabel={translations.goBack} />
 
             <ScrollView
                 style={styles.scrollView}
                 contentContainerStyle={styles.scrollContent}
                 showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
             >
-                {/* Info Banner */}
+                {/* Info line */}
                 <View style={styles.infoBanner}>
-                    <MaterialCommunityIcons name="information-outline" size={20} color={THEME.primary} />
-                    <Text style={styles.infoBannerText}>
-                        Changes to your profile information require admin approval for security reasons.
-                    </Text>
+                    <MaterialCommunityIcons name="information-outline" size={22} color={SF.awning} />
+                    <Text style={styles.infoBannerText}>{translations.approvalInfo}</Text>
                 </View>
+
+                {hasPending && (
+                    <View style={styles.pendingBanner}>
+                        <MaterialCommunityIcons name="clock-check-outline" size={22} color={SF.save} />
+                        <Text style={styles.pendingBannerText}>{translations.pendingBanner}</Text>
+                    </View>
+                )}
 
                 {/* Personal Information Section */}
                 <View style={styles.section}>
-                    <Text style={styles.sectionTitle}>{translations.personalInfo}</Text>
+                    <DisplayText style={styles.sectionTitle}>{translations.personalInfo}</DisplayText>
 
-                    <TextInput
+                    {/* Login identity: read-only, changed only through support. */}
+                    <FormField
                         label={translations.phoneNumber}
                         value={form.phone_number}
-                        onChangeText={(text) => setForm({ ...form, phone_number: text })}
-                        style={styles.input}
-                        mode="outlined"
-                        keyboardType="phone-pad"
-                        outlineColor={THEME.border}
-                        activeOutlineColor={THEME.primary}
-                        left={<TextInput.Icon icon="phone" />}
-                    />
+                        editable={false}
+                        icon="phone-outline"
+                        trailingIcon="lock-outline"
+                        helper={translations.phoneReadOnly}
+                    >
+                        <SecondaryButton
+                            label={translations.callSupport}
+                            icon="phone-outline"
+                            onPress={callSupport}
+                            style={styles.supportButton}
+                        />
+                    </FormField>
 
-                    <TextInput
-                        label={translations.email}
-                        value={form.email}
-                        onChangeText={(text) => setForm({ ...form, email: text })}
-                        style={styles.input}
-                        mode="outlined"
-                        keyboardType="email-address"
-                        autoCapitalize="none"
-                        outlineColor={THEME.border}
-                        activeOutlineColor={THEME.primary}
-                        left={<TextInput.Icon icon="email" />}
-                    />
                 </View>
+
+                <View style={styles.band} />
 
                 {/* Business Information Section */}
                 <View style={styles.section}>
-                    <Text style={styles.sectionTitle}>{translations.businessInfo}</Text>
+                    <DisplayText style={styles.sectionTitle}>{translations.businessInfo}</DisplayText>
 
-                    <TextInput
+                    <FormField
                         label={translations.shopName}
                         value={form.shopName}
                         onChangeText={(text) => setForm({ ...form, shopName: text })}
-                        style={styles.input}
-                        mode="outlined"
-                        outlineColor={THEME.border}
-                        activeOutlineColor={THEME.primary}
-                        left={<TextInput.Icon icon="store" />}
-                    />
+                        icon="storefront-outline"
+                    >
+                        {pendingNote('shopName')}
+                    </FormField>
 
-                    <TextInput
+                    <FormField
                         label={translations.ownerName}
                         value={form.ownerName}
                         onChangeText={(text) => setForm({ ...form, ownerName: text })}
-                        style={styles.input}
-                        mode="outlined"
-                        outlineColor={THEME.border}
-                        activeOutlineColor={THEME.primary}
-                        left={<TextInput.Icon icon="account" />}
-                    />
+                        icon="account-outline"
+                    >
+                        {pendingNote('ownerName')}
+                    </FormField>
 
-                    <TextInput
+                    <FormField
                         label={translations.address}
                         value={form.address}
                         onChangeText={(text) => setForm({ ...form, address: text })}
-                        style={styles.input}
-                        mode="outlined"
                         multiline
                         numberOfLines={3}
-                        outlineColor={THEME.border}
-                        activeOutlineColor={THEME.primary}
-                        left={<TextInput.Icon icon="map-marker" />}
-                    />
+                        icon="map-marker-outline"
+                    >
+                        {pendingNote('address')}
+                    </FormField>
 
-                    <TextInput
+                    <FormField
                         label={translations.gstNumber}
                         value={form.gstNumber}
                         onChangeText={(text) => setForm({ ...form, gstNumber: text })}
-                        style={styles.input}
-                        mode="outlined"
                         autoCapitalize="characters"
-                        outlineColor={THEME.border}
-                        activeOutlineColor={THEME.primary}
-                        left={<TextInput.Icon icon="file-document" />}
-                    />
+                        icon="file-document-outline"
+                    >
+                        {pendingNote('gstNumber')}
+                    </FormField>
                 </View>
+
+                <View style={styles.band} />
 
                 {/* Location Section */}
                 <View style={styles.section}>
-                    <Text style={styles.sectionTitle}>{translations.location}</Text>
+                    <DisplayText style={styles.sectionTitle}>{translations.location}</DisplayText>
+                    <Text style={styles.locationHint}>{translations.locationHint}</Text>
 
-                    <View style={styles.locationCard}>
-                        <View style={styles.locationInfo}>
-                            <MaterialCommunityIcons name="map-marker" size={24} color={THEME.primary} />
-                            <View style={styles.locationText}>
-                                <Text style={styles.locationLabel}>{translations.currentLocation}</Text>
-                                <Text style={styles.locationValue}>
-                                    {currentLocation.latitude && currentLocation.longitude
-                                        ? `${currentLocation.latitude.toFixed(6)}, ${currentLocation.longitude.toFixed(6)}`
-                                        : 'Not set'}
-                                </Text>
-                            </View>
+                    <View style={styles.locationInfo}>
+                        <View style={styles.iconWell}>
+                            <MaterialCommunityIcons name="map-marker-outline" size={22} color={SF.awning} />
                         </View>
-
-                        <Button
-                            mode="outlined"
-                            onPress={handleUpdateLocation}
-                            loading={updatingLocation}
-                            disabled={updatingLocation}
-                            icon="crosshairs-gps"
-                            style={styles.locationButton}
-                            textColor={THEME.primary}
-                        >
-                            {translations.updateLocation}
-                        </Button>
+                        <View style={styles.locationText}>
+                            <Text style={styles.locationLabel}>{translations.currentLocation}</Text>
+                            <Text style={styles.locationValue}>
+                                {currentLocation.latitude && currentLocation.longitude
+                                    ? currentLocation.address ?? translations.locationSaved
+                                    : translations.notSet}
+                            </Text>
+                            {pendingLocation && (
+                                <View style={styles.pendingNoteInline}>
+                                    <MaterialCommunityIcons name="clock-outline" size={18} color={SF.awning} />
+                                    <Text style={styles.pendingNoteText}>{translations.waitingForApproval}</Text>
+                                </View>
+                            )}
+                        </View>
                     </View>
+
+                    <SecondaryButton
+                        label={translations.updateLocation}
+                        icon="crosshairs-gps"
+                        onPress={handleUpdateLocation}
+                        loading={updatingLocation}
+                        disabled={updatingLocation}
+                    />
                 </View>
 
-                {/* Submit Button */}
-                <Button
-                    mode="contained"
-                    onPress={handleSubmit}
-                    loading={saving}
-                    disabled={saving}
-                    style={styles.submitButton}
-                    contentStyle={styles.submitButtonContent}
-                    buttonColor={THEME.primary}
-                >
-                    {translations.submitChanges}
-                </Button>
-
-                <View style={styles.bottomPadding} />
+                <View style={styles.submitWrap}>
+                    <PrimaryButton
+                        label={translations.submitChanges}
+                        onPress={handleSubmit}
+                        loading={saving}
+                        disabled={saving}
+                    />
+                </View>
             </ScrollView>
         </View>
     );
@@ -451,104 +533,130 @@ export default function EditProfile() {
 const styles = StyleSheet.create({
     container: {
         flex: 1,
-        backgroundColor: THEME.background,
+        backgroundColor: SF.paper,
     },
     loadingContainer: {
+        flex: 1,
         justifyContent: 'center',
         alignItems: 'center',
+        padding: SPACE.xl,
     },
     loadingText: {
+        ...TYPE.body,
         marginTop: 12,
-        color: THEME.textSecondary,
+        color: SF.ink2,
     },
-    header: {
-        height: 56,
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        backgroundColor: THEME.card,
-        borderBottomWidth: 1,
-        borderBottomColor: THEME.border,
-        paddingHorizontal: 4,
-    },
-    headerTitle: {
-        fontSize: 18,
-        fontWeight: '600',
-        color: THEME.text,
+    stateSecondary: {
+        marginTop: SPACE.md,
+        minWidth: 200,
     },
     scrollView: {
         flex: 1,
     },
     scrollContent: {
-        padding: 16,
+        paddingTop: SPACE.lg,
+        // Clear the floating bottom nav and cart bar.
+        paddingBottom: NAV_CLEARANCE,
     },
     infoBanner: {
         flexDirection: 'row',
         alignItems: 'flex-start',
-        backgroundColor: '#FFF7ED',
-        padding: 12,
-        borderRadius: 12,
-        marginBottom: 20,
-        borderWidth: 1,
-        borderColor: '#FFEDD5',
+        backgroundColor: SF.cream,
+        padding: SPACE.md,
+        borderRadius: RADIUS.md,
+        marginHorizontal: SPACE.lg,
+        marginBottom: SPACE.md,
     },
     infoBannerText: {
+        ...TYPE.meta,
         flex: 1,
         marginLeft: 10,
-        fontSize: 13,
-        color: THEME.text,
-        lineHeight: 18,
+        color: SF.ink,
+    },
+    pendingBanner: {
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        backgroundColor: SF.wash,
+        padding: SPACE.md,
+        borderRadius: RADIUS.md,
+        marginHorizontal: SPACE.lg,
+        marginBottom: SPACE.md,
+    },
+    pendingBannerText: {
+        ...TYPE.label,
+        flex: 1,
+        marginLeft: 10,
+        color: SF.cocoa,
     },
     section: {
-        marginBottom: 24,
+        paddingHorizontal: SPACE.lg,
+        paddingTop: SPACE.md,
+        paddingBottom: SPACE.sm,
     },
     sectionTitle: {
-        fontSize: 16,
+        fontSize: 18,
+        lineHeight: 24,
+        color: SF.cocoa,
+        marginBottom: SPACE.md,
+    },
+    band: {
+        height: 6,
+        backgroundColor: SF.wash,
+    },
+    supportButton: {
+        marginTop: SPACE.sm,
+        alignSelf: 'flex-start',
+    },
+    pendingNote: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginTop: 6,
+    },
+    pendingNoteInline: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginTop: 4,
+    },
+    pendingNoteText: {
+        ...TYPE.meta,
+        marginLeft: 6,
         fontWeight: '600',
-        color: THEME.text,
-        marginBottom: 12,
-    },
-    input: {
-        marginBottom: 12,
-        backgroundColor: THEME.card,
-    },
-    locationCard: {
-        backgroundColor: THEME.card,
-        borderRadius: 12,
-        padding: 16,
-        borderWidth: 1,
-        borderColor: THEME.border,
+        color: SF.awning,
     },
     locationInfo: {
         flexDirection: 'row',
         alignItems: 'center',
-        marginBottom: 12,
+        marginBottom: SPACE.md,
+    },
+    iconWell: {
+        width: 40,
+        height: 40,
+        borderRadius: RADIUS.md,
+        backgroundColor: SF.cream,
+        alignItems: 'center',
+        justifyContent: 'center',
     },
     locationText: {
-        marginLeft: 12,
+        marginLeft: SPACE.md,
         flex: 1,
     },
+    locationHint: {
+        ...TYPE.body,
+        color: SF.ink,
+        marginTop: -SPACE.sm,
+        marginBottom: SPACE.md,
+    },
     locationLabel: {
-        fontSize: 12,
-        color: THEME.textSecondary,
+        ...TYPE.meta,
+        color: SF.ink2,
     },
     locationValue: {
-        fontSize: 14,
-        color: THEME.text,
-        fontWeight: '500',
+        ...TYPE.body,
+        color: SF.cocoa,
         marginTop: 2,
     },
-    locationButton: {
-        borderColor: THEME.primary,
-    },
-    submitButton: {
-        marginTop: 8,
-        borderRadius: 12,
-    },
-    submitButtonContent: {
-        paddingVertical: 8,
-    },
-    bottomPadding: {
-        height: 100,
+    submitWrap: {
+        paddingHorizontal: SPACE.lg,
+        paddingTop: SPACE.lg,
     },
 });

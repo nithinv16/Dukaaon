@@ -43,23 +43,21 @@ function readFile(filePath: string): string {
 
 describe('Preservation: Signup, KYC and Authenticated Uploads (Property 6)', () => {
 
-  describe('Signup uses GoTrue, not Postgres RPC (Requirement 3.7)', () => {
+  describe('Signup uses edge functions, not Postgres RPC (Requirement 3.7)', () => {
+
     /**
      * The signup path:
-     * 1. login.tsx calls supabase.auth.signInWithOtp (GoTrue HTTP call)
-     * 2. otp.tsx calls supabase.auth.verifyOtp (GoTrue HTTP call)
-     * 3. Profile creation happens post-auth via direct INSERT (authenticated)
+     * 1. login.tsx sends the OTP via the otp-send edge function (services/auth/phoneOtp.ts)
+     * 2. otp.tsx verifies via the otp-verify edge function and stores the session
+     * 3. Profile creation happens post-auth (authenticated)
      *
-     * None of this requires anon EXECUTE on any function.
-     * Revoking anon grants does NOT break signup.
+     * (This used to be supabase.auth.signInWithOtp / verifyOtp.) None of it
+     * requires anon EXECUTE on any function, so revoking anon grants does NOT
+     * break signup.
      */
-
-    test('login.tsx uses signInWithOtp (GoTrue), not Postgres RPC', () => {
-      const loginPath = path.join(APP_DIR, '(auth)', 'login.tsx');
-      const content = readFile(loginPath);
-
-      // The login screen uses supabase.auth.signInWithOtp
-      expect(content).toContain('signInWithOtp');
+    test('login.tsx sends the OTP through the otp-send edge function, not Postgres RPC', () => {
+      const content = readFile(path.join(APP_DIR, '(auth)', 'login.tsx'));
+      expect(content).toContain('sendPhoneOtp');
 
       // It does NOT call any profile-mutating RPC
       expect(content).not.toMatch(/\.rpc\s*\(\s*['"]create_profile/);
@@ -67,30 +65,19 @@ describe('Preservation: Signup, KYC and Authenticated Uploads (Property 6)', () 
       expect(content).not.toMatch(/\.rpc\s*\(\s*['"]create_user_with_profile/);
     });
 
-    test('otp.tsx uses verifyOtp (GoTrue) for authentication', () => {
-      const otpPath = path.join(APP_DIR, '(auth)', 'otp.tsx');
-      const content = readFile(otpPath);
-
-      // OTP verification uses GoTrue
-      expect(content).toContain('verifyOtp');
-
-      // Profile creation is done post-auth via direct INSERT or update
-      // It should NOT use anon-dependent RPCs for the critical path
-      // Note: it may reference these functions but never calls them pre-auth
-      expect(content).toContain('supabase');
+    test('phone OTP service uses edge functions, not Postgres RPC', () => {
+      const content = readFile(path.join(PROJECT_ROOT, 'services', 'auth', 'phoneOtp.ts'));
+      expect(content).toMatch(/functions\.invoke\(\s*'otp-send'/);
+      expect(content).toMatch(/functions\.invoke\(\s*'otp-verify'/);
+      expect(content).not.toMatch(/\.rpc\s*\(/);
     });
 
-    test('otp.tsx profile creation happens AFTER verifyOtp succeeds (post-auth)', () => {
-      const otpPath = path.join(APP_DIR, '(auth)', 'otp.tsx');
-      const content = readFile(otpPath);
-
-      // The file contains verifyOtp call
-      const verifyOtpIndex = content.indexOf('verifyOtp');
-      expect(verifyOtpIndex).toBeGreaterThan(-1);
-
-      // Profile operations (INSERT or .from('profiles')) come after verifyOtp in code flow
-      // The user is authenticated at this point, so anon grants are irrelevant
-      // Key check: uses useAuthStore which provides the authenticated session
+    test('otp.tsx verifies through verifyPhoneOtp and only then uses the authenticated session', () => {
+      const content = readFile(path.join(APP_DIR, '(auth)', 'otp.tsx'));
+      const verifyIndex = content.indexOf('verifyPhoneOtp(');
+      expect(verifyIndex).toBeGreaterThan(-1);
+      // The verified session is stored through the auth store.
+      expect(content).toContain('setSession(');
       expect(content).toContain('useAuthStore');
     });
   });
@@ -102,9 +89,7 @@ describe('Preservation: Signup, KYC and Authenticated Uploads (Property 6)', () 
      */
 
     const kycScreens = [
-      { name: 'kyc.tsx', path: path.join(APP_DIR, '(auth)', 'kyc.tsx') },
       { name: 'seller-kyc.tsx', path: path.join(APP_DIR, '(auth)', 'seller-kyc.tsx') },
-      { name: 'wholesaler-kyc.tsx', path: path.join(APP_DIR, '(auth)', 'wholesaler-kyc.tsx') },
       { name: 'retailer-kyc.tsx', path: path.join(APP_DIR, '(auth)', 'retailer-kyc.tsx') },
     ];
 
@@ -129,7 +114,7 @@ describe('Preservation: Signup, KYC and Authenticated Uploads (Property 6)', () 
     );
 
     test('KYC screens use authenticated supabase client for database operations', () => {
-      const kycPath = path.join(APP_DIR, '(auth)', 'kyc.tsx');
+      const kycPath = path.join(APP_DIR, '(main)', 'kyc', 'index.tsx');
       if (!fs.existsSync(kycPath)) return;
       const content = readFile(kycPath);
 
@@ -160,7 +145,7 @@ describe('Preservation: Signup, KYC and Authenticated Uploads (Property 6)', () 
      */
 
     test('KYC document upload uses authenticated client with user ID prefix', () => {
-      const kycPath = path.join(APP_DIR, '(auth)', 'kyc.tsx');
+      const kycPath = path.join(APP_DIR, '(main)', 'kyc', 'index.tsx');
       if (!fs.existsSync(kycPath)) return;
       const content = readFile(kycPath);
 

@@ -1,5 +1,5 @@
 pluginManagement {
-    includeBuild(new File(["node", "--print", "require.resolve('@react-native/gradle-plugin/package.json', { paths: [require.resolve('react-native/package.json')] })"].execute(null, rootDir).text.trim()).getParentFile().toString())
+    includeBuild(new File(["/usr/local/bin/node", "--print", "require.resolve('@react-native/gradle-plugin/package.json', { paths: [require.resolve('react-native/package.json')] })"].execute(null, settingsDir).text.trim()).getParentFile().toString())
 }
 plugins { id("com.facebook.react.settings") }
 
@@ -8,7 +8,7 @@ extensions.configure(com.facebook.react.ReactSettingsExtension) { ex ->
     ex.autolinkLibrariesFromCommand()
   } else {
     def command = [
-      'node',
+      '/usr/local/bin/node',
       '--no-warnings',
       '--eval',
       'require(require.resolve(\'expo-modules-autolinking\', { paths: [require.resolve(\'expo/package.json\')] }))(process.argv.slice(1))',
@@ -23,9 +23,7 @@ extensions.configure(com.facebook.react.ReactSettingsExtension) { ex ->
 
 rootProject.name = 'dukaaon'
 
-// Include the React Native Gradle Plugin with dependency substitution
-// This is needed because expo-module-gradle-plugin depends on it as a library
-includeBuild(new File(["node", "--print", "require.resolve('@react-native/gradle-plugin/package.json', { paths: [require.resolve('react-native/package.json')] })"].execute(null, rootDir).text.trim()).getParentFile().toString()) {
+includeBuild(new File(["/usr/local/bin/node", "--print", "require.resolve('@react-native/gradle-plugin/package.json', { paths: [require.resolve('react-native/package.json')] })"].execute(null, settingsDir).text.trim()).getParentFile().toString()) {
     dependencySubstitution {
         substitute(module("com.facebook.react:react-native-gradle-plugin")).using(project(":"))
     }
@@ -34,12 +32,12 @@ includeBuild(new File(["node", "--print", "require.resolve('@react-native/gradle
 dependencyResolutionManagement {
   versionCatalogs {
     reactAndroidLibs {
-      from(files(new File(["node", "--print", "require.resolve('react-native/package.json')"].execute(null, rootDir).text.trim(), "../gradle/libs.versions.toml")))
+      from(files(new File(["/usr/local/bin/node", "--print", "require.resolve('react-native/package.json')"].execute(null, settingsDir).text.trim(), "../gradle/libs.versions.toml")))
     }
   }
 }
 
-apply from: new File(["node", "--print", "require.resolve('expo/package.json')"].execute(null, rootDir).text.trim(), "../scripts/autolinking.gradle");
+apply from: new File(["/usr/local/bin/node", "--print", "require.resolve('expo/package.json')"].execute(null, settingsDir).text.trim(), "../scripts/autolinking.gradle")
 useExpoModules()
 
 include ':app'

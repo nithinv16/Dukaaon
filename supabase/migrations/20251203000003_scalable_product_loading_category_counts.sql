@@ -35,11 +35,11 @@ ON seller_category_counts(seller_id);
 
 -- Function to refresh category counts (call periodically or on product changes)
 CREATE OR REPLACE FUNCTION refresh_category_counts() 
-RETURNS void AS $
+RETURNS void AS $$
 BEGIN
   REFRESH MATERIALIZED VIEW CONCURRENTLY seller_category_counts;
 END;
-$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql;
 
 -- Grant execute permission
 GRANT EXECUTE ON FUNCTION refresh_category_counts TO authenticated;
@@ -62,7 +62,7 @@ RETURNS TABLE (
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
-AS $
+AS $$
 BEGIN
   RETURN QUERY
   SELECT 
@@ -73,7 +73,7 @@ BEGIN
   WHERE scc.seller_id = p_seller_id
   ORDER BY scc.category, scc.subcategory;
 END;
-$;
+$$;
 
 -- Grant execute permission
 GRANT EXECUTE ON FUNCTION get_seller_category_counts TO authenticated;
@@ -86,7 +86,7 @@ GRANT EXECUTE ON FUNCTION get_seller_category_counts TO anon;
 -- Function to trigger refresh on product changes (debounced)
 -- Note: In production, consider using pg_cron for periodic refresh instead
 CREATE OR REPLACE FUNCTION trigger_category_counts_refresh()
-RETURNS trigger AS $
+RETURNS trigger AS $$
 BEGIN
   -- Only refresh if category-related columns changed
   IF TG_OP = 'INSERT' OR TG_OP = 'DELETE' OR 
@@ -103,7 +103,7 @@ BEGIN
   END IF;
   RETURN NULL;
 END;
-$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql;
 
 -- Add comments
 COMMENT ON MATERIALIZED VIEW seller_category_counts IS 'Pre-computed category counts for fast sidebar loading';
@@ -111,7 +111,7 @@ COMMENT ON FUNCTION get_seller_category_counts IS 'Get category counts for a sel
 COMMENT ON FUNCTION refresh_category_counts IS 'Refresh category counts materialized view (call periodically)';
 
 -- Log the migration completion
-DO $
+DO $$
 BEGIN
     RAISE NOTICE 'Created seller_category_counts materialized view and get_seller_category_counts RPC function';
-END $;
+END $$;

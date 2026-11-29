@@ -1,5 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { proxyTranslate, proxyDetectLanguage } from './ai/aiProxyClient';
+import { normalizeBrandSpelling } from '../utils/brandName';
+import { BUNDLED_TRANSLATIONS } from '../constants/translations';
 
 // Supported languages
 export type SupportedLanguage = 'en' | 'hi' | 'ml' | 'ta' | 'te' | 'kn' | 'mr' | 'bn';
@@ -1089,13 +1091,17 @@ class TranslationService {
    * Returns null if not cached - does NOT trigger API call
    * Checks static translations first for contextually accurate UI strings
    */
+  /** Translations currently being fetched, keyed by `${language}::${text}`. */
+  private inFlight = new Map<string, Promise<string | null>>();
+
   getCachedTranslationSync(text: string, targetLanguage: SupportedLanguage): string | null {
     if (targetLanguage === 'en' || !text.trim()) {
       return text;
     }
 
     // First check static translations for contextual accuracy
-    const staticTranslation = STATIC_TRANSLATIONS[text]?.[targetLanguage];
+    const staticTranslation =
+      STATIC_TRANSLATIONS[text]?.[targetLanguage] ?? BUNDLED_TRANSLATIONS[text]?.[targetLanguage];
     if (staticTranslation) {
       return staticTranslation;
     }
@@ -1105,7 +1111,8 @@ class TranslationService {
     const cached = this.cache[cacheKey]?.[targetLanguage];
 
     if (cached && Date.now() - cached.timestamp < CACHE_CONFIG.expiryMs) {
-      return cached.text;
+      // Also fixes brand spellings cached before normalisation existed.
+      return normalizeBrandSpelling(cached.text, targetLanguage);
     }
 
     return null;
@@ -1257,7 +1264,7 @@ class TranslationService {
       throw new Error('Invalid response from translation service');
     }
 
-    return translated;
+    return normalizeBrandSpelling(translated, targetLanguage);
   }
 
   /**
@@ -1325,13 +1332,50 @@ class TranslationService {
 
     console.log(`[TranslationService] Batch translation: ${texts.length - uncachedItems.length} cached, ${uncachedItems.length} to translate`);
 
-    // Step 3: Translate uncached texts in a single batch API call
+    // Step 3: Translate uncached texts in a single batch API call.
+    // Texts another caller is already translating are awaited, not sent again:
+    // Home asks for the same category names from two places at once, which
+    // doubled the quota used (see inFlight).
+    const toSend: { index: number; text: string }[] = [];
+    const waiting: { index: number; text: string; promise: Promise<string | null> }[] = [];
+    for (const item of uncachedItems) {
+      const key = `${targetLanguage}::${item.text}`;
+      const existing = this.inFlight.get(key);
+      if (existing) waiting.push({ ...item, promise: existing });
+      else toSend.push(item);
+    }
+    let resolveSent: (values: (string | null)[]) => void = () => {};
+    const sentPromise = new Promise<(string | null)[]>(resolve => { resolveSent = resolve; });
+    toSend.forEach((item, i) => {
+      const key = `${targetLanguage}::${item.text}`;
+      const p = sentPromise.then(values => values[i] ?? null);
+      this.inFlight.set(key, p);
+      p.finally(() => { if (this.inFlight.get(key) === p) this.inFlight.delete(key); });
+    });
+    for (const w of waiting) {
+      const value = await w.promise;
+      results[w.index] = {
+        originalText: w.text,
+        translatedText: value || w.text,
+        sourceLanguage,
+        targetLanguage,
+        confidence: value ? 0.9 : 0.0,
+      };
+    }
+    if (toSend.length === 0) {
+      resolveSent([]);
+      return results;
+    }
+    uncachedItems.length = 0;
+    uncachedItems.push(...toSend);
+
     try {
       const batchTranslations = await this.callTranslateProxyBatch(
         uncachedItems.map(item => item.text),
         targetLanguage,
         sourceLanguage
       );
+      resolveSent(batchTranslations.map(t => (typeof t === 'string' ? t : null)));
 
       // Step 4: Cache results and merge into results array
       for (let i = 0; i < uncachedItems.length; i++) {
@@ -1350,7 +1394,11 @@ class TranslationService {
         };
       }
     } catch (error) {
-      console.error('[TranslationService] Batch translation failed:', error);
+      resolveSent(uncachedItems.map(() => null));
+      // Hitting the hourly quota, or being signed out (ai-translate needs a
+      // signed-in user), is expected: English is shown, so it is a warning.
+      const rateLimited = /rate limit|unauthori[sz]ed/i.test(String((error as any)?.message ?? error));
+      (rateLimited ? console.warn : console.error)('[TranslationService] Batch translation failed:', error);
       // On error, return original texts for uncached items
       for (const { index, text } of uncachedItems) {
         results[index] = {
@@ -1386,7 +1434,9 @@ class TranslationService {
     for (let i = 0; i < texts.length; i += MAX_BATCH_SIZE) {
       const batch = texts.slice(i, i + MAX_BATCH_SIZE);
       const translations = await proxyTranslate(batch, targetLanguage, sourceLanguage);
-      allTranslations.push(...translations);
+      allTranslations.push(
+        ...translations.map(t => (typeof t === 'string' ? normalizeBrandSpelling(t, targetLanguage) : t))
+      );
     }
 
     return allTranslations;

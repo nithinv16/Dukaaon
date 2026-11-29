@@ -107,7 +107,7 @@ export function PromotionBanner({ title, config }: PromotionBannerProps) {
   if (loading) {
     return (
       <View style={styles.loadingContainer}>
-        <ActivityIndicator size="small" color="#FF7D00" />
+        <ActivityIndicator size="small" color="#C43A00" />
       </View>
     );
   }
@@ -286,7 +286,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   discountBadge: {
-    backgroundColor: '#FF7D00',
+    backgroundColor: '#C43A00',
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: 6,
@@ -317,7 +317,7 @@ const styles = StyleSheet.create({
   codeText: {
     fontSize: 12,
     fontWeight: 'bold',
-    color: '#FF7D00',
+    color: '#C43A00',
   },
   minOrder: {
     fontSize: 11,

@@ -1,12 +1,45 @@
 import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, ScrollView, Alert } from 'react-native';
-import { Text, Card, Button, IconButton, Divider, Chip, ActivityIndicator } from 'react-native-paper';
+import { View, StyleSheet, ScrollView, Alert, Text, Pressable, Image } from 'react-native';
+import { ActivityIndicator } from 'react-native-paper';
 import { Stack, useRouter } from 'expo-router';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { useCartStore } from '../../../store/cart';
 import { supabase } from '../../../services/supabase/supabase';
-import ProductImage from '../../../components/common/ProductImage';
-import { useLanguage } from '../../../contexts/LanguageContext';
-import { translationService } from '../../../services/translationService';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
+import { SF, RADIUS, SPACE, TYPE, MIN_TOUCH } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import { Pictogram, pictogramFor } from '../../../components/shopfront/Pictogram';
+import { formatRupees } from '../../../components/shopfront/PackTile';
+
+const TEXTS = {
+  error: 'Error',
+  failedToLoadSellerInfo: 'Failed to load seller information',
+  failedToRemoveItem: 'Failed to remove item',
+  removeAllItems: 'Remove all items',
+  removeAllFromShop: 'Remove all {count} items from {shop}?',
+  removeOneFromShop: 'Remove the item from {shop}?',
+  cancel: 'Cancel',
+  remove: 'Remove',
+  failedToRemoveSomeItems: 'Failed to remove some items',
+  loading: 'Loading cart analysis...',
+  screenTitle: 'Manage cart distance',
+  shopsInCart: '{count} shops in your cart',
+  shopInCart: '{count} shop in your cart',
+  cartEmpty: 'Your cart is empty',
+  rule: 'One delivery can only collect from shops within 3 km of each other.',
+  tooFar: 'Farthest: {km} km (more than 3 km)',
+  withinLimit: 'Farthest: {km} km (within 3 km)',
+  itemsAndTotal: '{count} items • ₹{amount}',
+  itemAndTotal: '{count} item • ₹{amount}',
+  distancesTitle: 'Distance to other shops in your cart:',
+  backToShopping: 'Back to shopping',
+  viewCart: 'View cart',
+  removeItem: 'Remove item',
+  removeShop: 'Remove all items from this shop',
+  unknownSeller: 'Unknown Seller',
+  back: 'Go back',
+};
 
 interface SellerWithDistance {
   user_id: string;
@@ -24,52 +57,8 @@ export default function ManageCartDistance() {
   const [sellers, setSellers] = useState<SellerWithDistance[]>([]);
   const [loading, setLoading] = useState(true);
   const [removing, setRemoving] = useState<string[]>([]);
-  const { currentLanguage } = useLanguage();
-  
-  // Define original texts for translation
-  const originalTexts = {
-    error: 'Error',
-    failedToLoadSellerInfo: 'Failed to load seller information',
-    failedToRemoveItem: 'Failed to remove item',
-    removeAllItems: 'Remove All Items',
-    removeAllItemsFromSeller: 'Remove all items from seller?',
-    cancel: 'Cancel',
-    remove: 'Remove',
-    failedToRemoveSomeItems: 'Failed to remove some items',
-  };
-
-  // State for translations
-  const [translations, setTranslations] = useState<{ [key: string]: string }>({});
-  const [fallbackTranslations, setFallbackTranslations] = useState<{ [key: string]: string }>({});
-
-  // Translation function
-  const getTranslatedText = (key: string): string => {
-    return translations[key] || fallbackTranslations[key] || originalTexts[key as keyof typeof originalTexts] || key;
-  };
-
-  // Load translations
-  useEffect(() => {
-    const loadTranslations = async () => {
-      try {
-        const translatedTexts = await translationService.translateText(
-          Object.values(originalTexts),
-          currentLanguage
-        );
-        
-        const translationMap: { [key: string]: string } = {};
-        Object.keys(originalTexts).forEach((key, index) => {
-          translationMap[key] = translatedTexts[index];
-        });
-        
-        setTranslations(translationMap);
-      } catch (error) {
-        console.error('Error loading translations:', error);
-        setFallbackTranslations(originalTexts);
-      }
-    };
-
-    loadTranslations();
-  }, [currentLanguage]);
+  const { t } = useInstantTranslation(TEXTS);
+  const getTranslatedText = (key: keyof typeof TEXTS): string => t[key];
 
   const calculateDistance = (lat1: number, lon1: number, lat2: number, lon2: number): number => {
     const R = 6371; // Radius of the earth in km
@@ -157,7 +146,9 @@ export default function ManageCartDistance() {
 
     Alert.alert(
       getTranslatedText('removeAllItems'),
-      `${getTranslatedText('remove')} ${seller.items.length} ${getTranslatedText('removeAllItemsFromSeller')} ${seller.business_name}?`,
+      (seller.items.length === 1 ? t.removeOneFromShop : t.removeAllFromShop)
+        .replace('{count}', String(seller.items.length))
+        .replace('{shop}', seller.business_name || t.unknownSeller),
       [
         { text: getTranslatedText('cancel'), style: 'cancel' },
         {
@@ -179,150 +170,214 @@ export default function ManageCartDistance() {
   };
 
   const getDistanceStatus = (distances: { [sellerId: string]: number }) => {
-    const maxDistance = Math.max(...Object.values(distances));
-    if (maxDistance > 3) {
-      return { status: 'violation', color: '#d32f2f', text: `Max: ${maxDistance.toFixed(1)}km (Exceeds 3km limit)` };
+    const values = Object.values(distances);
+    if (values.length === 0) {
+      return { status: 'ok', color: SF.save, text: '' };
     }
-    return { status: 'ok', color: '#2e7d32', text: `Max: ${maxDistance.toFixed(1)}km (Within limit)` };
+    const maxDistance = Math.max(...values);
+    if (maxDistance > 3) {
+      return { status: 'violation', color: SF.danger, text: t.tooFar.replace('{km}', maxDistance.toFixed(1)) };
+    }
+    return { status: 'ok', color: SF.save, text: t.withinLimit.replace('{km}', maxDistance.toFixed(1)) };
   };
+
+  const header = (
+    <View style={styles.header}>
+      <Pressable
+        onPress={() => router.back()}
+        style={styles.headerButton}
+        android_ripple={{ color: SF.cream2, borderless: true }}
+        accessibilityRole="button"
+        accessibilityLabel={t.back}
+      >
+        <MaterialCommunityIcons name="arrow-left" size={26} color={SF.cocoa} />
+      </Pressable>
+      <DisplayText style={styles.headerTitle} numberOfLines={1}>
+        {t.screenTitle}
+      </DisplayText>
+    </View>
+  );
 
   if (loading) {
     return (
-      <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" />
-        <Text style={styles.loadingText}>Loading cart analysis...</Text>
-      </View>
+      <SafeAreaView style={styles.safe} edges={['top']}>
+        {header}
+        <View style={styles.loadingContainer}>
+          <ActivityIndicator size="large" color={SF.awning} />
+          <Text style={styles.loadingText}>{t.loading}</Text>
+        </View>
+      </SafeAreaView>
     );
   }
 
   return (
-    <>
-      <Stack.Screen 
-        options={{
-          title: 'Manage Cart Distance',
-          headerBackTitle: 'Back'
-        }} 
-      />
-      
-      <ScrollView style={styles.container}>
-        <Card style={styles.summaryCard}>
-          <Card.Title 
-            title="Distance Analysis" 
-            subtitle={`${sellers.length} seller${sellers.length !== 1 ? 's' : ''} in your cart`}
-            left={(props) => <IconButton {...props} icon="map-marker-distance" />}
-          />
-          
-          <Card.Content>
-            <Text style={styles.infoText}>
-              Delivery partners can only pickup from sellers within 3km of each other.
-            </Text>
-          </Card.Content>
-        </Card>
+    <SafeAreaView style={styles.safe} edges={['top']}>
+      {/* Local types/expo-router.d.ts marks `name` as required; it is not for an in-page screen. */}
+      <Stack.Screen {...({ options: { title: t.screenTitle } } as any)} />
+      {header}
 
-        {sellers.map((seller, index) => {
+      <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+        <View style={styles.summary}>
+          <View style={styles.iconWell}>
+            <MaterialCommunityIcons name="map-marker-distance" size={24} color={SF.awning} />
+          </View>
+          <View style={styles.summaryText}>
+            <Text style={styles.summaryTitle}>{sellers.length === 0
+              ? t.cartEmpty
+              : (sellers.length === 1 ? t.shopInCart : t.shopsInCart).replace('{count}', String(sellers.length))}</Text>
+            <Text style={styles.infoText}>{t.rule}</Text>
+          </View>
+        </View>
+
+        {sellers.map(seller => {
           const distanceStatus = getDistanceStatus(seller.distances);
-          
+
           return (
-            <Card key={seller.user_id} style={styles.sellerCard}>
-              <Card.Title 
-                title={seller.business_name}
-                subtitle={`${seller.items.length} items • ₹${seller.totalValue.toFixed(2)}`}
-                right={(props) => (
-                  <View style={styles.cardActions}>
-                    <Chip 
-                      mode="outlined" 
-                      textStyle={{ color: distanceStatus.color, fontSize: 12 }}
-                      style={{ borderColor: distanceStatus.color }}
-                    >
-                      {distanceStatus.text}
-                    </Chip>
-                    <IconButton 
-                      {...props} 
-                      icon="delete" 
-                      iconColor="#d32f2f"
-                      onPress={() => handleRemoveAllFromSeller(seller.user_id)}
-                    />
+            <View key={seller.user_id}>
+              <View style={styles.band} />
+              <View style={styles.sellerSection}>
+                <View style={styles.sellerHead}>
+                  <View style={styles.sellerHeadText}>
+                    <DisplayText style={styles.sellerName} numberOfLines={2}>
+                      {seller.business_name || t.unknownSeller}
+                    </DisplayText>
+                    <Text style={styles.sellerMeta}>
+                      {(seller.items.length === 1 ? t.itemAndTotal : t.itemsAndTotal)
+                        .replace('{count}', String(seller.items.length))
+                        .replace('{amount}', formatRupees(seller.totalValue).slice(1))}
+                    </Text>
+                    {!!distanceStatus.text && (
+                      <Text style={[styles.statusText, { color: distanceStatus.color }]}>{distanceStatus.text}</Text>
+                    )}
                   </View>
-                )}
-              />
-              
-              <Card.Content>
+                  <Pressable
+                    onPress={() => handleRemoveAllFromSeller(seller.user_id)}
+                    style={styles.iconButton}
+                    android_ripple={{ color: SF.cream2, borderless: true }}
+                    accessibilityRole="button"
+                    accessibilityLabel={t.removeShop}
+                  >
+                    <MaterialCommunityIcons name="trash-can-outline" size={24} color={SF.danger} />
+                  </Pressable>
+                </View>
+
                 {Object.entries(seller.distances).length > 0 && (
                   <View style={styles.distanceInfo}>
-                    <Text style={styles.distanceTitle}>Distances to other sellers:</Text>
+                    <Text style={styles.distanceTitle}>{t.distancesTitle}</Text>
                     {Object.entries(seller.distances).map(([otherId, distance]) => {
                       const otherSeller = sellers.find(s => s.user_id === otherId);
                       return (
-                        <Text 
-                          key={otherId} 
-                          style={[
-                            styles.distanceText,
-                            { color: distance > 3 ? '#d32f2f' : '#666' }
-                          ]}
+                        <Text
+                          key={otherId}
+                          style={[styles.distanceText, { color: distance > 3 ? SF.danger : SF.ink2 }]}
                         >
-                          • {otherSeller?.business_name}: {distance.toFixed(1)}km
+                          • {otherSeller?.business_name || t.unknownSeller}: {distance.toFixed(1)} km
                         </Text>
                       );
                     })}
                   </View>
                 )}
-                
-                <Divider style={styles.divider} />
-                
+
                 {seller.items.map((item, index) => (
-                  <View key={`${item.uniqueId}-${index}`} style={styles.itemRow}>
-                    <ProductImage 
-                      imageUrl={item.image_url} 
-                      style={styles.itemImage} 
-                    />
+                  <View key={`${item.uniqueId}-${index}`} style={[styles.itemRow, index > 0 && styles.itemDivider]}>
+                    <View style={styles.itemThumb}>
+                      {item.image_url && /^https?:\/\//.test(item.image_url) ? (
+                        <Image source={{ uri: item.image_url }} style={styles.itemImage} resizeMode="contain" />
+                      ) : (
+                        <Pictogram name={pictogramFor(item.name)} size={26} />
+                      )}
+                    </View>
                     <View style={styles.itemDetails}>
                       <Text style={styles.itemName}>{item.name}</Text>
                       <Text style={styles.itemPrice}>
-                        ₹{item.price} × {item.quantity} {item.unit}
+                        {formatRupees(Number(item.price))} × {item.quantity} {item.unit}
                       </Text>
                     </View>
-                    <IconButton 
-                      icon="close" 
-                      size={20}
-                      iconColor="#d32f2f"
+                    <Pressable
                       onPress={() => handleRemoveItem(item.uniqueId)}
                       disabled={removing.includes(item.uniqueId)}
-                    />
+                      style={styles.iconButton}
+                      android_ripple={{ color: SF.cream2, borderless: true }}
+                      accessibilityRole="button"
+                      accessibilityLabel={t.removeItem}
+                      accessibilityState={{ disabled: removing.includes(item.uniqueId) }}
+                    >
+                      {removing.includes(item.uniqueId) ? (
+                        <ActivityIndicator size="small" color={SF.danger} />
+                      ) : (
+                        <MaterialCommunityIcons name="close" size={24} color={SF.danger} />
+                      )}
+                    </Pressable>
                   </View>
                 ))}
-              </Card.Content>
-            </Card>
+              </View>
+            </View>
           );
         })}
-        
+
+        <View style={styles.band} />
         <View style={styles.actionButtons}>
-          <Button 
-            mode="contained" 
+          <Pressable
             onPress={() => router.back()}
-            style={styles.button}
-            icon="arrow-left"
+            android_ripple={{ color: SF.cream2 }}
+            style={[styles.button, styles.buttonPrimary]}
+            accessibilityRole="button"
+            accessibilityLabel={t.backToShopping}
           >
-            Back to Shopping
-          </Button>
-          
-          <Button 
-            mode="outlined" 
+            <MaterialCommunityIcons name="arrow-left" size={20} color={SF.paper} style={styles.buttonIcon} />
+            <DisplayText style={styles.buttonLabelPrimary}>{t.backToShopping}</DisplayText>
+          </Pressable>
+          <Pressable
             onPress={() => router.push('/(main)/cart')}
-            style={styles.button}
-            icon="cart"
+            android_ripple={{ color: SF.cream2 }}
+            style={[styles.button, styles.buttonSecondary]}
+            accessibilityRole="button"
+            accessibilityLabel={t.viewCart}
           >
-            View Cart
-          </Button>
+            <MaterialCommunityIcons name="cart-outline" size={20} color={SF.cocoa} style={styles.buttonIcon} />
+            <Text style={styles.buttonLabelSecondary}>{t.viewCart}</Text>
+          </Pressable>
         </View>
       </ScrollView>
-    </>
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
+  safe: {
+    flex: 1,
+    backgroundColor: SF.paper,
+  },
+  // Task header: white, 48dp back button, title 21.
+  header: {
+    minHeight: 60,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 4,
+    backgroundColor: SF.paper,
+    borderBottomWidth: 1,
+    borderBottomColor: SF.line,
+  },
+  headerButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerTitle: {
+    flex: 1,
+    fontSize: 21,
+    lineHeight: 28,
+    color: SF.cocoa,
+    marginLeft: 4,
+  },
   container: {
     flex: 1,
-    backgroundColor: '#f5f5f5',
+    backgroundColor: SF.paper,
+  },
+  content: {
+    paddingBottom: 140, // clears the floating nav
   },
   loadingContainer: {
     flex: 1,
@@ -330,69 +385,159 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   loadingText: {
-    marginTop: 16,
-    fontSize: 16,
+    ...TYPE.body,
+    marginTop: SPACE.lg,
+    color: SF.ink2,
   },
-  summaryCard: {
-    margin: 16,
-    marginBottom: 8,
-  },
-  sellerCard: {
-    margin: 16,
-    marginTop: 8,
-  },
-  cardActions: {
+  summary: {
     flexDirection: 'row',
+    alignItems: 'flex-start',
+    padding: SPACE.lg,
+  },
+  iconWell: {
+    width: 40,
+    height: 40,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.cream,
     alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: SPACE.md,
+  },
+  summaryText: {
+    flex: 1,
+  },
+  summaryTitle: {
+    ...TYPE.bodyStrong,
+    color: SF.cocoa,
   },
   infoText: {
-    color: '#666',
-    lineHeight: 20,
+    ...TYPE.meta,
+    color: SF.ink,
+    marginTop: 2,
+  },
+  band: {
+    height: 6,
+    backgroundColor: SF.wash,
+  },
+  sellerSection: {
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: 14,
+  },
+  sellerHead: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+  },
+  sellerHeadText: {
+    flex: 1,
+    marginRight: SPACE.sm,
+  },
+  sellerName: {
+    fontSize: 18,
+    lineHeight: 22,
+    color: SF.cocoa,
+  },
+  sellerMeta: {
+    ...TYPE.meta,
+    color: SF.ink2,
+    marginTop: 2,
+  },
+  statusText: {
+    ...TYPE.label,
+    fontSize: 14,
+    marginTop: 4,
+  },
+  iconButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   distanceInfo: {
-    marginBottom: 12,
+    marginTop: SPACE.sm,
+    marginBottom: SPACE.xs,
   },
   distanceTitle: {
-    fontWeight: 'bold',
-    marginBottom: 4,
+    ...TYPE.label,
+    fontSize: 14,
+    color: SF.cocoa,
+    marginBottom: 2,
   },
   distanceText: {
-    fontSize: 14,
-    marginLeft: 8,
-  },
-  divider: {
-    marginVertical: 12,
+    ...TYPE.meta,
+    marginLeft: SPACE.sm,
   },
   itemRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: '#eee',
+    paddingVertical: 10,
+  },
+  itemDivider: {
+    borderTopWidth: 1,
+    borderTopColor: SF.line,
+  },
+  itemThumb: {
+    width: 44,
+    height: 44,
+    borderRadius: RADIUS.sm,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
   },
   itemImage: {
     width: 40,
     height: 40,
-    borderRadius: 4,
   },
   itemDetails: {
     flex: 1,
-    marginLeft: 12,
+    marginLeft: SPACE.md,
   },
   itemName: {
-    fontSize: 14,
-    fontWeight: '500',
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: '600',
+    color: SF.cocoa,
   },
   itemPrice: {
-    fontSize: 12,
-    color: '#666',
+    ...TYPE.meta,
+    color: SF.ink2,
     marginTop: 2,
   },
   actionButtons: {
-    padding: 16,
-    gap: 12,
+    padding: SPACE.lg,
   },
   button: {
-    marginBottom: 8,
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 18,
+    paddingVertical: SPACE.sm,
+    marginBottom: 10,
+    overflow: 'hidden',
+  },
+  buttonPrimary: {
+    backgroundColor: SF.awning,
+  },
+  buttonSecondary: {
+    backgroundColor: SF.paper,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+  },
+  buttonIcon: {
+    marginRight: SPACE.sm,
+  },
+  buttonLabelPrimary: {
+    ...TYPE.button,
+    color: SF.paper,
+    textAlign: 'center',
+  },
+  buttonLabelSecondary: {
+    ...TYPE.label,
+    fontSize: 16,
+    color: SF.cocoa,
+    textAlign: 'center',
   },
 });

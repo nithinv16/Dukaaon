@@ -178,15 +178,15 @@ class KYCServiceClass {
     switch (status.status) {
       case 'pending':
         reason = 'Please complete KYC verification to access credit facilities';
-        redirectTo = '/kyc/start';
+        redirectTo = '/(main)/kyc';
         break;
       case 'rejected':
         reason = status.rejectionReason || 'KYC verification was rejected. Please resubmit.';
-        redirectTo = '/kyc/resubmit';
+        redirectTo = '/(main)/kyc';
         break;
       default:
         reason = 'KYC verification required';
-        redirectTo = '/kyc/start';
+        redirectTo = '/(main)/kyc';
     }
 
     return {

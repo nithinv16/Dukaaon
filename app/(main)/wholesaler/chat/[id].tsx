@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { View, StyleSheet, FlatList, KeyboardAvoidingView, Platform } from 'react-native';
-import { Text, TextInput, IconButton, Avatar } from 'react-native-paper';
+import { Text, TextInput, IconButton, Avatar, ActivityIndicator } from 'react-native-paper';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { supabase } from '../../../../services/supabase/supabase';
 import { useAuthStore } from '../../../../store/auth';
@@ -22,7 +22,7 @@ export default function CustomerChat() {
   const { currentLanguage } = useLanguage();
   const [messages, setMessages] = useState<Message[]>([]);
   const [newMessage, setNewMessage] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true); // Start true so the empty state doesn't flash before the first load finishes.
   const [translations, setTranslations] = useState({
     customerChat: 'Customer Chat',
     typeMessage: 'Type a message...',
@@ -177,7 +177,9 @@ export default function CustomerChat() {
         keyExtractor={item => item.id}
         inverted
         contentContainerStyle={styles.messagesList}
-        ListEmptyComponent={() => (
+        ListEmptyComponent={() => loading ? (
+          <ActivityIndicator style={styles.emptyState} /> // Spinner until the first fetch ends, so "No messages" doesn't flash.
+        ) : (
           <View style={styles.emptyState}>
             <Text style={styles.emptyTitle}>{translations.noMessages}</Text>
             <Text style={styles.emptyMessage}>{translations.startConversation}</Text>

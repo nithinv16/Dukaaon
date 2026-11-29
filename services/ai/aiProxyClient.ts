@@ -61,11 +61,20 @@ export class AiProxyError extends Error {
  * sees "Edge Function returned a non-2xx status code", which is why the previous
  * integrations were so hard to diagnose.
  */
+// Without a timeout a stalled mobile connection leaves spinners (and screens
+// waiting on translations) hanging forever. Per-function defaults; chat and OCR
+// do real model work so they get longer.
+const DEFAULT_TIMEOUT_MS: Record<string, number> = {
+  'ai-translate': 10_000,
+  'ai-ocr': 30_000,
+  'ai-chat': 30_000,
+};
 async function invoke<TResponse>(
   functionName: string,
   body: Record<string, unknown>
 ): Promise<TResponse> {
-  const { data, error } = await supabase.functions.invoke(functionName, { body });
+  const timeout = DEFAULT_TIMEOUT_MS[functionName] ?? 20_000;
+  const { data, error } = await supabase.functions.invoke(functionName, { body, timeout });
 
   if (error) {
     let payload: { error?: string; code?: AiProxyErrorCode; retry_after_seconds?: number } = {};
@@ -110,12 +119,23 @@ async function invoke<TResponse>(
  *
  * Returned array is positionally aligned with `texts`.
  */
+const TRANSLATE_CHUNK = 100;
+
 export async function proxyTranslate(
   texts: string[],
   target: SupportedLanguage,
   source: SupportedLanguage = 'en'
 ): Promise<string[]> {
   if (texts.length === 0) return [];
+
+  // ai-translate accepts at most 100 texts per request (MAX_TEXTS_PER_REQUEST).
+  if (texts.length > TRANSLATE_CHUNK) {
+    const out: string[] = [];
+    for (let i = 0; i < texts.length; i += TRANSLATE_CHUNK) {
+      out.push(...(await proxyTranslate(texts.slice(i, i + TRANSLATE_CHUNK), target, source)));
+    }
+    return out;
+  }
 
   const { translations } = await invoke<{ translations: string[] }>('ai-translate', {
     action: 'translate',

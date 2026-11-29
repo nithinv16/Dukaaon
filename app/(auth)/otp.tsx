@@ -1,14 +1,68 @@
-import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, Alert, TouchableOpacity } from 'react-native';
-import { Text, Button, TextInput, IconButton } from 'react-native-paper';
+import React, { useState, useEffect, useRef } from 'react';
+import { View, StyleSheet, Pressable, ScrollView, Text, TextInput, ActivityIndicator } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { SystemStatusBar } from '../../components/SystemStatusBar';
 import { supabase } from '../../services/supabase/supabase';
+import { sendPhoneOtp, verifyPhoneOtp, resendPhoneOtpVia, type OtpError } from '../../services/auth/phoneOtp';
+import { WHATSAPP_OTP_ENABLED } from '../../constants/featureFlags';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { useAuthStore } from '../../store/auth';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import envConfig from '../../config/environment';
-import { translationService } from '../../services/translationService';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { userFacingError, withTimeout } from '../../utils/userFacingError';
+import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
+import { DisplayText } from '../../components/shopfront/DisplayText';
+import { useDisplayFont } from '../../utils/displayFont';
+import { successHaptic, warningHaptic } from '../../utils/haptics';
+import { callSupport, whatsappSupport } from '../../constants/support';
+
+// Original English text (never changes). Bundled in constants/translations/auth.ts
+// so the screen is translated before login (ai-translate needs a signed-in user).
+const TEXTS = {
+  title: 'Enter Verification Code',
+  // Delivery is SMS (MSG91). The number is shown on its own line below.
+  subtitle: 'We have sent a 6-digit code by SMS to',
+  otpLabel: 'Enter 6-digit code',
+  verifyButton: 'Verify Code',
+  tryAgain: 'Try Again',
+  resendButton: 'Resend Code',
+  whatsappCode: 'Get the code on WhatsApp',
+  resendCountdown: 'Resend in',
+  loading: 'Loading...',
+  codeSent: 'A new code has been sent by SMS.',
+  wrongNumber: 'Wrong number?',
+  change: 'Change',
+  invalidPhone: 'Invalid phone number. Please go back and try again.',
+  enterCode: 'Please enter the 6-digit code',
+  expired: 'Verification code has expired. Please request a new one.',
+  invalidCode: 'Invalid verification code. Please try again.',
+  tooManyAttempts: 'Too many attempts. Please try again later.',
+  tooManyRequests: 'Too many requests. Please try again later.',
+  roleNotFound: 'User role not found. Please try logging in again.',
+  setupFailed: 'Could not set up your account. Please try again.',
+  loginFailed: 'Login failed. Please try again.',
+  expiredNewSent: 'Code expired. We have sent a new code by SMS.',
+  goBack: 'Go back',
+  smsNotArriving: 'SMS not arriving?',
+  callUs: 'Call us',
+  whatsapp: 'WhatsApp',
+  helpMessage: 'Hello, I need help logging in to Dukaaon.',
+};
+
+/** Countdown as m:ss ("0:28"): reads the same in every language, no unit word. */
+const formatCountdown = (seconds: number) =>
+  `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+
+// Fallbacks passed to userFacingError (bundled too).
+const VERIFY_FAILED = 'Could not verify the code. Please try again.';
+const RESEND_FAILED = 'Could not send a new code. Please try again.';
+const SETUP_FAILED = 'Could not set up your account. Please try again.';
+
+/** Profile reads/writes after login must not hang the spinner. */
+const PROFILE_STEP_TIMEOUT_MS = 15000;
 
 export default function OTP() {
   const router = useRouter();
@@ -17,79 +71,65 @@ export default function OTP() {
     role: string;
     isNewUser: string;
   }>();
-  const { currentLanguage, isLoading: languageLoading } = useLanguage();
+  const { isLoading: languageLoading, currentLanguage } = useLanguage();
+  const displayFont = useDisplayFont(currentLanguage);
+  const insets = useSafeAreaInsets();
+  const [otpFocused, setOtpFocused] = useState(false);
+  const { t: translations } = useInstantTranslation(TEXTS);
 
   const VALID_ROLES = ['retailer', 'seller', 'wholesaler', 'manufacturer'] as const;
   type ValidRole = typeof VALID_ROLES[number];
 
   const [otp, setOtp] = useState('');
   const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
   const [loading, setLoading] = useState(false);
   const [resendLoading, setResendLoading] = useState(false);
   const [countdown, setCountdown] = useState(30);
+  // True once the code was accepted but the profile step failed: the code is
+  // used up, so a retry must only redo the profile step (L4).
+  const [needsProfileRetry, setNeedsProfileRetry] = useState(false);
 
-  // Original English text (never changes)
-  const originalTexts = {
-    title: 'Enter Verification Code',
-    subtitle: `We've sent a 6-digit code to ${phone}`,
-    otpLabel: 'Enter 6-digit code',
-    verifyButton: 'Verify Code',
-    resendButton: 'Resend Code',
-    resendCountdown: 'Resend in',
-    loading: 'Loading...',
-    success: 'Success',
-    verificationCodeSentSuccessfully: 'Verification code sent successfully!'
-  };
-
-  // Dynamic translations state
-  const [translations, setTranslations] = useState(originalTexts);
-
-  // Load translations when language changes
-  useEffect(() => {
-    const loadTranslations = async () => {
-      if (currentLanguage === 'en') {
-        setTranslations(originalTexts);
-        return;
-      }
-
-      try {
-        console.log('OTP: Loading translations for language:', currentLanguage);
-        const translationPromises = Object.entries(originalTexts).map(async ([key, value]) => {
-          const translated = await translationService.translateText(value, currentLanguage);
-          return [key, translated.translatedText];
-        });
-
-        const translatedEntries = await Promise.all(translationPromises);
-        const newTranslations = Object.fromEntries(translatedEntries);
-        setTranslations(newTranslations);
-        console.log('OTP: Translations loaded successfully');
-      } catch (error) {
-        console.error('OTP translation error:', error);
-        setTranslations(originalTexts);
-      }
-    };
-
-    loadTranslations();
-  }, [currentLanguage, phone]);
+  // Guards against double submit (auto-verify + button tap).
+  const verifyingRef = useRef(false);
+  // Last code we auto-submitted, so a wrong code is not re-sent on every render.
+  const autoSubmittedRef = useRef<string | null>(null);
+  // Session from a successful verification, kept for profile-step retries.
+  const verifiedRef = useRef<{ user: any; session: any } | null>(null);
 
   // Countdown timer for resend OTP
   useEffect(() => {
-    let timer: NodeJS.Timeout;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     if (countdown > 0) {
       timer = setTimeout(() => setCountdown(countdown - 1), 1000);
     }
-    return () => clearTimeout(timer);
+    return () => {
+      if (timer) clearTimeout(timer);
+    };
   }, [countdown]);
 
-  // Show loading state while language is being loaded
-  if (languageLoading) {
-    return (
-      <View style={[styles.container, styles.loadingContainer]}>
-        <SystemStatusBar style="dark" />
-        <Text>{translations.loading}</Text>
-      </View>
-    );
-  }
+  /** Map an otp-verify failure to one short, translated message. */
+  const verifyErrorMessage = (err: OtpError | null | undefined): string => {
+    const code = err?.code;
+    if (code === 'expired' || code === 'already_used' || code === 'invalid_request') {
+      return translations.expired;
+    }
+    if (code === 'invalid_otp') {
+      return translations.invalidCode;
+    }
+    if (code === 'too_many_attempts' || err?.status === 429) {
+      return translations.tooManyAttempts;
+    }
+    return userFacingError(err, VERIFY_FAILED);
+  };
+
+  /** Map an otp-send failure (resend) to one short, translated message. */
+  const sendErrorMessage = (err: OtpError | null | undefined): string => {
+    if (err?.code === 'rate_limited' || err?.status === 429) {
+      return translations.tooManyRequests;
+    }
+    return userFacingError(err, RESEND_FAILED);
+  };
 
   // Handle successful authentication with Supabase user
   const handleSuccessfulAuth = async (supabaseUser: any, isNewUser: boolean) => {
@@ -105,7 +145,7 @@ export default function OTP() {
 
       if (!userRole || !VALID_ROLES.includes(userRole as ValidRole)) {
         console.error('Invalid or missing user role in storage:', userRole);
-        setError('User role not found. Please try logging in again.');
+        setError(translations.roleNotFound);
         return;
       }
 
@@ -138,12 +178,12 @@ export default function OTP() {
       } else {
         // Profile should have been created in handleVerifyOTP
         console.log('Profile not found - this should not happen with the new flow');
-        setError('Profile setup failed. Please try logging in again.');
+        setError(translations.setupFailed);
       }
 
     } catch (error: any) {
       console.error('Error in handleSuccessfulAuth:', error);
-      setError(error.message || 'Authentication failed. Please try again.');
+      setError(userFacingError(error, SETUP_FAILED));
     }
   };
 
@@ -165,192 +205,223 @@ export default function OTP() {
     loadPhoneNumber();
   }, []);
 
-  const handleVerifyOTP = async () => {
-    if (!phone || !/^\d{10}$/.test(phone)) {
-      setError('Invalid phone number. Please go back and try again.');
-      return;
-    }
+  /**
+   * Everything after the code is accepted: profile lookup/creation, role
+   * handling and session setup. Throws on failure so the caller can offer a
+   * retry of just this step (the code itself is single use).
+   */
+  const completeProfileStep = async (verifiedUser: any, verifiedSession: any) => {
+    // Store user data in AsyncStorage
+    await AsyncStorage.setItem('user_id', verifiedUser.id);
+    await AsyncStorage.setItem('user_phone', phone as string);
+    await AsyncStorage.setItem('user_role', role as string);
 
-    if (otp.length !== 6) {
-      setError('Please enter a valid 6-digit OTP');
-      return;
-    }
+    // Check if profile exists, if not create it manually
+    const { data: existingProfile, error: profileCheckError } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('id', verifiedUser.id)
+      .single();
 
-    setLoading(true);
-    setError('');
+    if (profileCheckError && profileCheckError.code === 'PGRST116') {
+      // Profile doesn't exist, create it manually
+      console.log('Creating profile manually for user:', verifiedUser.id);
 
-    try {
-      console.log('Verifying OTP:', otp, 'for phone:', phone);
+      const { data: newProfile, error: profileCreateError } = await supabase
+        .from('profiles')
+        .insert({
+          id: verifiedUser.id,
+          phone_number: phone as string,
+          role: role as string,
+          language: 'en',
+          status: 'active',
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString()
+        })
+        .select()
+        .single();
 
-      // Verify OTP using Supabase
-      const { data, error } = await supabase.auth.verifyOtp({
-        phone: phone as string,
-        token: otp,
-        type: 'sms'
-      });
+      if (profileCreateError) {
+        console.error('Error creating profile manually:', profileCreateError);
+        throw profileCreateError;
+      }
 
-      if (error) {
-        console.error('OTP verification error:', error);
+      console.log('Profile created successfully:', newProfile);
+    } else if (profileCheckError) {
+      console.error('Error checking existing profile:', profileCheckError);
+      throw profileCheckError;
+    } else {
+      console.log('Profile already exists:', existingProfile);
 
-        let errorMsg = error.message || 'Invalid verification code';
+      // CHECK IF USER CHANGED ROLE AND IF KYC IS INCOMPLETE
+      // Allow role change only if KYC is not completed
+      const existingRole = existingProfile.role;
+      const selectedRole = role as string;
 
-        // Handle specific error cases
-        if (errorMsg.includes('expired')) {
-          errorMsg = 'Verification code has expired. Please request a new one.';
-        } else if (errorMsg.includes('invalid') || errorMsg.includes('wrong')) {
-          errorMsg = 'Invalid verification code. Please try again.';
-        } else if (errorMsg.includes('rate')) {
-          errorMsg = 'Too many attempts. Please try again later.';
+      if (existingRole !== selectedRole) {
+        console.log(`User changed role from ${existingRole} to ${selectedRole}. Checking KYC status...`);
+
+        // Check if KYC is completed for the existing role
+        let isKycCompleted = false;
+
+        if (existingRole === 'seller' || existingRole === 'wholesaler') {
+          // Check seller_details table
+          const { data: sellerData, error: sellerError } = await supabase
+            .from('seller_details')
+            .select('business_name, owner_name, gst_number')
+            .eq('user_id', verifiedUser.id)
+            .single();
+
+          // KYC is complete if seller_details exists with all required fields
+          isKycCompleted = !sellerError && sellerData &&
+            sellerData.business_name &&
+            sellerData.owner_name &&
+            sellerData.gst_number;
+
+          console.log('Seller KYC completion status:', isKycCompleted);
+        } else if (existingRole === 'retailer') {
+          // Check business_details in profile
+          const hasBusinessDetails = existingProfile.business_details &&
+            typeof existingProfile.business_details === 'object' &&
+            Object.keys(existingProfile.business_details).length > 0 &&
+            existingProfile.business_details.shopName &&
+            existingProfile.business_details.shopName !== 'My Shop' &&
+            existingProfile.business_details.ownerName &&
+            existingProfile.business_details.address &&
+            existingProfile.business_details.address !== 'Address pending';
+
+          isKycCompleted = hasBusinessDetails;
+          console.log('Retailer KYC completion status:', isKycCompleted);
         }
 
-        setError(errorMsg);
+        if (!isKycCompleted) {
+          // KYC not completed, allow role change
+          console.log('KYC not completed. Updating role to:', selectedRole);
+
+          const { error: updateError } = await supabase
+            .from('profiles')
+            .update({
+              role: selectedRole,
+              updated_at: new Date().toISOString()
+            })
+            .eq('id', verifiedUser.id);
+
+          if (updateError) {
+            console.error('Error updating role:', updateError);
+          } else {
+            console.log('Role updated successfully to:', selectedRole);
+          }
+        } else {
+          // KYC completed, ignore role change
+          console.log('KYC already completed. Keeping existing role:', existingRole);
+          console.log('User cannot change role after completing KYC');
+          // Update AsyncStorage to reflect the existing role
+          await AsyncStorage.setItem('user_role', existingRole);
+        }
+      }
+    }
+
+    // CRITICAL FIX: Set the session in auth store to properly initialize auth state
+    // This ensures the user and session are properly set before navigation
+    if (verifiedSession) {
+      console.log('Setting session in auth store after OTP verification');
+
+      // Add a small delay to ensure database has committed the profile
+      // This is important in production where there might be replication delay
+      await new Promise(resolve => setTimeout(resolve, 300));
+
+      await useAuthStore.getState().setSession(verifiedSession);
+      console.log('Session set successfully, user state initialized');
+    } else {
+      console.error('No session available after OTP verification');
+      throw new Error('No session available after OTP verification');
+    }
+
+    // Set auth_verified flag for persistent login
+    await AsyncStorage.setItem('auth_verified', 'true');
+
+    // Set auth_verified flag for persistent login
+    await AsyncStorage.setItem('auth_verified', 'true');
+  };
+
+  const handleVerifyOTP = async () => {
+    if (verifyingRef.current) return;
+
+    if (!phone || !/^\d{10}$/.test(phone)) {
+      setError(translations.invalidPhone);
+      return;
+    }
+
+    const alreadyVerified = verifiedRef.current;
+    if (!alreadyVerified && otp.length !== 6) {
+      setError(translations.enterCode);
+      return;
+    }
+
+    verifyingRef.current = true;
+    setLoading(true);
+    setError('');
+    setInfo('');
+
+    try {
+      let verified = alreadyVerified;
+
+      if (!verified) {
+        console.log('Verifying OTP for phone:', phone);
+        const { data, error } = await verifyPhoneOtp(phone as string, otp);
+
+        if (error) {
+          console.error('OTP verification error:', error);
+          setError(verifyErrorMessage(error));
+          return;
+        }
+
+        if (!data.user || !data.session) {
+          console.error('OTP verification returned no user/session');
+          setError(translations.loginFailed);
+          return;
+        }
+
+        console.log('OTP verified successfully for user:', data.user.id);
+        verified = { user: data.user, session: data.session };
+        verifiedRef.current = verified;
+        successHaptic();
+      } else {
+        console.log('Code already accepted; retrying only the profile step');
+      }
+
+      try {
+        await withTimeout(completeProfileStep(verified.user, verified.session), PROFILE_STEP_TIMEOUT_MS);
+      } catch (profileStepError) {
+        console.error('Profile step after OTP failed:', profileStepError);
+        setNeedsProfileRetry(true);
+        setError(userFacingError(profileStepError, SETUP_FAILED));
         return;
       }
 
-      if (data.user) {
-        console.log('OTP verified successfully for user:', data.user.id);
-
-        // Store user data in AsyncStorage
-        await AsyncStorage.setItem('user_id', data.user.id);
-        await AsyncStorage.setItem('user_phone', phone as string);
-        await AsyncStorage.setItem('user_role', role as string);
-
-        // Check if profile exists, if not create it manually
-        const { data: existingProfile, error: profileCheckError } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('id', data.user.id)
-          .single();
-
-        if (profileCheckError && profileCheckError.code === 'PGRST116') {
-          // Profile doesn't exist, create it manually
-          console.log('Creating profile manually for user:', data.user.id);
-
-          const { data: newProfile, error: profileCreateError } = await supabase
-            .from('profiles')
-            .insert({
-              id: data.user.id,
-              phone_number: phone as string,
-              role: role as string,
-              language: 'en',
-              status: 'active',
-              created_at: new Date().toISOString(),
-              updated_at: new Date().toISOString()
-            })
-            .select()
-            .single();
-
-          if (profileCreateError) {
-            console.error('Error creating profile manually:', profileCreateError);
-            setError('Profile creation failed. Please try again.');
-            return;
-          }
-
-          console.log('Profile created successfully:', newProfile);
-        } else if (profileCheckError) {
-          console.error('Error checking existing profile:', profileCheckError);
-          setError('Profile verification failed. Please try again.');
-          return;
-        } else {
-          console.log('Profile already exists:', existingProfile);
-
-          // CHECK IF USER CHANGED ROLE AND IF KYC IS INCOMPLETE
-          // Allow role change only if KYC is not completed
-          const existingRole = existingProfile.role;
-          const selectedRole = role as string;
-
-          if (existingRole !== selectedRole) {
-            console.log(`User changed role from ${existingRole} to ${selectedRole}. Checking KYC status...`);
-
-            // Check if KYC is completed for the existing role
-            let isKycCompleted = false;
-
-            if (existingRole === 'seller' || existingRole === 'wholesaler') {
-              // Check seller_details table
-              const { data: sellerData, error: sellerError } = await supabase
-                .from('seller_details')
-                .select('business_name, owner_name, gst_number')
-                .eq('user_id', data.user.id)
-                .single();
-
-              // KYC is complete if seller_details exists with all required fields
-              isKycCompleted = !sellerError && sellerData &&
-                sellerData.business_name &&
-                sellerData.owner_name &&
-                sellerData.gst_number;
-
-              console.log('Seller KYC completion status:', isKycCompleted);
-            } else if (existingRole === 'retailer') {
-              // Check business_details in profile
-              const hasBusinessDetails = existingProfile.business_details &&
-                typeof existingProfile.business_details === 'object' &&
-                Object.keys(existingProfile.business_details).length > 0 &&
-                existingProfile.business_details.shopName &&
-                existingProfile.business_details.shopName !== 'My Shop' &&
-                existingProfile.business_details.ownerName &&
-                existingProfile.business_details.address &&
-                existingProfile.business_details.address !== 'Address pending';
-
-              isKycCompleted = hasBusinessDetails;
-              console.log('Retailer KYC completion status:', isKycCompleted);
-            }
-
-            if (!isKycCompleted) {
-              // KYC not completed, allow role change
-              console.log('KYC not completed. Updating role to:', selectedRole);
-
-              const { error: updateError } = await supabase
-                .from('profiles')
-                .update({
-                  role: selectedRole,
-                  updated_at: new Date().toISOString()
-                })
-                .eq('id', data.user.id);
-
-              if (updateError) {
-                console.error('Error updating role:', updateError);
-              } else {
-                console.log('Role updated successfully to:', selectedRole);
-              }
-            } else {
-              // KYC completed, ignore role change
-              console.log('KYC already completed. Keeping existing role:', existingRole);
-              console.log('User cannot change role after completing KYC');
-              // Update AsyncStorage to reflect the existing role
-              await AsyncStorage.setItem('user_role', existingRole);
-            }
-          }
-        }
-
-        // CRITICAL FIX: Set the session in auth store to properly initialize auth state
-        // This ensures the user and session are properly set before navigation
-        if (data.session) {
-          console.log('Setting session in auth store after OTP verification');
-
-          // Add a small delay to ensure database has committed the profile
-          // This is important in production where there might be replication delay
-          await new Promise(resolve => setTimeout(resolve, 300));
-
-          await useAuthStore.getState().setSession(data.session);
-          console.log('Session set successfully, user state initialized');
-        } else {
-          console.error('No session available after OTP verification');
-          setError('Authentication failed. Please try again.');
-          return;
-        }
-
-        // Set auth_verified flag for persistent login
-        await AsyncStorage.setItem('auth_verified', 'true');
-
-        // Navigate based on user profile and role
-        await handleProfileSuccess();
-      }
+      setNeedsProfileRetry(false);
+      // Navigate based on user profile and role
+      await handleProfileSuccess();
     } catch (error: any) {
       console.error('Verification error:', error);
-      setError(error.message || 'An error occurred during verification');
+      setError(userFacingError(error, VERIFY_FAILED));
     } finally {
+      verifyingRef.current = false;
       setLoading(false);
     }
+  };
+
+  // Auto-verify as soon as 6 digits are entered (typed or SMS autofill).
+  useEffect(() => {
+    if (otp.length !== 6 || verifiedRef.current || verifyingRef.current) return;
+    if (autoSubmittedRef.current === otp) return;
+    autoSubmittedRef.current = otp;
+    handleVerifyOTP();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [otp]);
+
+  const handleChangeNumber = () => {
+    router.replace(`/(auth)/login?phone=${encodeURIComponent(String(phone ?? ''))}&role=${encodeURIComponent(String(role ?? ''))}`);
   };
 
 
@@ -578,142 +649,250 @@ export default function OTP() {
     console.log('OTP expired, requesting a new one...');
     console.log('Environment:', envConfig.environment, 'Production:', envConfig.isProduction);
 
-    // Clear any cached OTP state
-    console.log('Clearing expired OTP state...');
-    setOtp(''); // Clear the OTP input field
+    // Clear the expired code from the input
+    setOtp('');
+    autoSubmittedRef.current = null;
 
-    // Automatically request a new OTP
-    const formattedPhone = phone;
     try {
-      console.log('Requesting new OTP after expiration for phone:', formattedPhone);
-
-      // Use Supabase directly to send new OTP
-      const { error } = await supabase.auth.signInWithOtp({
-        phone: formattedPhone,
-      });
+      const { error } = await sendPhoneOtp(phone as string);
 
       if (error) {
         console.error('Failed to send new OTP:', error);
-        setError('Unable to send new verification code. Please try again later.');
+        setError(sendErrorMessage(error));
       } else {
-        console.log('Successfully requested new OTP via Supabase');
-        setError('OTP expired. A new verification code has been sent to your phone.');
-        setOtp(''); // Clear the OTP field
+        console.log('Successfully requested new OTP');
+        setError('');
+        setInfo(translations.expiredNewSent);
+        setCountdown(30);
       }
     } catch (error: any) {
       console.error('Error requesting new OTP after expiration:', error);
-
-      // Handle specific errors for production
-      if (error.message?.includes('timeout')) {
-        setError('Request timed out. Please check your internet connection and try again.');
-      } else if (error.code === 'auth/too-many-requests') {
-        setError('Too many requests. Please wait a few minutes before trying again.');
-      } else if (error.code === 'auth/quota-exceeded') {
-        setError('Service temporarily unavailable. Please try again later.');
-      } else if (envConfig.isProduction) {
-        setError('Unable to send new verification code. Please go back and try logging in again.');
-      } else {
-        setError(`Failed to request new verification code: ${error.message || 'Unknown error'}`);
-      }
+      setError(userFacingError(error, RESEND_FAILED));
     }
   };
 
   const handleResendOTP = async () => {
-    if (countdown > 0) return;
+    if (countdown > 0 || resendLoading) return;
 
     setResendLoading(true);
     setError('');
+    setInfo('');
 
     try {
       console.log('Resending OTP to:', phone);
-
-      // Resend OTP using Supabase
-      const { error } = await supabase.auth.signInWithOtp({
-        phone: phone as string,
-      });
+      const { error } = await sendPhoneOtp(phone as string);
 
       if (error) {
         console.error('Resend OTP error:', error);
-
-        let errorMsg = error.message || 'Failed to resend verification code';
-
-        if (errorMsg.includes('rate')) {
-          errorMsg = 'Too many requests. Please try again later.';
-        } else if (errorMsg.includes('Hook')) {
-          errorMsg = 'OTP service temporarily unavailable. Please try again.';
-        }
-
-        setError(errorMsg);
+        setError(sendErrorMessage(error));
         return;
       }
 
       console.log('OTP resent successfully');
+      setOtp('');
+      autoSubmittedRef.current = null;
       setCountdown(30); // Reset countdown
-      Alert.alert(translations.success, translations.verificationCodeSentSuccessfully);
+      setInfo(translations.codeSent);
     } catch (error: any) {
       console.error('Resend error:', error);
-      setError(error.message || 'Failed to resend verification code');
+      setError(userFacingError(error, RESEND_FAILED));
     } finally {
       setResendLoading(false);
     }
   };
 
+  const handleWhatsAppCode = async () => {
+    if (resendLoading || loading) return;
+    setResendLoading(true);
+    setError('');
+    setInfo('');
+    try {
+      const { error } = await resendPhoneOtpVia(phone as string, 'whatsapp');
+      if (error) {
+        setError(sendErrorMessage(error));
+        return;
+      }
+      setOtp('');
+      autoSubmittedRef.current = null;
+      setCountdown(30);
+      setInfo(translations.codeSent);
+    } catch (error: any) {
+      setError(userFacingError(error, RESEND_FAILED));
+    } finally {
+      setResendLoading(false);
+    }
+  };
+  // A short warning buzz whenever an error message appears.
+  useEffect(() => {
+    if (error) warningHaptic();
+  }, [error]);
+
+  const verifyDisabled = loading || (!needsProfileRetry && otp.length !== 6);
+  const resendDisabled = resendLoading || countdown > 0 || loading;
+
+  // Show loading state while language is being loaded (after all hooks, L3)
+  if (languageLoading) {
+    return (
+      <View style={[styles.container, styles.loadingContainer]}>
+        <SystemStatusBar style="dark" />
+        <Text style={styles.loadingText}>{translations.loading}</Text>
+      </View>
+    );
+  }
+
   return (
     <View style={styles.container}>
       <SystemStatusBar style="dark" />
 
-      <View style={styles.content}>
-        <Text style={styles.title}>{translations.title}</Text>
-        <Text style={styles.subtitle}>
-          {translations.subtitle}
-        </Text>
+      {/* Task header: back goes to the login screen with the number kept. */}
+      <View style={[styles.header, { paddingTop: insets.top + SPACE.xs }]}>
+        <Pressable
+          onPress={handleChangeNumber}
+          style={styles.backButton}
+          android_ripple={{ color: SF.cream2, borderless: true }}
+          accessibilityRole="button"
+          accessibilityLabel={translations.goBack}
+          disabled={loading}
+        >
+          <MaterialCommunityIcons name="arrow-left" size={26} color={SF.cocoa} />
+        </Pressable>
+      </View>
 
-        <View style={styles.otpContainer}>
-          <TextInput
-            mode="outlined"
-            label={translations.otpLabel}
-            value={otp}
-            onChangeText={(text) => {
-              // Only allow numeric input and limit to 6 digits
-              const numericText = text.replace(/[^0-9]/g, '').slice(0, 6);
-              setOtp(numericText);
-            }}
-            keyboardType="numeric"
-            maxLength={6}
-            style={styles.otpInput}
-            autoFocus
-            textAlign="center"
-            error={!!error}
-          />
-        </View>
+      <ScrollView
+        contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + SPACE.xl }]}
+        keyboardShouldPersistTaps="handled"
+      >
+        <DisplayText style={styles.title} accessibilityRole="header">{translations.title}</DisplayText>
+        <Text style={styles.subtitle}>{translations.subtitle}</Text>
+        {phone ? <DisplayText style={styles.phoneText}>+91 {phone}</DisplayText> : null}
+
+        <Pressable
+          onPress={handleChangeNumber}
+          style={styles.textButton}
+          android_ripple={{ color: SF.cream2 }}
+          accessibilityRole="button"
+          accessibilityLabel={`${translations.wrongNumber} ${translations.change}`}
+          disabled={loading}
+        >
+          <Text style={styles.changeNumberText}>
+            {translations.wrongNumber} <Text style={styles.textButtonLabel}>{translations.change}</Text>
+          </Text>
+        </Pressable>
+
+        <Text style={styles.otpLabel}>{translations.otpLabel}</Text>
+        <TextInput
+          value={otp}
+          onChangeText={(text) => {
+            // Only allow numeric input and limit to 6 digits
+            const numericText = text.replace(/[^0-9]/g, '').slice(0, 6);
+            setOtp(numericText);
+            if (error && !needsProfileRetry) setError('');
+          }}
+          keyboardType="number-pad"
+          autoComplete="sms-otp"
+          textContentType="oneTimeCode"
+          maxLength={6}
+          style={[
+            styles.otpInput,
+            displayFont ? { fontFamily: displayFont } : styles.otpInputFallback,
+            otpFocused && styles.otpInputFocused,
+            !!error && styles.otpInputError,
+          ]}
+          autoFocus
+          textAlign="center"
+          editable={!loading && !needsProfileRetry}
+          onFocus={() => setOtpFocused(true)}
+          onBlur={() => setOtpFocused(false)}
+          selectionColor={SF.awning}
+          cursorColor={SF.awning}
+          accessibilityLabel={translations.otpLabel}
+          accessibilityHint={error || undefined}
+        />
 
         {error ? (
-          <Text style={styles.errorText}>{error}</Text>
+          <Text style={styles.errorText} accessibilityLiveRegion="polite">{error}</Text>
+        ) : null}
+        {info && !error ? (
+          <Text style={styles.infoText} accessibilityLiveRegion="polite">{info}</Text>
         ) : null}
 
-        <Button
-          mode="contained"
+        <Pressable
           onPress={handleVerifyOTP}
-          loading={loading}
-          disabled={loading || otp.length !== 6}
-          style={styles.verifyButton}
+          disabled={verifyDisabled}
+          style={[styles.verifyButton, verifyDisabled && !loading && styles.verifyButtonDisabled]}
+          android_ripple={{ color: 'rgba(255,255,255,0.25)' }}
+          accessibilityRole="button"
+          accessibilityLabel={needsProfileRetry ? translations.tryAgain : translations.verifyButton}
+          accessibilityState={{ disabled: verifyDisabled, busy: loading }}
         >
-          {translations.verifyButton}
-        </Button>
+          {loading ? (
+            <ActivityIndicator color={SF.paper} size="small" />
+          ) : (
+            <DisplayText style={styles.verifyLabel}>
+              {needsProfileRetry ? translations.tryAgain : translations.verifyButton}
+            </DisplayText>
+          )}
+        </Pressable>
 
-        <Button
-          mode="text"
-          onPress={handleResendOTP}
-          loading={resendLoading}
-          disabled={resendLoading || countdown > 0}
-          style={styles.resendButton}
-        >
-          {countdown > 0
-            ? `${translations.resendCountdown} ${countdown}s`
-            : translations.resendButton
-          }
-        </Button>
-      </View>
+        {!needsProfileRetry && (
+          <Pressable
+            onPress={handleResendOTP}
+            disabled={resendDisabled}
+            style={styles.textButton}
+            android_ripple={{ color: SF.cream2 }}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: resendDisabled, busy: resendLoading }}
+          >
+            {resendLoading ? (
+              <ActivityIndicator color={SF.awning} size="small" />
+            ) : (
+              <Text style={[styles.textButtonLabel, countdown > 0 && styles.textButtonWaiting]}>
+                {countdown > 0
+                  ? `${translations.resendCountdown} ${formatCountdown(countdown)}`
+                  : translations.resendButton
+                }
+              </Text>
+            )}
+          </Pressable>
+        )}
+        {WHATSAPP_OTP_ENABLED && !needsProfileRetry && (
+          <Pressable
+            onPress={handleWhatsAppCode}
+            disabled={resendLoading || loading}
+            style={styles.textButton}
+            android_ripple={{ color: SF.cream2 }}
+            accessibilityRole="button"
+          >
+            <Text style={styles.textButtonLabel}>{translations.whatsappCode}</Text>
+          </Pressable>
+        )}
+        {/* A person is always one tap away (PRODUCT.md), before login too. */}
+        <View style={styles.helpRow}>
+          <Text style={styles.helpLabel}>{translations.smsNotArriving}</Text>
+          <View style={styles.helpLinks}>
+            <Pressable
+              onPress={callSupport}
+              style={styles.helpLink}
+              android_ripple={{ color: SF.cream2 }}
+              accessibilityRole="button"
+              accessibilityLabel={`${translations.smsNotArriving} ${translations.callUs}`}
+            >
+              <MaterialCommunityIcons name="phone-outline" size={20} color={SF.awning} />
+              <Text style={styles.helpLinkText}>{translations.callUs}</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => whatsappSupport(phone ? `${translations.helpMessage} +91 ${phone}` : translations.helpMessage)}
+              style={styles.helpLink}
+              android_ripple={{ color: SF.cream2 }}
+              accessibilityRole="button"
+              accessibilityLabel={`${translations.smsNotArriving} ${translations.whatsapp}`}
+            >
+              <MaterialCommunityIcons name="whatsapp" size={20} color={SF.awning} />
+              <Text style={styles.helpLinkText}>{translations.whatsapp}</Text>
+            </Pressable>
+          </View>
+        </View>
+      </ScrollView>
     </View>
   );
 }
@@ -721,50 +900,166 @@ export default function OTP() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#fff',
-    padding: 20,
+    backgroundColor: SF.paper,
   },
   loadingContainer: {
     justifyContent: 'center',
     alignItems: 'center',
   },
-  content: {
-    flex: 1,
-    justifyContent: 'center',
+  loadingText: {
+    ...TYPE.body,
+    color: SF.ink2,
+  },
+  header: {
+    flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 20,
+    paddingHorizontal: SPACE.xs,
+    paddingBottom: SPACE.xs,
+    backgroundColor: SF.paper,
+  },
+  backButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  content: {
+    flexGrow: 1,
+    alignItems: 'center',
+    paddingHorizontal: SPACE.xl,
+    paddingTop: SPACE.lg,
   },
   title: {
+    ...TYPE.title,
     fontSize: 24,
-    fontWeight: 'bold',
+    lineHeight: 30,
     textAlign: 'center',
-    marginBottom: 10,
+    marginBottom: SPACE.sm,
+    color: SF.cocoa,
   },
   subtitle: {
-    fontSize: 16,
+    ...TYPE.body,
     textAlign: 'center',
-    opacity: 0.7,
-    marginBottom: 40,
+    color: SF.ink,
+    marginBottom: SPACE.xs,
   },
-  otpContainer: {
-    marginBottom: 30,
-    width: '100%',
+  phoneText: {
+    fontSize: 20,
+    lineHeight: 26,
+    textAlign: 'center',
+    color: SF.cocoa,
+  },
+  textButton: {
+    minHeight: MIN_TOUCH,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: SPACE.md,
+    borderRadius: RADIUS.md,
+    overflow: 'hidden',
+  },
+  changeNumberText: {
+    ...TYPE.body,
+    color: SF.ink2,
+    textAlign: 'center',
+  },
+  textButtonLabel: {
+    fontSize: 16,
+    lineHeight: 22,
+    fontWeight: '700',
+    color: SF.awning,
+    textAlign: 'center',
+  },
+  helpRow: {
+    alignItems: 'center',
+    marginTop: SPACE.lg,
+  },
+  helpLabel: {
+    ...TYPE.meta,
+    color: SF.ink2,
+    textAlign: 'center',
+  },
+  helpLinks: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+  },
+  helpLink: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: MIN_TOUCH,
+    paddingHorizontal: SPACE.md,
+    borderRadius: RADIUS.md,
+    gap: 6,
+  },
+  helpLinkText: {
+    ...TYPE.label,
+    color: SF.awning,
+  },
+  textButtonWaiting: {
+    color: SF.ink2,
+    fontWeight: '600',
+  },
+  otpLabel: {
+    ...TYPE.label,
+    color: SF.cocoa,
+    alignSelf: 'stretch',
+    marginTop: SPACE.lg,
+    marginBottom: 6,
   },
   otpInput: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    textAlign: 'center',
+    alignSelf: 'stretch',
+    minHeight: 72,
+    fontSize: 28,
+    lineHeight: 36,
+    letterSpacing: 12,
+    color: SF.cocoa,
+    backgroundColor: SF.cream,
+    borderRadius: RADIUS.lg,
+    borderWidth: 2,
+    borderColor: SF.cream2,
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.sm,
+    marginBottom: SPACE.lg,
+  },
+  otpInputFallback: {
+    fontWeight: '700',
+  },
+  otpInputFocused: {
+    borderColor: SF.awning,
+  },
+  otpInputError: {
+    borderColor: SF.danger,
   },
   errorText: {
-    color: 'red',
+    color: SF.danger,
+    fontSize: 14,
+    lineHeight: 19,
     textAlign: 'center',
-    marginBottom: 20,
+    marginBottom: SPACE.lg,
+  },
+  infoText: {
+    color: SF.save,
+    ...TYPE.body,
+    textAlign: 'center',
+    marginBottom: SPACE.lg,
   },
   verifyButton: {
-    marginBottom: 20,
-    minWidth: 200,
+    alignSelf: 'stretch',
+    minHeight: 56,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.awning,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: SPACE.lg,
+    marginBottom: SPACE.sm,
+    overflow: 'hidden',
   },
-  resendButton: {
-    minWidth: 200,
+  verifyButtonDisabled: {
+    opacity: 0.5,
+  },
+  verifyLabel: {
+    ...TYPE.button,
+    color: SF.paper,
   },
 });

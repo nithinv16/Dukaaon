@@ -5,6 +5,7 @@ import { waitForFirebaseInitialization, checkFirebaseInitialization } from '../f
 import { Alert } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import WhatsAppService from '../whatsapp/WhatsAppService';
+import { NotificationPermissionService } from '../permissions/NotificationPermissionService';
 
 export interface OrderNotification {
   orderId: string;
@@ -61,7 +62,7 @@ export class NotificationService {
       if (firebaseReady) {
         // Check and request notification permissions only if Firebase is ready
         try {
-          const { NotificationPermissionService } = await import('../permissions/NotificationPermissionService');
+          // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
           const permissionResult = await NotificationPermissionService.checkNotificationPermissions();
           
           if (!permissionResult.granted) {
@@ -477,12 +478,15 @@ export class NotificationService {
         ]
       );
       
-      // Save to database with user_id for targeted notifications
+      // Save to database for the buyer. The seller (the caller) may insert a
+      // row for someone else: seller_id defaults to auth.uid(), which satisfies
+      // the notifications_seller_all policy, and the buyer reads it by user_id.
       await this.saveNotificationToDatabase({
         title,
         message: body,
         type: 'out_of_stock',
         data: { ...fcmNotification.data, user_id: userId },
+        userId,
       });
       
     } catch (error) {
@@ -496,11 +500,14 @@ export class NotificationService {
     message: string;
     type: string;
     data: any;
+    /** Recipient (notifications.user_id). Rows without it are seen by no one. */
+    userId?: string;
   }) {
     try {
       const { error } = await supabase
         .from('notifications')
         .insert({
+          ...(notification.userId ? { user_id: notification.userId } : {}),
           title: notification.title,
           message: notification.message,
           type: notification.type,
@@ -695,7 +702,14 @@ export class NotificationService {
     }
   }
 
-  // Send seller order notification when retailer places order
+  // Send seller order notification when retailer places order.
+  //
+  // This is a FALLBACK path called from masterOrderService when the
+  // notify-order-whatsapp edge function fails. The primary WhatsApp path is the
+  // edge function itself (authkeyWhatsAppService.notifyOrderSellers). This
+  // function only logs the attempt — it can no longer send WhatsApp (the old
+  // WhatsAppService is defunct) and cannot write to the notifications table
+  // (the retailer's JWT fails RLS because the row targets the seller).
   static async sendSellerOrderNotification(
     phoneNumber: string,
     orderDetails: {
@@ -713,68 +727,31 @@ export class NotificationService {
     }
   ) {
     try {
-      const title = 'New Order Received';
       const itemsList = orderDetails.items.map(item => 
         `${item.name} (Qty: ${item.quantity})`
       ).join(', ');
-      const body = `New order #${orderDetails.orderNumber} from ${orderDetails.retailerName}. Items: ${itemsList}. Total: ₹${orderDetails.totalAmount}`;
-      
-      const fcmNotification = {
-        title,
-        body,
-        data: {
-          type: 'seller_order',
-          orderId: orderDetails.orderId,
-          orderNumber: orderDetails.orderNumber,
-          retailerName: orderDetails.retailerName,
-        },
-      };
-      
-      console.log('NotificationService: Sending seller order notification:', fcmNotification);
-      
-      // Send WhatsApp notification
-      if (this.whatsappService.isAvailable()) {
-        try {
-          await this.whatsappService.sendSellerOrderNotification(phoneNumber, {
-            orderNumber: orderDetails.orderNumber,
-            retailerName: orderDetails.retailerName,
-            items: orderDetails.items.map(item => ({ name: item.name, quantity: item.quantity })),
-            totalAmount: orderDetails.totalAmount
-          });
-          console.log('NotificationService: WhatsApp seller order notification sent successfully');
-        } catch (whatsappError) {
-          console.warn('NotificationService: WhatsApp seller order notification failed:', whatsappError);
-        }
-      }
-      
-      // Show in-app alert for immediate notifications
-      Alert.alert(
-        title,
-        body,
-        [
-          {
-            text: 'View Order',
-            onPress: () => {
-              this.handleNotificationPress(fcmNotification.data);
-            },
-          },
-          {
-            text: 'OK',
-            style: 'cancel',
-          },
-        ]
+
+      console.log(
+        `NotificationService: Seller order fallback for ${phoneNumber} — ` +
+        `order #${orderDetails.orderNumber}, items: ${itemsList}, total: ₹${orderDetails.totalAmount}`
       );
-      
-      // Save to database
-      await this.saveNotificationToDatabase({
-        title,
-        message: body,
-        type: 'seller_order',
-        data: fcmNotification.data,
-      });
-      
+
+      // NOTE: The old WhatsAppService.sendSellerOrderNotification and
+      // saveNotificationToDatabase calls have been removed:
+      //
+      //  - WhatsAppService used a client-side AuthKey key that no longer exists.
+      //    The live path is authkeyWhatsAppService → notify-order-whatsapp edge
+      //    function, which handles its own template lookup and send.
+      //
+      //  - saveNotificationToDatabase inserts with the retailer's JWT, but the
+      //    notifications RLS policy requires auth.uid() = user_id. The target
+      //    user_id here is the SELLER, so the insert always fails with 42501.
+      //    Seller notifications are written by seller_notifications insert in
+      //    checkout/index.tsx (which doesn't have this RLS issue because it
+      //    writes to a different table: seller_notifications, not notifications).
+
     } catch (error) {
-      console.error('NotificationService: Error sending seller order notification:', error);
+      console.error('NotificationService: Error in seller order fallback:', error);
     }
   }
 

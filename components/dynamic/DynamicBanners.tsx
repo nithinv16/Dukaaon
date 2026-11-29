@@ -5,20 +5,28 @@
  * Can be updated without app updates!
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View,
   Image,
   Dimensions,
   Pressable,
   StyleSheet,
-  ActivityIndicator,
+  ScrollView,
+  NativeSyntheticEvent,
+  NativeScrollEvent,
+  AppState,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import { useReducedMotion } from '../../hooks/useReducedMotion';
+import { withTimeout } from '../../utils/userFacingError';
 import { Text } from 'react-native-paper';
 import { useRouter } from 'expo-router';
 import { supabase } from '../../services/supabase/supabase';
 import { translationService } from '../../services/translationService';
 import { useLanguage } from '../../contexts/LanguageContext';
+import { RADIUS, SF, SPACE } from '../../constants/shopfront';
+import { useLanguageStore } from '../../store/language';
 
 interface Banner {
   id: string;
@@ -55,26 +63,39 @@ export function DynamicBanners({ config, userType }: DynamicBannersProps) {
   const { currentLanguage } = useLanguage();
 
   const defaultConfig = {
-    auto_scroll: true,
-    interval: 3000,
-    height: 200,
+    interval: 4000,
+    height: 140, // short banner so the category grid and sellers stay in view
     show_indicators: true,
+    auto_scroll: true,
     ...config,
   };
+  // Product owner's choice: the top banner is a moving carousel. It still waits
+  // at least 4s per slide (time to read), pauses while touched, off screen or
+  // in the background, and stays still under the phone's Reduce Motion setting.
+  const reducedMotion = useReducedMotion();
+  const slideMs = Math.max(4000, Number(defaultConfig.interval) || 4000);
+  const scrollRef = useRef<ScrollView>(null);
+  const indexRef = useRef(0);
+  const [focused, setFocused] = useState(true);
+  const [appActive, setAppActive] = useState(true);
+  const [touching, setTouching] = useState(false);
+  useFocusEffect(
+    useCallback(() => {
+      setFocused(true);
+      return () => setFocused(false);
+    }, [])
+  );
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => setAppActive(state === 'active'));
+    return () => sub.remove();
+  }, []);
+  // Calm, short banners (DESIGN.md): never taller than 140dp, whatever the DB config says.
+  defaultConfig.height = Math.min(140, Math.max(96, Number(defaultConfig.height) || 140));
+  const bannerWidth = width - 2 * SPACE.lg; // same 16dp page edge as every Home section
 
   useEffect(() => {
     fetchBanners();
   }, [userType]);
-
-  useEffect(() => {
-    if (defaultConfig.auto_scroll && banners.length > 1) {
-      const interval = setInterval(() => {
-        setCurrentIndex((prev) => (prev + 1) % banners.length);
-      }, defaultConfig.interval);
-
-      return () => clearInterval(interval);
-    }
-  }, [banners.length, defaultConfig.auto_scroll, defaultConfig.interval]);
 
   // Translate banners when language changes
   useEffect(() => {
@@ -95,7 +116,7 @@ export function DynamicBanners({ config, userType }: DynamicBannersProps) {
     const translateBanners = async () => {
       try {
         // Get current language - try multiple sources for reliability
-        const { useLanguageStore } = await import('../../store/language');
+        // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
         const storeLanguage = useLanguageStore.getState().language;
         const effectiveLanguage = currentLanguage || storeLanguage || 'en';
 
@@ -166,7 +187,7 @@ export function DynamicBanners({ config, userType }: DynamicBannersProps) {
         .eq('is_active', true)
         .order('display_order', { ascending: true });
 
-      const { data, error } = await query;
+      const { data, error } = await withTimeout(query, 15000);
 
       if (error) {
         console.error('Error fetching banners:', error);
@@ -234,7 +255,7 @@ export function DynamicBanners({ config, userType }: DynamicBannersProps) {
         router.push(`/(main)/screens/category/${banner.action_value}`);
         break;
       case 'product':
-        router.push(`/(main)/products/${banner.action_value}`);
+        router.push(`/(main)/screens/product/${banner.action_value}`);
         break;
       case 'screen':
         router.push(banner.action_value as any);
@@ -251,50 +272,71 @@ export function DynamicBanners({ config, userType }: DynamicBannersProps) {
     ? translatedBanners
     : banners.map(b => ({ ...b, translatedTitle: b.title, translatedSubtitle: b.subtitle }));
 
-  // Show minimal placeholder while loading
+  const bannerCount = displayBanners.length;
+  const autoplay = !!defaultConfig.auto_scroll && bannerCount > 1 && !reducedMotion && focused && appActive && !touching;
+  useEffect(() => {
+    if (!autoplay) return;
+    const timer = setInterval(() => {
+      const next = (indexRef.current + 1) % bannerCount;
+      indexRef.current = next;
+      setCurrentIndex(next);
+      scrollRef.current?.scrollTo({ x: next * bannerWidth, animated: true });
+    }, slideMs);
+    return () => clearInterval(timer);
+  }, [autoplay, bannerCount, bannerWidth, slideMs]);
+  // Nothing while loading, and nothing when there are no banners or the request
+  // failed: banners are optional, so they never hold a spinner on Home.
   if (displayBanners.length === 0) {
-    if (loading) {
-      return (
-        <View style={[styles.loadingContainer, { height: defaultConfig.height }]}>
-          <ActivityIndicator size="small" color="#FF7D00" />
-        </View>
-      );
-    }
-    return null; // No banners and not loading - hide completely
+    return null;
   }
+
+  const onScrollEnd = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const index = Math.round(e.nativeEvent.contentOffset.x / bannerWidth);
+    if (index >= 0 && index < displayBanners.length) {
+      indexRef.current = index;
+      if (index !== currentIndex) setCurrentIndex(index);
+    }
+  };
 
   return (
     <View style={styles.container}>
       <View style={[styles.carouselContainer, { height: defaultConfig.height }]}>
-        {displayBanners.map((banner, index) => (
-          <Pressable
-            key={banner.id}
-            onPress={() => handleBannerPress(banner)}
-            style={[
-              styles.bannerWrapper,
-              {
-                opacity: index === currentIndex ? 1 : 0,
-                zIndex: index === currentIndex ? 1 : 0,
-              },
-            ]}
-          >
-            <Image
-              source={{ uri: banner.image_url }}
-              style={[styles.bannerImage, { height: defaultConfig.height }]}
-              resizeMode="cover"
-            />
-            {(banner.translatedTitle || banner.translatedSubtitle) && (
-              <View style={styles.textOverlay}>
-                {banner.translatedTitle && (
-                  <Text style={styles.bannerTitle}>{banner.translatedTitle}</Text>
-                )}
-                {banner.translatedSubtitle && (
-                  <Text style={styles.bannerSubtitle}>{banner.translatedSubtitle}</Text>
-                )}
-              </View>
-            )}
-          </Pressable>
-        ))}
+        <ScrollView
+          ref={scrollRef}
+          horizontal
+          pagingEnabled
+          showsHorizontalScrollIndicator={false}
+          onMomentumScrollEnd={onScrollEnd}
+          onScrollBeginDrag={() => setTouching(true)}
+          onScrollEndDrag={() => setTouching(false)}
+          scrollEnabled={displayBanners.length > 1}
+        >
+          {displayBanners.map((banner) => (
+            <Pressable
+              key={banner.id}
+              onPress={() => handleBannerPress(banner)}
+              style={{ width: bannerWidth, height: defaultConfig.height }}
+              accessibilityRole={banner.action_type && banner.action_type !== 'none' ? 'button' : 'image'}
+              accessibilityLabel={banner.translatedTitle || banner.title}
+            >
+              <Image
+                source={{ uri: banner.image_url }}
+                style={[styles.bannerImage, { height: defaultConfig.height }]}
+                resizeMode="cover"
+              />
+              {(banner.translatedTitle || banner.translatedSubtitle) && (
+                <View style={styles.textOverlay}>
+                  {banner.translatedTitle && (
+                    <Text style={styles.bannerTitle} numberOfLines={2}>{banner.translatedTitle}</Text>
+                  )}
+                  {banner.translatedSubtitle && (
+                    <Text style={styles.bannerSubtitle} numberOfLines={1}>{banner.translatedSubtitle}</Text>
+                  )}
+                </View>
+              )}
+            </Pressable>
+          ))}
+        </ScrollView>
       </View>
 
       {/* Indicators */}
@@ -307,8 +349,8 @@ export function DynamicBanners({ config, userType }: DynamicBannersProps) {
                 styles.indicator,
                 {
                   backgroundColor:
-                    index === currentIndex ? '#FF7D00' : '#E0E0E0',
-                  width: index === currentIndex ? 24 : 8,
+                    index === currentIndex ? SF.awning : SF.line,
+                  width: index === currentIndex ? 20 : 8,
                 },
               ]}
             />
@@ -321,63 +363,43 @@ export function DynamicBanners({ config, userType }: DynamicBannersProps) {
 
 const styles = StyleSheet.create({
   container: {
-    marginBottom: 16,
-  },
-  loadingContainer: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#F5F5F5',
-    marginHorizontal: 16,
-    borderRadius: 12,
+    marginTop: 22,
   },
   carouselContainer: {
     position: 'relative',
-    marginHorizontal: 20, // Align with header padding
-    borderRadius: 16,
+    marginHorizontal: SPACE.lg,
+    borderRadius: RADIUS.lg,
     overflow: 'hidden',
-    elevation: 4,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.15,
-    shadowRadius: 8,
-    backgroundColor: '#fff', // Needed for shadow
-  },
-  bannerWrapper: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
+    backgroundColor: SF.cream,
   },
   bannerImage: {
     width: '100%',
-    borderRadius: 16,
   },
   textOverlay: {
     position: 'absolute',
     bottom: 0,
     left: 0,
     right: 0,
-    backgroundColor: 'rgba(0, 0, 0, 0.4)', // Slightly more transparent
-    padding: 16,
-    borderBottomLeftRadius: 16,
-    borderBottomRightRadius: 16,
+    backgroundColor: 'rgba(46, 33, 29, 0.78)', // cocoa: cream text on it stays readable over any photo
+    paddingHorizontal: 14,
+    paddingVertical: 8,
   },
   bannerTitle: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: 'bold',
-    marginBottom: 4,
+    color: SF.onCocoa,
+    fontSize: 17,
+    lineHeight: 22,
+    fontWeight: '700',
   },
   bannerSubtitle: {
-    color: '#FFFFFF',
+    color: SF.onCocoa,
     fontSize: 14,
+    lineHeight: 19,
   },
   indicatorContainer: {
     flexDirection: 'row',
     justifyContent: 'center',
     alignItems: 'center',
-    marginTop: 12,
+    marginTop: 8,
     gap: 6,
   },
   indicator: {

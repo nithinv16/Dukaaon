@@ -13,6 +13,44 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { NotificationService } from '../../services/notifications/NotificationService';
 import { useAuthStore } from '../../store/auth';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { COLORS } from '../../constants/theme';
+
+// UI text (bundled in constants/translations/assist.ts)
+const WA_TEXTS = {
+  error: 'Error',
+  loadFailed: 'Could not load your WhatsApp settings. Please try again.',
+  updateFailed: 'Could not change your WhatsApp settings. Please try again.',
+  whatsappNotifications: 'WhatsApp Notifications',
+  optInMessage: 'You will receive order updates, stock alerts, and other notifications via WhatsApp. You can opt out anytime.',
+  cancel: 'Cancel',
+  enable: 'Enable',
+  disableTitle: 'Turn off WhatsApp messages?',
+  optOutMessage: 'You will no longer receive notifications via WhatsApp. You can re-enable this anytime.',
+  disable: 'Turn off',
+  enabledSuccess: 'WhatsApp notifications are now on.',
+  disabledSuccess: 'WhatsApp notifications are now off.',
+  invalidNumberTitle: 'Invalid Number',
+  invalidNumber: 'Please enter a valid 10-digit mobile number.',
+  loading: 'Loading...',
+  close: 'Close',
+  title: 'WhatsApp Preferences',
+  enableTitle: 'Enable WhatsApp Notifications',
+  enableDescription: 'Receive order updates, stock alerts, and delivery notifications via WhatsApp',
+  enabledText: 'WhatsApp notifications are enabled',
+  whatsappNumber: 'WhatsApp Number',
+  enterNumber: 'Enter WhatsApp number',
+  save: 'Save',
+  editNumber: 'Change WhatsApp number',
+  numberDescription: "This number will be used for WhatsApp notifications. Make sure it's a valid WhatsApp number.",
+  notificationTypes: 'Notification Types',
+  orderUpdates: 'Order Updates',
+  stockAlerts: 'Stock Alerts',
+  deliveryUpdates: 'Delivery Updates',
+  paymentReminders: 'Payment Reminders',
+  importantInformation: 'Important Information',
+  infoText: "• You can opt out of WhatsApp notifications anytime\n• Your phone number is kept secure and private\n• Standard WhatsApp charges may apply\n• You'll also receive notifications in the app",
+};
 
 interface WhatsAppPreferencesProps {
   onClose?: () => void;
@@ -26,6 +64,7 @@ interface PreferencesState {
 
 export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClose }) => {
   const { user } = useAuthStore();
+  const { t } = useInstantTranslation(WA_TEXTS);
   const [preferences, setPreferences] = useState<PreferencesState>({
     whatsapp_notifications: false,
     whatsapp_number: '',
@@ -64,7 +103,7 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
       }
     } catch (error) {
       console.error('Error loading WhatsApp preferences:', error);
-      Alert.alert('Error', 'Failed to load WhatsApp preferences');
+      Alert.alert('', t.loadFailed);
     } finally {
       setLoading(false);
     }
@@ -77,16 +116,16 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
       if (value) {
         // Show confirmation dialog for opt-in
         Alert.alert(
-          'WhatsApp Notifications',
-          'You will receive order updates, stock alerts, and other notifications via WhatsApp. You can opt out anytime.',
+          t.whatsappNotifications,
+          t.optInMessage,
           [
             {
-              text: 'Cancel',
+              text: t.cancel,
               style: 'cancel',
               onPress: () => setSaving(false),
             },
             {
-              text: 'Enable',
+              text: t.enable,
               onPress: async () => {
                 await updateOptInStatus(value);
               },
@@ -96,16 +135,16 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
       } else {
         // Show confirmation dialog for opt-out
         Alert.alert(
-          'Disable WhatsApp Notifications',
-          'You will no longer receive notifications via WhatsApp. You can re-enable this anytime.',
+          t.disableTitle,
+          t.optOutMessage,
           [
             {
-              text: 'Cancel',
+              text: t.cancel,
               style: 'cancel',
               onPress: () => setSaving(false),
             },
             {
-              text: 'Disable',
+              text: t.disable,
               style: 'destructive',
               onPress: async () => {
                 await updateOptInStatus(value);
@@ -126,19 +165,14 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
         const success = await NotificationService.updateWhatsAppOptIn(user.phone_number, value);
         if (success) {
           setPreferences(prev => ({ ...prev, whatsapp_opt_in: value }));
-          Alert.alert(
-            'Success',
-            value 
-              ? 'WhatsApp notifications enabled successfully!' 
-              : 'WhatsApp notifications disabled successfully!'
-          );
+          Alert.alert('', value ? t.enabledSuccess : t.disabledSuccess);
         } else {
-          Alert.alert('Error', 'Failed to update WhatsApp preferences');
+          Alert.alert('', t.updateFailed);
         }
       }
     } catch (error) {
       console.error('Error updating opt-in status:', error);
-      Alert.alert('Error', 'Failed to update WhatsApp preferences');
+      Alert.alert('', t.updateFailed);
     } finally {
       setSaving(false);
     }
@@ -168,7 +202,7 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
       // Validate phone number format
       const cleanNumber = tempNumber.replace(/\D/g, '');
       if (cleanNumber.length < 10) {
-        Alert.alert('Invalid Number', 'Please enter a valid phone number');
+        Alert.alert(t.invalidNumberTitle, t.invalidNumber);
         setSaving(false);
         return;
       }
@@ -182,11 +216,11 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
       setPreferences(prev => ({ ...prev, whatsapp_number: formattedNumber }));
       setTempNumber(formattedNumber);
       setIsEditing(false);
-      
-      Alert.alert('Success', 'WhatsApp number updated successfully!');
+      // NOTE: the number is only kept on this screen; nothing saves it to the server yet,
+      // so no "updated successfully" message is shown.
     } catch (error) {
       console.error('Error updating WhatsApp number:', error);
-      Alert.alert('Error', 'Failed to update WhatsApp number');
+      Alert.alert('', t.updateFailed);
     } finally {
       setSaving(false);
     }
@@ -197,53 +231,13 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
     setIsEditing(false);
   };
 
-  const sendTestMessage = async () => {
-    try {
-      setSaving(true);
-      
-      if (!preferences.whatsapp_opt_in) {
-        Alert.alert('Not Enabled', 'Please enable WhatsApp notifications first');
-        setSaving(false);
-        return;
-      }
-      
-      // This would send a test message
-      Alert.alert(
-        'Test Message',
-        'A test message will be sent to your WhatsApp number. Continue?',
-        [
-          {
-            text: 'Cancel',
-            style: 'cancel',
-            onPress: () => setSaving(false),
-          },
-          {
-            text: 'Send',
-            onPress: async () => {
-              try {
-                // Implementation would call WhatsApp service
-                // await WhatsAppService.sendTextMessage(preferences.whatsapp_number, 'Test message from DukaaOn!');
-                Alert.alert('Success', 'Test message sent! Check your WhatsApp.');
-              } catch (error) {
-                Alert.alert('Error', 'Failed to send test message');
-              } finally {
-                setSaving(false);
-              }
-            },
-          },
-        ]
-      );
-    } catch (error) {
-      setSaving(false);
-      console.error('Error sending test message:', error);
-    }
-  };
+  // "Send Test Message" was removed: it showed "Test message sent!" without sending anything.
 
   if (loading) {
     return (
       <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color="#007AFF" />
-        <Text style={styles.loadingText}>Loading WhatsApp preferences...</Text>
+        <ActivityIndicator size="large" color={COLORS.orangeDark} />
+        <Text style={styles.loadingText}>{t.loading}</Text>
       </View>
     );
   }
@@ -251,10 +245,10 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
   return (
     <ScrollView style={styles.container}>
       <View style={styles.header}>
-        <TouchableOpacity onPress={onClose} style={styles.closeButton}>
-          <Ionicons name="close" size={24} color="#333" />
+        <TouchableOpacity onPress={onClose} style={styles.closeButton} accessibilityRole="button" accessibilityLabel={t.close}>
+          <Ionicons name="close" size={28} color="#333" />
         </TouchableOpacity>
-        <Text style={styles.title}>WhatsApp Preferences</Text>
+        <Text style={styles.title}>{t.title}</Text>
       </View>
 
       <View style={styles.content}>
@@ -262,29 +256,30 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
         <View style={styles.section}>
           <View style={styles.sectionHeader}>
             <Ionicons name="logo-whatsapp" size={24} color="#25D366" />
-            <Text style={styles.sectionTitle}>WhatsApp Notifications</Text>
+            <Text style={styles.sectionTitle}>{t.whatsappNotifications}</Text>
           </View>
           
           <View style={styles.optionRow}>
             <View style={styles.optionInfo}>
-              <Text style={styles.optionTitle}>Enable WhatsApp Notifications</Text>
+              <Text style={styles.optionTitle}>{t.enableTitle}</Text>
               <Text style={styles.optionDescription}>
-                Receive order updates, stock alerts, and delivery notifications via WhatsApp
+                {t.enableDescription}
               </Text>
             </View>
             <Switch
               value={preferences.whatsapp_opt_in}
               onValueChange={handleOptInToggle}
               disabled={saving}
-              trackColor={{ false: '#E5E5E5', true: '#25D366' }}
+              trackColor={{ false: '#9E9E9E', true: '#1B7F3B' }}
+              accessibilityLabel={t.enableTitle}
               thumbColor={preferences.whatsapp_opt_in ? '#FFFFFF' : '#FFFFFF'}
             />
           </View>
 
           {preferences.whatsapp_opt_in && (
             <View style={styles.enabledInfo}>
-              <Ionicons name="checkmark-circle" size={16} color="#25D366" />
-              <Text style={styles.enabledText}>WhatsApp notifications are enabled</Text>
+              <Ionicons name="checkmark-circle" size={20} color="#1B7F3B" />
+              <Text style={styles.enabledText}>{t.enabledText}</Text>
             </View>
           )}
         </View>
@@ -293,7 +288,7 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
         <View style={styles.section}>
           <View style={styles.sectionHeader}>
             <Ionicons name="phone-portrait" size={24} color="#007AFF" />
-            <Text style={styles.sectionTitle}>WhatsApp Number</Text>
+            <Text style={styles.sectionTitle}>{t.whatsappNumber}</Text>
           </View>
           
           <View style={styles.numberContainer}>
@@ -303,7 +298,8 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
                   style={styles.numberInput}
                   value={tempNumber}
                   onChangeText={setTempNumber}
-                  placeholder="Enter WhatsApp number"
+                  placeholder={t.enterNumber}
+                  placeholderTextColor={COLORS.textSecondary}
                   keyboardType="phone-pad"
                   autoFocus
                 />
@@ -313,7 +309,7 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
                     style={[styles.editButton, styles.cancelButton]}
                     disabled={saving}
                   >
-                    <Text style={styles.cancelButtonText}>Cancel</Text>
+                    <Text style={styles.cancelButtonText}>{t.cancel}</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
                     onPress={handleNumberSave}
@@ -323,7 +319,7 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
                     {saving ? (
                       <ActivityIndicator size="small" color="#FFFFFF" />
                     ) : (
-                      <Text style={styles.saveButtonText}>Save</Text>
+                      <Text style={styles.saveButtonText}>{t.save}</Text>
                     )}
                   </TouchableOpacity>
                 </View>
@@ -331,15 +327,15 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
             ) : (
               <View style={styles.numberDisplay}>
                 <Text style={styles.numberText}>{preferences.whatsapp_number}</Text>
-                <TouchableOpacity onPress={handleNumberEdit} style={styles.editIcon}>
-                  <Ionicons name="pencil" size={20} color="#007AFF" />
+                <TouchableOpacity onPress={handleNumberEdit} style={styles.editIcon} accessibilityRole="button" accessibilityLabel={t.editNumber}>
+                  <Ionicons name="pencil" size={24} color="#0059B3" />
                 </TouchableOpacity>
               </View>
             )}
           </View>
           
           <Text style={styles.numberDescription}>
-            This number will be used for WhatsApp notifications. Make sure it's a valid WhatsApp number.
+            {t.numberDescription}
           </Text>
         </View>
 
@@ -347,65 +343,40 @@ export const WhatsAppPreferences: React.FC<WhatsAppPreferencesProps> = ({ onClos
         <View style={styles.section}>
           <View style={styles.sectionHeader}>
             <Ionicons name="notifications" size={24} color="#FF9500" />
-            <Text style={styles.sectionTitle}>Notification Types</Text>
+            <Text style={styles.sectionTitle}>{t.notificationTypes}</Text>
           </View>
           
           <View style={styles.notificationTypes}>
             <View style={styles.typeItem}>
               <Ionicons name="bag" size={20} color="#007AFF" />
-              <Text style={styles.typeText}>Order Updates</Text>
-              <Ionicons name="checkmark" size={20} color="#25D366" />
+              <Text style={styles.typeText}>{t.orderUpdates}</Text>
+              <Ionicons name="checkmark" size={20} color="#1B7F3B" />
             </View>
             <View style={styles.typeItem}>
               <Ionicons name="cube" size={20} color="#007AFF" />
-              <Text style={styles.typeText}>Stock Alerts</Text>
-              <Ionicons name="checkmark" size={20} color="#25D366" />
+              <Text style={styles.typeText}>{t.stockAlerts}</Text>
+              <Ionicons name="checkmark" size={20} color="#1B7F3B" />
             </View>
             <View style={styles.typeItem}>
               <Ionicons name="car" size={20} color="#007AFF" />
-              <Text style={styles.typeText}>Delivery Updates</Text>
-              <Ionicons name="checkmark" size={20} color="#25D366" />
+              <Text style={styles.typeText}>{t.deliveryUpdates}</Text>
+              <Ionicons name="checkmark" size={20} color="#1B7F3B" />
             </View>
             <View style={styles.typeItem}>
               <Ionicons name="card" size={20} color="#007AFF" />
-              <Text style={styles.typeText}>Payment Reminders</Text>
-              <Ionicons name="checkmark" size={20} color="#25D366" />
+              <Text style={styles.typeText}>{t.paymentReminders}</Text>
+              <Ionicons name="checkmark" size={20} color="#1B7F3B" />
             </View>
           </View>
         </View>
-
-        {/* Test Message Section */}
-        {preferences.whatsapp_opt_in && (
-          <View style={styles.section}>
-            <TouchableOpacity
-              onPress={sendTestMessage}
-              style={styles.testButton}
-              disabled={saving}
-            >
-              {saving ? (
-                <ActivityIndicator size="small" color="#FFFFFF" />
-              ) : (
-                <>
-                  <Ionicons name="send" size={20} color="#FFFFFF" />
-                  <Text style={styles.testButtonText}>Send Test Message</Text>
-                </>
-              )}
-            </TouchableOpacity>
-          </View>
-        )}
 
         {/* Information Section */}
         <View style={styles.infoSection}>
           <View style={styles.infoHeader}>
             <Ionicons name="information-circle" size={20} color="#007AFF" />
-            <Text style={styles.infoTitle}>Important Information</Text>
+            <Text style={styles.infoTitle}>{t.importantInformation}</Text>
           </View>
-          <Text style={styles.infoText}>
-            • You can opt out of WhatsApp notifications anytime{"\n"}
-            • Your phone number is kept secure and private{"\n"}
-            • Standard WhatsApp charges may apply{"\n"}
-            • You'll also receive notifications in the app
-          </Text>
+          <Text style={styles.infoText}>{t.infoText}</Text>
         </View>
       </View>
     </ScrollView>
@@ -426,7 +397,7 @@ const styles = StyleSheet.create({
   loadingText: {
     marginTop: 16,
     fontSize: 16,
-    color: '#666',
+    color: COLORS.textSecondary,
   },
   header: {
     flexDirection: 'row',
@@ -437,7 +408,11 @@ const styles = StyleSheet.create({
     borderBottomColor: '#E5E5E5',
   },
   closeButton: {
-    marginRight: 16,
+    marginRight: 8,
+    minWidth: 48,
+    minHeight: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   title: {
     fontSize: 20,
@@ -486,7 +461,7 @@ const styles = StyleSheet.create({
   },
   optionDescription: {
     fontSize: 14,
-    color: '#666',
+    color: COLORS.textSecondary,
     lineHeight: 20,
   },
   enabledInfo: {
@@ -498,8 +473,8 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   enabledText: {
-    fontSize: 14,
-    color: '#25D366',
+    fontSize: 16,
+    color: '#1B7F3B',
     marginLeft: 8,
     fontWeight: '500',
   },
@@ -515,6 +490,7 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: 1,
     borderColor: '#E5E5E5',
+    minHeight: 56,
   },
   numberText: {
     fontSize: 16,
@@ -522,7 +498,10 @@ const styles = StyleSheet.create({
     fontWeight: '500',
   },
   editIcon: {
-    padding: 4,
+    minWidth: 48,
+    minHeight: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   editContainer: {
     gap: 12,
@@ -535,6 +514,7 @@ const styles = StyleSheet.create({
     borderColor: '#007AFF',
     fontSize: 16,
     color: '#333',
+    minHeight: 48,
   },
   editButtons: {
     flexDirection: 'row',
@@ -545,6 +525,8 @@ const styles = StyleSheet.create({
     padding: 12,
     borderRadius: 8,
     alignItems: 'center',
+    minHeight: 48,
+    justifyContent: 'center',
   },
   cancelButton: {
     backgroundColor: '#F8F9FA',
@@ -552,11 +534,11 @@ const styles = StyleSheet.create({
     borderColor: '#E5E5E5',
   },
   saveButton: {
-    backgroundColor: '#007AFF',
+    backgroundColor: COLORS.orangeDark,
   },
   cancelButtonText: {
     fontSize: 16,
-    color: '#666',
+    color: COLORS.text,
     fontWeight: '500',
   },
   saveButtonText: {
@@ -566,7 +548,7 @@ const styles = StyleSheet.create({
   },
   numberDescription: {
     fontSize: 14,
-    color: '#666',
+    color: COLORS.textSecondary,
     lineHeight: 20,
   },
   notificationTypes: {
@@ -612,13 +594,13 @@ const styles = StyleSheet.create({
   infoTitle: {
     fontSize: 16,
     fontWeight: '600',
-    color: '#007AFF',
+    color: '#0059B3',
     marginLeft: 8,
   },
   infoText: {
-    fontSize: 14,
-    color: '#666',
-    lineHeight: 20,
+    fontSize: 15,
+    color: COLORS.textSecondary,
+    lineHeight: 22,
   },
 });
 

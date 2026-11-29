@@ -21,15 +21,22 @@ import { Card, Button, Chip, FAB } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { translationService } from '../../services/translationService';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { userFacingError, classifyError, withTimeout } from '../../utils/userFacingError';
+import { useCartStore, isSellerTooFarError } from '../../store/cart';
+import { openAppSettings } from './voiceHelpers';
 import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system';
-import { COLORS } from '../../constants/theme';
-import { LinearGradient } from 'expo-linear-gradient';
+import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
+import { DisplayText } from '../shopfront/DisplayText';
 import OrderReviewCard from './OrderReviewCard';
 import ProductSearchResultsCard, { ProductSearchResult } from './ProductSearchResultsCard';
 import EnhancedVoiceSearch from '../common/EnhancedVoiceSearch';
 import { getNativeVoiceService } from '../../services/voice/nativeVoiceService';
 import VoiceConversationInterface from './VoiceConversationInterface';
+import { bedrockAIService } from '../../services/aiAgent/bedrockAIService';
+import { reactNativeAIService } from '../../services/aiAgent/reactNativeAIService';
+import { ScaledTextInput } from '../common/ScaledTextInput';
 
 // Order item for image-based ordering
 interface OrderItem {
@@ -67,6 +74,91 @@ interface AIChatInterfaceProps {
   compact?: boolean;
 }
 
+// UI text (translated through useInstantTranslation; bundled in constants/translations/assist.ts)
+const AI_CHAT_TEXTS = {
+  askDaiAnything: 'Ask Dai anything about products...',
+  searchForRice: 'Search for rice',
+  showMeVegetables: 'Show me vegetables',
+  whatAreTodaysDeals: 'What are today\'s deals?',
+  showMeMoreProducts: 'Show me more products like this',
+  whatAreBestDeals: 'What are the best deals today?',
+  addThisToCart: 'Add this to cart',
+  findSimilarProducts: 'Find similar products',
+  chatWithDai: 'Chat with Dai',
+  daiAiAssistant: 'Dai - AI Assistant',
+  yourAiAssistant: 'Your AI Assistant',
+  helloImDai: 'Hello! I\'m Dai',
+  daiDescription: 'I can help you find products, place orders, and answer questions about Dukaaon marketplace.',
+  daiIsThinking: 'Dai is thinking...',
+  errorMessage: 'Sorry, I encountered an error. Please try again.',
+  errorTitle: 'Error',
+  errorDescription: 'Failed to send message. Please try again.',
+  takePhoto: 'Take Photo',
+  chooseFromGallery: 'Choose from Gallery',
+  cancel: 'Cancel',
+  selectImage: 'Select Image',
+  processingImage: 'Processing product list...',
+  imageAttached: 'Image attached',
+  // Loading and welcome screen texts
+  loadingConversation: 'Loading conversation...',
+  restoringChatHistory: 'Restoring your chat history',
+  yourIntelligentAssistant: 'Your Intelligent Assistant',
+  tryAskingMe: 'Try asking me:',
+  popularProducts: 'Popular Products',
+  nearbySellers: 'Nearby Sellers',
+  viewCart: 'View Cart',
+  orderHistory: 'Order History',
+  showMePopularProducts: 'Show me popular products',
+  findNearbySellers: 'Find nearby sellers',
+  showMyCart: 'Show my cart',
+  trackMyOrders: 'Track my orders',
+  // Placeholders, status and errors
+  typeYourOrder: 'Type your order here...',
+  confirmOrder: 'Confirm Order',
+  addNoteAboutImage: 'Add a note about this image...',
+  daiSpeakingTapToStop: 'Dai is speaking... Tap to stop',
+  orderByVoice: 'Order by voice',
+  chatHistory: 'Chat History',
+  newChat: 'New chat',
+  goBack: 'Go back',
+  close: 'Close',
+  startNewConversation: 'Start New Conversation',
+  loadingConversations: 'Loading conversations...',
+  noPastConversations: 'No past conversations',
+  chatHistoryWillAppear: 'Your chat history will appear here',
+  messagesCount: 'messages',
+  couldNotLoadHistory: 'Could not load your chat history. Please try again.',
+  couldNotUseImage: 'Could not use this photo. Please try another one.',
+  cameraNeeded: 'Allow camera access in Settings to take a photo of your list.',
+  photosNeeded: 'Allow photo access in Settings to choose a picture of your list.',
+  permissionNeeded: 'Permission needed',
+  openSettings: 'Open Settings',
+  orderFailed: 'Could not place your order. Please try again.',
+  orderUncertain: 'We could not confirm your order. Please check My Orders before trying again.',
+  orderPlacedNumber: 'Order placed successfully! Order number:',
+  addFailed: 'Could not add to cart. Please try again.',
+  addedToCart: 'Added to cart',
+  addedOffline: 'Added to cart. It will be saved when you are back online.',
+  foundFromList: 'I found products from your list. Please review and confirm your order:',
+  foundOptions: 'Here are the options I found:',
+  cancelThisOrder: 'Cancel this order',
+  voiceOrderPlaced: 'Your voice order has been placed. Order number:',
+  // Feedback modal
+  helpUsImprove: 'Help us improve',
+  whatWasWrong: 'What was wrong with this response?',
+  wrongProduct: 'Wrong product',
+  irrelevant: 'Not useful',
+  tooSlow: 'Too slow',
+  other: 'Other',
+  tellUsMore: 'Tell us more (optional)...',
+  submit: 'Submit',
+  goodAnswer: 'Good answer',
+  badAnswer: 'Bad answer',
+  removePhoto: 'Remove photo',
+  addPhoto: 'Add a photo of your list',
+  send: 'Send'
+};
+
 const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
   userId,
   conversationId,
@@ -74,54 +166,14 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
   onMessageSent,
   onBack,
   style,
-  placeholder = "Ask Dai anything about products...",
+  placeholder,
   showVoiceButton = true,
   compact = false
 }) => {
   const { currentLanguage } = useLanguage();
 
-  // Original texts for translation
-  const originalTexts = {
-    askDaiAnything: 'Ask Dai anything about products...',
-    searchForRice: 'Search for rice',
-    showMeVegetables: 'Show me vegetables',
-    whatAreTodaysDeals: 'What are today\'s deals?',
-    showMeMoreProducts: 'Show me more products like this',
-    whatAreBestDeals: 'What are the best deals today?',
-    addThisToCart: 'Add this to cart',
-    findSimilarProducts: 'Find similar products',
-    chatWithDai: 'Chat with Dai',
-    daiAiAssistant: 'Dai - AI Assistant',
-    yourAiAssistant: 'Your AI Assistant',
-    helloImDai: 'Hello! I\'m Dai',
-    daiDescription: 'I can help you find products, place orders, and answer questions about Dukaaon marketplace.',
-    daiIsThinking: 'Dai is thinking...',
-    errorMessage: 'Sorry, I encountered an error. Please try again.',
-    errorTitle: 'Error',
-    errorDescription: 'Failed to send message. Please try again.',
-    takePhoto: 'Take Photo',
-    chooseFromGallery: 'Choose from Gallery',
-    cancel: 'Cancel',
-    selectImage: 'Select Image',
-    processingImage: 'Processing product list...',
-    imageAttached: 'Image attached',
-    // Loading and welcome screen texts
-    loadingConversation: 'Loading conversation...',
-    restoringChatHistory: 'Restoring your chat history',
-    yourIntelligentAssistant: 'Your Intelligent Assistant',
-    tryAskingMe: 'Try asking me:',
-    popularProducts: 'Popular Products',
-    nearbySellers: 'Nearby Sellers',
-    viewCart: 'View Cart',
-    orderHistory: 'Order History',
-    showMePopularProducts: 'Show me popular products',
-    findNearbySellers: 'Find nearby sellers',
-    showMyCart: 'Show my cart',
-    trackMyOrders: 'Track my orders'
-  };
-
-  // State for translations
-  const [translations, setTranslations] = useState(originalTexts);
+  const { t: translations } = useInstantTranslation(AI_CHAT_TEXTS);
+  const originalTexts = AI_CHAT_TEXTS;
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [inputText, setInputText] = useState('');
@@ -175,37 +227,6 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
   const scrollViewRef = useRef<ScrollView>(null);
   const inputRef = useRef<TextInput>(null);
 
-  // Load translations when language changes
-  useEffect(() => {
-    const loadTranslations = async () => {
-      try {
-        console.log('[AIChatInterface] Loading translations for language:', currentLanguage);
-
-        if (currentLanguage === 'en') {
-          setTranslations(originalTexts);
-          return;
-        }
-
-        // Translate each text individually using translateText method (like stock sharing screen)
-        const translationPromises = Object.entries(originalTexts).map(async ([key, value]) => {
-          console.log(`[AIChatInterface] Translating "${key}": "${value}" to ${currentLanguage}`);
-          const translated = await translationService.translateText(value, currentLanguage);
-          console.log(`[AIChatInterface] Translation result for "${key}":`, translated);
-          return [key, translated.translatedText];
-        });
-
-        const translatedEntries = await Promise.all(translationPromises);
-        const newTranslations = Object.fromEntries(translatedEntries);
-        console.log('[AIChatInterface] All translations loaded:', newTranslations);
-        setTranslations(newTranslations);
-      } catch (error) {
-        console.error('[AIChatInterface] Error loading translations:', error);
-        setTranslations(originalTexts); // Fallback to original texts
-      }
-    };
-
-    loadTranslations();
-  }, [currentLanguage]);
 
   // Create a synchronous translation function for UI text
   const t = (key: string) => {
@@ -282,7 +303,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
       console.log('[AIChatInterface] Loading conversation history for:', convId);
 
       // Import the AI service dynamically
-      const { bedrockAIService } = await import('../../services/aiAgent/bedrockAIService');
+      // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
 
       // Load conversation history using the service directly
       const conversation = await bedrockAIService.getConversation(convId, userId);
@@ -312,7 +333,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
       }
     } catch (error) {
       console.error('Error loading conversation:', error);
-      Alert.alert('Error', 'Failed to load conversation history');
+      Alert.alert('', userFacingError(error, AI_CHAT_TEXTS.couldNotLoadHistory));
     } finally {
       setIsLoadingHistory(false);
     }
@@ -328,7 +349,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         onNewConversation?.(newConversationId);
       }
 
-      const { bedrockAIService } = await import('../../services/aiAgent/bedrockAIService');
+      // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
 
       // Convert Message to AIMessage format, including search_results and order_items
       // Store them in metadata so they can be restored when loading history
@@ -366,13 +387,13 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
   const loadUserConversations = async () => {
     try {
       setIsLoadingConversations(true);
-      const { bedrockAIService } = await import('../../services/aiAgent/bedrockAIService');
+      // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
       const conversations = await bedrockAIService.getUserConversations(userId);
       setConversationList(conversations);
       console.log('[AIChatInterface] Loaded', conversations.length, 'conversations');
     } catch (error) {
       console.error('[AIChatInterface] Error loading conversations:', error);
-      Alert.alert('Error', 'Failed to load conversation history');
+      Alert.alert('', userFacingError(error, AI_CHAT_TEXTS.couldNotLoadHistory));
     } finally {
       setIsLoadingConversations(false);
     }
@@ -479,7 +500,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
 
     try {
       // Use React Native compatible AI service
-      const { reactNativeAIService } = await import('../../services/aiAgent/reactNativeAIService');
+      // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
 
       let aiResponse;
 
@@ -634,10 +655,10 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
       // search_results: used for text searches (ProductSearchResultsCard)
       let displayContent = translatedContent;
       if (orderItems.length > 0) {
-        displayContent = 'I found products from your list. Please review and confirm your order:';
+        displayContent = t('foundFromList');
       } else if (searchResults.length > 0) {
         // Simplify message when showing search results card
-        displayContent = `I found ${searchResults.length} ${searchQuery || 'product'} option${searchResults.length > 1 ? 's' : ''} for you:`;
+        displayContent = t('foundOptions');
       }
 
       const aiMessage: Message = {
@@ -706,10 +727,12 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
       console.error('Error sending message:', error);
       setIsProcessingImage(false);
 
+      // Plain, translated text only; the raw error is logged above.
+      const friendly = userFacingError(error, AI_CHAT_TEXTS.errorMessage);
       const errorMessage: Message = {
         id: `error_${Date.now()}`,
         role: 'assistant',
-        content: `${t('errorMessage')}\n\nError: ${error.message || 'Unknown error'}`,
+        content: friendly,
         timestamp: new Date()
       };
       setMessages(prev => [...prev, errorMessage]);
@@ -717,7 +740,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
       // Save error message to database
       await saveMessageToDatabase(errorMessage);
 
-      Alert.alert(t('errorTitle'), `${t('errorDescription')}\n\n${error.message || ''}`);
+      Alert.alert('', userFacingError(error, AI_CHAT_TEXTS.errorDescription));
     } finally {
       setIsLoading(false);
     }
@@ -765,7 +788,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         });
       } catch (error) {
         console.error('Error processing image:', error);
-        Alert.alert('Error', 'Failed to process the image. Please try again.');
+        Alert.alert('', t('couldNotUseImage'));
       }
     }
   };
@@ -773,7 +796,10 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
   const takePhoto = async () => {
     const hasPermission = await requestCameraPermission();
     if (!hasPermission) {
-      Alert.alert('Permission Required', 'Camera access is required to take photos.');
+      Alert.alert(t('permissionNeeded'), t('cameraNeeded'), [
+        { text: t('cancel'), style: 'cancel' },
+        { text: t('openSettings'), onPress: openAppSettings },
+      ]);
       return;
     }
 
@@ -791,7 +817,10 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
   const pickImage = async () => {
     const hasPermission = await requestMediaLibraryPermission();
     if (!hasPermission) {
-      Alert.alert('Permission Required', 'Photo library access is required to select images.');
+      Alert.alert(t('permissionNeeded'), t('photosNeeded'), [
+        { text: t('cancel'), style: 'cancel' },
+        { text: t('openSettings'), onPress: openAppSettings },
+      ]);
       return;
     }
 
@@ -882,7 +911,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
     text?: string
   ) => {
     try {
-      const { bedrockAIService } = await import('../../services/aiAgent/bedrockAIService');
+      // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
 
       // Find the previous user message (the query that led to this response)
       const messageIndex = messages.findIndex(m => m.id === message.id);
@@ -967,12 +996,10 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
           {/* AI Avatar for assistant messages */}
           {!isUser && (
             <View style={styles.messageAvatarContainer}>
-              <LinearGradient
-                colors={[COLORS.orange, COLORS.lightOrange]}
-                style={styles.messageAvatar}
+              <View style={styles.messageAvatar}
               >
-                <MaterialCommunityIcons name="robot" size={16} color={COLORS.white} />
-              </LinearGradient>
+                <MaterialCommunityIcons name="robot-outline" size={16} color={SF.awning} />
+              </View>
             </View>
           )}
 
@@ -987,18 +1014,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
               {message.content}
             </Text>
 
-            {message.function_calls && message.function_calls.length > 0 && (
-              <View style={styles.functionCallsContainer}>
-                {message.function_calls.map((call, idx) => (
-                  <View key={idx} style={styles.functionCallItem}>
-                    <View style={styles.functionChipContainer}>
-                      <Ionicons name="checkmark-circle" size={14} color={COLORS.success} />
-                      <Text style={styles.functionChipText}>{call.name}</Text>
-                    </View>
-                  </View>
-                ))}
-              </View>
-            )}
+            {/* Function-call chips (internal names like "search_products") are not shown to users. */}
 
             {/* Feedback Buttons for AI Messages */}
             {!isUser && (
@@ -1009,11 +1025,13 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
                     messageFeedback[message.id] === 'positive' && styles.feedbackButtonActive
                   ]}
                   onPress={() => handleQuickFeedback(message, 'positive')}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('goodAnswer')}
                 >
                   <Ionicons
                     name={messageFeedback[message.id] === 'positive' ? 'thumbs-up' : 'thumbs-up-outline'}
-                    size={14}
-                    color={messageFeedback[message.id] === 'positive' ? COLORS.success : COLORS.grey}
+                    size={22}
+                    color={messageFeedback[message.id] === 'positive' ? SF.save : SF.ink2}
                   />
                 </TouchableOpacity>
                 <TouchableOpacity
@@ -1022,11 +1040,13 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
                     messageFeedback[message.id] === 'negative' && styles.feedbackButtonActiveNegative
                   ]}
                   onPress={() => handleQuickFeedback(message, 'negative')}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('badAnswer')}
                 >
                   <Ionicons
                     name={messageFeedback[message.id] === 'negative' ? 'thumbs-down' : 'thumbs-down-outline'}
-                    size={14}
-                    color={messageFeedback[message.id] === 'negative' ? COLORS.danger : COLORS.grey}
+                    size={22}
+                    color={messageFeedback[message.id] === 'negative' ? SF.danger : SF.ink2}
                   />
                 </TouchableOpacity>
               </View>
@@ -1037,7 +1057,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
           {isUser && (
             <View style={styles.messageAvatarContainer}>
               <View style={styles.userAvatar}>
-                <Ionicons name="person" size={16} color={COLORS.white} />
+                <Ionicons name="person" size={16} color={SF.onCocoa} />
               </View>
             </View>
           )}
@@ -1072,7 +1092,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
                 const cancelMessage: Message = {
                   id: `user_${Date.now()}`,
                   role: 'user',
-                  content: 'Cancel this order',
+                  content: t('cancelThisOrder'),
                   timestamp: new Date()
                 };
                 setMessages(prev => [...prev, cancelMessage]);
@@ -1085,156 +1105,131 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
     );
   };
 
-  // Handle order confirmation from OrderReviewCard
+  const addAssistantMessage = (content: string) => {
+    const message: Message = {
+      id: `ai_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      role: 'assistant',
+      content,
+      timestamp: new Date()
+    };
+    setMessages(prev => [...prev, message]);
+    saveMessageToDatabase(message);
+  };
+
+  // Places the order directly with exactly the items the user confirmed on screen.
+  // Returns true only when an order id came back.
+  const placeOrderDirect = async (
+    items: Array<{ product_id: string; quantity: number; unit_price: number }>
+  ): Promise<boolean> => {
+    if (items.length === 0) return false;
+    setIsLoading(true);
+    try {
+      // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
+      const { rawResults } = await withTimeout(
+        bedrockAIService.executeFunctionCallsWithRaw(
+          [{ name: 'place_order', parameters: { items } }],
+          userId
+        ),
+        60000
+      );
+      const result = rawResults?.place_order;
+      if (!result || result.error || !Array.isArray(result.order_ids) || result.order_ids.length === 0) {
+        throw new Error(result?.error || 'place_order returned no order');
+      }
+      const numbers: string[] = (result.order_numbers?.length ? result.order_numbers : result.order_ids).map(String);
+      addAssistantMessage(`${t('orderPlacedNumber')} ${numbers.join(', ')}`);
+      // The ordered items were removed from the cart on the server; refresh the
+      // app's cart so the cart bar and badge match.
+      useCartStore.getState().fetchCartItems().catch(() => {});
+      return true;
+    } catch (error) {
+      console.error('Place order error:', error);
+      // On a timeout the order may still have gone through: don't invite a blind retry.
+      const message = classifyError(error) === 'timeout'
+        ? t('orderUncertain')
+        : userFacingError(error, AI_CHAT_TEXTS.orderFailed);
+      addAssistantMessage(message);
+      Alert.alert('', message);
+      return false;
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // Handle order confirmation from OrderReviewCard (the user tapped Confirm Order)
   const handleConfirmOrder = async (items: OrderItem[]) => {
     if (items.length === 0) return;
 
-    setIsLoading(true);
-    try {
-      // Format items for place_order
-      const orderItems = items.map(item => ({
-        product_id: item.product_id,
-        quantity: item.quantity,
-        unit_price: item.unit_price
-      }));
-
-      // Create a confirmation message
-      const confirmMessage: Message = {
-        id: `user_${Date.now()}`,
-        role: 'user',
-        content: `Confirm order with ${items.length} items (Total: ₹${items.reduce((sum, item) => sum + item.quantity * item.unit_price, 0).toFixed(2)})`,
-        timestamp: new Date()
-      };
-      setMessages(prev => [...prev, confirmMessage]);
-
-      // Send to AI to place the order
-      const aiService = await import('../../services/aiAgent/reactNativeAIService');
-      const response = await aiService.reactNativeAIService.sendMessage(
-        [
-          ...messages.map(m => ({ role: m.role, content: m.content })),
-          {
-            role: 'user' as const,
-            content: `Place order with these items: ${JSON.stringify(orderItems)}. Call the place_order function with the items array.`
-          }
-        ],
-        userId,
-        conversationId
-      );
-
-      const aiMessage: Message = {
-        id: `ai_${Date.now()}`,
-        role: 'assistant',
-        content: response.content,
-        timestamp: new Date(),
-        function_calls: response.function_calls,
-        suggestions: response.suggestions
-      };
-      setMessages(prev => [...prev, aiMessage]);
-      setSuggestions(response.suggestions || []);
-    } catch (error: any) {
-      console.error('Order confirmation error:', error);
-      Alert.alert('Error', 'Failed to place order. Please try again.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  // Handle product selection from search results
-  const handleProductSelect = async (product: ProductSearchResult, quantity: number) => {
-    const userMessage: Message = {
+    const confirmMessage: Message = {
       id: `user_${Date.now()}`,
       role: 'user',
-      content: `Add ${quantity} ${product.name} to cart`,
+      content: `${t('confirmOrder')}: ${items.length} (₹${items.reduce((sum, item) => sum + item.quantity * item.unit_price, 0).toFixed(2)})`,
       timestamp: new Date()
     };
-    setMessages(prev => [...prev, userMessage]);
-    setIsLoading(true);
+    setMessages(prev => [...prev, confirmMessage]);
 
+    await placeOrderDirect(items.map(item => ({
+      product_id: item.product_id,
+      quantity: item.quantity,
+      unit_price: item.unit_price
+    })));
+  };
+
+  // Handle add to cart from search results. Resolves false when it did not work,
+  // so the card never says "Added" for something that is not in the cart.
+  const handleProductSelect = async (product: ProductSearchResult, quantity: number): Promise<boolean> => {
     try {
-      const { reactNativeAIService } = await import('../../services/aiAgent/reactNativeAIService');
-
-      const response = await reactNativeAIService.sendMessage(
-        [
-          ...messages.map(m => ({ role: m.role, content: m.content })),
-          {
-            role: 'user' as const,
-            content: `Add ${quantity} pieces of ${product.name} (product_id: ${product.product_id}) at ₹${product.price} each to my cart. The seller is ${product.seller_name || 'the nearest seller'}.`
-          }
-        ],
-        userId,
-        currentConversationId
+      const { synced } = await useCartStore.getState().addToCart({
+        uniqueId: '',
+        product_id: product.product_id,
+        name: product.name,
+        price: String(product.price),
+        quantity,
+        image_url: product.image_url || '',
+        unit: product.unit || '',
+        seller_id: product.seller_id || '',
+        min_quantity: product.min_quantity,
+        seller_name: product.seller_name,
+      });
+      // Wait (bounded) for the save so "Added" is only said once it is true.
+      const outcome = await Promise.race([
+        synced,
+        new Promise<'slow'>(resolve => setTimeout(() => resolve('slow'), 8000)),
+      ]);
+      if (outcome === 'failed') return false;
+      addAssistantMessage(
+        outcome === 'queued'
+          ? t('addedOffline')
+          : `${t('addedToCart')}: ${quantity} × ${product.name}`
       );
-
-      const aiMessage: Message = {
-        id: `ai_${Date.now()}`,
-        role: 'assistant',
-        content: response.content,
-        timestamp: new Date(),
-        function_calls: response.function_calls,
-        suggestions: response.suggestions
-      };
-      setMessages(prev => [...prev, aiMessage]);
-      setSuggestions(response.suggestions || []);
+      return true;
     } catch (error: any) {
       console.error('Add to cart error:', error);
-      Alert.alert('Error', 'Failed to add product to cart. Please try again.');
-    } finally {
-      setIsLoading(false);
+      const message = isSellerTooFarError(error) && error?.userMessage
+        ? error.userMessage
+        : userFacingError(error, AI_CHAT_TEXTS.addFailed);
+      Alert.alert('', message);
+      return false;
     }
   };
 
-  // Handle place order from search results
-  const handlePlaceOrderFromSearch = async (items: Array<{ product: ProductSearchResult; quantity: number }>) => {
-    if (items.length === 0) return;
+  // Handle place order from search results (the card asks the user to confirm first)
+  const handlePlaceOrderFromSearch = async (items: Array<{ product: ProductSearchResult; quantity: number }>): Promise<boolean> => {
+    if (items.length === 0) return false;
 
-    setIsLoading(true);
-    try {
-      // Format items for place_order
-      const orderItems = items.map(item => ({
-        product_id: item.product.product_id,
-        quantity: item.quantity,
-        unit_price: item.product.price
-      }));
+    const confirmMessage: Message = {
+      id: `user_${Date.now()}`,
+      role: 'user',
+      content: `${t('confirmOrder')}: ${items.length} (₹${items.reduce((sum, item) => sum + item.quantity * item.product.price, 0).toFixed(2)})`,
+      timestamp: new Date()
+    };
+    setMessages(prev => [...prev, confirmMessage]);
 
-      // Create a confirmation message
-      const confirmMessage: Message = {
-        id: `user_${Date.now()}`,
-        role: 'user',
-        content: `Place order with ${items.length} items (Total: ₹${items.reduce((sum, item) => sum + item.quantity * item.product.price, 0).toFixed(2)})`,
-        timestamp: new Date()
-      };
-      setMessages(prev => [...prev, confirmMessage]);
-
-      // Send to AI to place the order
-      const aiService = await import('../../services/aiAgent/reactNativeAIService');
-      const response = await aiService.reactNativeAIService.sendMessage(
-        [
-          ...messages.map(m => ({ role: m.role, content: m.content })),
-          {
-            role: 'user' as const,
-            content: `Place order with these items: ${JSON.stringify(orderItems)}. Call the place_order function with the items array.`
-          }
-        ],
-        userId,
-        currentConversationId
-      );
-
-      const aiMessage: Message = {
-        id: `ai_${Date.now()}`,
-        role: 'assistant',
-        content: response.content,
-        timestamp: new Date(),
-        function_calls: response.function_calls,
-        suggestions: response.suggestions
-      };
-      setMessages(prev => [...prev, aiMessage]);
-      setSuggestions(response.suggestions || []);
-    } catch (error: any) {
-      console.error('Place order error:', error);
-      Alert.alert('Error', 'Failed to place order. Please try again.');
-    } finally {
-      setIsLoading(false);
-    }
+    return placeOrderDirect(items.map(item => ({
+      product_id: item.product.product_id,
+      quantity: item.quantity,
+      unit_price: item.product.price
+    })));
   };
 
   const renderCompactView = () => (
@@ -1244,19 +1239,17 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         onPress={openFullChat}
         activeOpacity={0.7}
       >
-        <LinearGradient
-          colors={[COLORS.orange, COLORS.lightOrange]}
-          style={styles.compactButtonGradient}
+        <View style={styles.compactButtonGradient}
         >
-          <MaterialCommunityIcons name="robot-happy" size={20} color={COLORS.white} />
-        </LinearGradient>
+          <MaterialCommunityIcons name="robot-happy-outline" size={20} color={SF.awning} />
+        </View>
         <Text style={styles.compactButtonText}>{t('chatWithDai')}</Text>
         {messages.length > 0 && (
           <View style={styles.messageCount}>
             <Text style={styles.messageCountText}>{messages.length}</Text>
           </View>
         )}
-        <Ionicons name="chevron-forward" size={20} color={COLORS.grey} />
+        <Ionicons name="chevron-forward" size={22} color={SF.ink2} />
       </TouchableOpacity>
     </View>
   );
@@ -1264,24 +1257,20 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
   const renderFullInterface = () => (
     <View style={[styles.container, style]}>
       {/* Premium Header with Gradient */}
-      <LinearGradient
-        colors={[COLORS.darkBlueGrey, '#2C3E50']}
-        start={{ x: 0, y: 0 }}
-        end={{ x: 1, y: 1 }}
-        style={styles.header}
+      <View style={styles.header}
       >
         <View style={styles.headerLeft}>
           {/* Back Button */}
           {onBack && (
-            <TouchableOpacity onPress={onBack} style={styles.backButton}>
-              <Ionicons name="arrow-back" size={24} color={COLORS.white} />
+            <TouchableOpacity onPress={onBack} style={styles.backButton} accessibilityRole="button" accessibilityLabel={t('goBack')}>
+              <Ionicons name="arrow-back" size={26} color={SF.cocoa} />
             </TouchableOpacity>
           )}
           <View style={styles.aiAvatarContainer}>
-            <MaterialCommunityIcons name="robot-happy" size={24} color={COLORS.white} />
+            <MaterialCommunityIcons name="robot-happy-outline" size={24} color={SF.awning} />
           </View>
           <View style={styles.headerTitleContainer}>
-            <Text style={styles.headerTitle} numberOfLines={1}>{t('daiAiAssistant')}</Text>
+            <DisplayText style={styles.headerTitle} numberOfLines={1} accessibilityRole="header">{t('daiAiAssistant')}</DisplayText>
             <Text style={styles.headerSubtitle} numberOfLines={1}>{t('yourAiAssistant')}</Text>
           </View>
         </View>
@@ -1290,13 +1279,6 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
               Real-time bidirectional voice needs a streaming backend, which an edge
               function cannot host; the conversational voice button below uses the
               device-native speech path and covers the same user intent. */}
-          {/* Conversational Voice Button - Opens full voice conversation */}
-          <TouchableOpacity
-            onPress={() => setShowVoiceConversation(true)}
-            style={styles.historyButton}
-          >
-            <MaterialCommunityIcons name="headset" size={20} color={COLORS.white} />
-          </TouchableOpacity>
           {/* Chat History Button */}
           <TouchableOpacity
             onPress={() => {
@@ -1304,15 +1286,34 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
               setShowHistoryModal(true);
             }}
             style={styles.historyButton}
+            accessibilityRole="button"
+            accessibilityLabel={t('chatHistory')}
           >
-            <Ionicons name="time-outline" size={20} color={COLORS.white} />
+            <Ionicons name="time-outline" size={24} color={SF.cocoa} />
           </TouchableOpacity>
           {/* New Chat Button */}
-          <TouchableOpacity onPress={startNewConversation} style={styles.newChatButton}>
-            <Ionicons name="add-circle" size={24} color={COLORS.white} />
+          <TouchableOpacity
+            onPress={startNewConversation}
+            style={styles.newChatButton}
+            accessibilityRole="button"
+            accessibilityLabel={t('newChat')}
+          >
+            <Ionicons name="add-circle-outline" size={28} color={SF.cocoa} />
           </TouchableOpacity>
         </View>
-      </LinearGradient>
+      </View>
+
+      {/* Conversational voice ordering - a big labelled button, not a bare icon */}
+      <TouchableOpacity
+        onPress={() => setShowVoiceConversation(true)}
+        style={styles.voiceOrderBar}
+        activeOpacity={0.8}
+        accessibilityRole="button"
+        accessibilityLabel={t('orderByVoice')}
+      >
+        <MaterialCommunityIcons name="microphone" size={26} color={SF.paper} />
+        <DisplayText style={styles.voiceOrderBarText}>{t('orderByVoice')}</DisplayText>
+      </TouchableOpacity>
 
       {/* Messages */}
       <ScrollView
@@ -1325,12 +1326,10 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         {/* Loading Conversation History Indicator */}
         {isLoadingHistory ? (
           <View style={styles.loadingHistoryContainer}>
-            <LinearGradient
-              colors={[COLORS.orange, COLORS.lightOrange]}
-              style={styles.loadingHistoryGradient}
+            <View style={styles.loadingHistoryGradient}
             >
-              <ActivityIndicator size="large" color={COLORS.white} />
-            </LinearGradient>
+              <ActivityIndicator size="large" color={SF.awning} />
+            </View>
             <Text style={styles.loadingHistoryText}>{t('loadingConversation')}</Text>
             <Text style={styles.loadingHistorySubtext}>{t('restoringChatHistory')}</Text>
           </View>
@@ -1338,15 +1337,13 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
           <View style={styles.welcomeContainer}>
             {/* AI Avatar Circle */}
             <View style={styles.welcomeAvatarContainer}>
-              <LinearGradient
-                colors={[COLORS.orange, COLORS.lightOrange]}
-                style={styles.welcomeAvatarGradient}
+              <View style={styles.welcomeAvatarGradient}
               >
-                <MaterialCommunityIcons name="robot-happy-outline" size={56} color={COLORS.white} />
-              </LinearGradient>
+                <MaterialCommunityIcons name="robot-happy-outline" size={56} color={SF.awning} />
+              </View>
             </View>
 
-            <Text style={styles.welcomeTitle}>{t('helloImDai')}</Text>
+            <DisplayText style={styles.welcomeTitle}>{t('helloImDai')}</DisplayText>
             <Text style={styles.welcomeSubtitle}>{t('yourIntelligentAssistant')}</Text>
             <Text style={styles.welcomeText}>
               {t('daiDescription')}
@@ -1357,19 +1354,19 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
               <Text style={styles.quickActionsTitle}>{t('tryAskingMe')}</Text>
               <View style={styles.quickActionsGrid}>
                 <TouchableOpacity style={styles.quickActionCard} onPress={() => sendMessage(t('showMePopularProducts'))}>
-                  <Ionicons name="trending-up" size={20} color={COLORS.orange} />
+                  <Ionicons name="trending-up" size={20} color={SF.awning} />
                   <Text style={styles.quickActionText}>{t('popularProducts')}</Text>
                 </TouchableOpacity>
                 <TouchableOpacity style={styles.quickActionCard} onPress={() => sendMessage(t('findNearbySellers'))}>
-                  <Ionicons name="location" size={20} color={COLORS.orange} />
+                  <Ionicons name="location" size={20} color={SF.awning} />
                   <Text style={styles.quickActionText}>{t('nearbySellers')}</Text>
                 </TouchableOpacity>
                 <TouchableOpacity style={styles.quickActionCard} onPress={() => sendMessage(t('showMyCart'))}>
-                  <Ionicons name="cart" size={20} color={COLORS.orange} />
+                  <Ionicons name="cart" size={20} color={SF.awning} />
                   <Text style={styles.quickActionText}>{t('viewCart')}</Text>
                 </TouchableOpacity>
                 <TouchableOpacity style={styles.quickActionCard} onPress={() => sendMessage(t('trackMyOrders'))}>
-                  <Ionicons name="receipt" size={20} color={COLORS.orange} />
+                  <Ionicons name="receipt" size={20} color={SF.awning} />
                   <Text style={styles.quickActionText}>{t('orderHistory')}</Text>
                 </TouchableOpacity>
               </View>
@@ -1382,9 +1379,9 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         {isLoading && (
           <View style={styles.loadingContainer}>
             <View style={styles.loadingDots}>
-              <View style={[styles.loadingDot, { backgroundColor: COLORS.orange }]} />
-              <View style={[styles.loadingDot, { backgroundColor: COLORS.lightOrange, marginHorizontal: 4 }]} />
-              <View style={[styles.loadingDot, { backgroundColor: COLORS.orange }]} />
+              <View style={[styles.loadingDot, { backgroundColor: SF.awning }]} />
+              <View style={[styles.loadingDot, { backgroundColor: SF.cream2, marginHorizontal: 4 }]} />
+              <View style={[styles.loadingDot, { backgroundColor: SF.awning }]} />
             </View>
             <Text style={styles.loadingText}>{t('daiIsThinking')}</Text>
           </View>
@@ -1400,9 +1397,9 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
             }}
           >
             <View style={styles.speakingDots}>
-              <Ionicons name="volume-high" size={20} color={COLORS.orange} />
+              <Ionicons name="volume-high" size={20} color={SF.awning} />
             </View>
-            <Text style={styles.speakingText}>Dai is speaking... Tap to stop</Text>
+            <Text style={styles.speakingText}>{t('daiSpeakingTapToStop')}</Text>
           </TouchableOpacity>
         )}
       </ScrollView>
@@ -1431,17 +1428,23 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
       {selectedImage && (
         <View style={styles.imagePreviewContainer}>
           <Image source={{ uri: selectedImage.uri }} style={styles.imagePreview} />
-          <TouchableOpacity style={styles.removeImageButton} onPress={removeSelectedImage}>
-            <Ionicons name="close-circle" size={24} color="#ff4444" />
+          <TouchableOpacity
+            style={styles.removeImageButton}
+            onPress={removeSelectedImage}
+            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+            accessibilityRole="button"
+            accessibilityLabel={t('removePhoto')}
+          >
+            <Ionicons name="close-circle" size={28} color={SF.danger} />
           </TouchableOpacity>
-          <Text style={styles.imagePreviewText}>📷 {t('imageAttached')}</Text>
+          <Text style={styles.imagePreviewText}>{t('imageAttached')}</Text>
         </View>
       )}
 
       {/* Processing Image Indicator */}
       {isProcessingImage && (
         <View style={styles.processingContainer}>
-          <ActivityIndicator size="small" color={COLORS.orange} />
+          <ActivityIndicator size="small" color={SF.awning} />
           <Text style={styles.processingText}>{t('processingImage')}</Text>
         </View>
       )}
@@ -1454,19 +1457,20 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
           onPress={showImagePicker}
           disabled={isLoading}
           activeOpacity={0.7}
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          accessibilityRole="button"
+          accessibilityLabel={t('addPhoto')}
         >
-          <Ionicons name="camera" size={22} color={isLoading ? COLORS.grey : COLORS.orange} />
+          <Ionicons name="camera" size={24} color={isLoading ? SF.ink2 : SF.awning} />
         </TouchableOpacity>
 
-        <TextInput
+        <ScaledTextInput
           ref={inputRef}
           key="chat-input"
           style={styles.textInput}
           value={inputText}
           onChangeText={(text) => setInputText(text)}
-          placeholder={selectedImage ? "Add a note about this image..." : (placeholder || t('askDaiAnything'))}
-          placeholderTextColor={COLORS.grey}
+          placeholder={selectedImage ? t('addNoteAboutImage') : (placeholder || t('typeYourOrder'))}
+          placeholderTextColor={SF.ink2}
           multiline
           maxLength={500}
           onSubmitEditing={() => sendMessage()}
@@ -1503,12 +1507,13 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
             onPress={() => sendMessage()}
             disabled={(!inputText.trim() && !selectedImage) || isLoading}
             activeOpacity={0.7}
-            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            accessibilityRole="button"
+            accessibilityLabel={t('send')}
           >
             <Ionicons
               name="send"
-              size={20}
-              color={((!inputText.trim() && !selectedImage) || isLoading) ? COLORS.grey : COLORS.white}
+              size={22}
+              color={((!inputText.trim() && !selectedImage) || isLoading) ? SF.ink2 : SF.paper}
             />
           </TouchableOpacity>
         </View>
@@ -1535,7 +1540,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
                 onPress={takePhoto}
                 activeOpacity={0.7}
               >
-                <Ionicons name="camera" size={24} color={COLORS.orange} />
+                <Ionicons name="camera" size={24} color={SF.awning} />
                 <Text style={styles.actionSheetButtonText}>{t('takePhoto')}</Text>
               </TouchableOpacity>
 
@@ -1544,7 +1549,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
                 onPress={pickImage}
                 activeOpacity={0.7}
               >
-                <Ionicons name="images" size={24} color={COLORS.orange} />
+                <Ionicons name="images" size={24} color={SF.awning} />
                 <Text style={styles.actionSheetButtonText}>{t('chooseFromGallery')}</Text>
               </TouchableOpacity>
 
@@ -1574,24 +1579,24 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         >
           <View style={styles.feedbackModalContent} onStartShouldSetResponder={() => true}>
             <View style={styles.feedbackModalHeader}>
-              <Ionicons name="chatbubble-ellipses" size={24} color={COLORS.orange} />
-              <Text style={styles.feedbackModalTitle}>Help us improve</Text>
-              <TouchableOpacity onPress={cancelFeedback} style={styles.feedbackModalClose}>
-                <Ionicons name="close" size={24} color={COLORS.grey} />
+              <Ionicons name="chatbubble-ellipses" size={24} color={SF.awning} />
+              <Text style={styles.feedbackModalTitle}>{t('helpUsImprove')}</Text>
+              <TouchableOpacity onPress={cancelFeedback} style={styles.feedbackModalClose} accessibilityRole="button" accessibilityLabel={t('close')}>
+                <Ionicons name="close" size={26} color={SF.ink2} />
               </TouchableOpacity>
             </View>
 
             <Text style={styles.feedbackModalSubtitle}>
-              What was wrong with this response?
+              {t('whatWasWrong')}
             </Text>
 
             {/* Category Selection */}
             <View style={styles.feedbackCategoryContainer}>
               {[
-                { id: 'wrong_product', label: 'Wrong product', icon: 'cube-outline' },
-                { id: 'irrelevant', label: 'Irrelevant', icon: 'help-circle-outline' },
-                { id: 'slow', label: 'Too slow', icon: 'time-outline' },
-                { id: 'other', label: 'Other', icon: 'ellipsis-horizontal' },
+                { id: 'wrong_product', label: t('wrongProduct'), icon: 'cube-outline' },
+                { id: 'irrelevant', label: t('irrelevant'), icon: 'help-circle-outline' },
+                { id: 'slow', label: t('tooSlow'), icon: 'time-outline' },
+                { id: 'other', label: t('other'), icon: 'ellipsis-horizontal' },
               ].map((cat) => (
                 <TouchableOpacity
                   key={cat.id}
@@ -1604,7 +1609,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
                   <Ionicons
                     name={cat.icon as any}
                     size={18}
-                    color={feedbackCategory === cat.id ? COLORS.white : COLORS.grey}
+                    color={feedbackCategory === cat.id ? SF.paper : SF.ink2}
                   />
                   <Text style={[
                     styles.feedbackCategoryText,
@@ -1617,10 +1622,10 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
             </View>
 
             {/* Optional Text Input */}
-            <TextInput
+            <ScaledTextInput
               style={styles.feedbackTextInput}
-              placeholder="Tell us more (optional)..."
-              placeholderTextColor={COLORS.grey}
+              placeholder={t('tellUsMore')}
+              placeholderTextColor={SF.ink2}
               value={feedbackText}
               onChangeText={setFeedbackText}
               multiline
@@ -1633,13 +1638,13 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
                 style={styles.feedbackCancelButton}
                 onPress={cancelFeedback}
               >
-                <Text style={styles.feedbackCancelButtonText}>Cancel</Text>
+                <Text style={styles.feedbackCancelButtonText}>{t('cancel')}</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={styles.feedbackSubmitButton}
                 onPress={submitDetailedFeedback}
               >
-                <Text style={styles.feedbackSubmitButtonText}>Submit</Text>
+                <Text style={styles.feedbackSubmitButtonText}>{t('submit')}</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -1660,13 +1665,15 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         >
           <TouchableOpacity activeOpacity={1} style={styles.historyModalContent}>
             <View style={styles.historyModalHeader}>
-              <Ionicons name="time" size={24} color={COLORS.orange} />
-              <Text style={styles.historyModalTitle}>Chat History</Text>
+              <Ionicons name="time" size={24} color={SF.awning} />
+              <Text style={styles.historyModalTitle}>{t('chatHistory')}</Text>
               <TouchableOpacity
                 onPress={() => setShowHistoryModal(false)}
                 style={styles.historyModalClose}
+                accessibilityRole="button"
+                accessibilityLabel={t('close')}
               >
-                <Ionicons name="close" size={24} color={COLORS.grey} />
+                <Ionicons name="close" size={26} color={SF.ink2} />
               </TouchableOpacity>
             </View>
 
@@ -1675,22 +1682,22 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
               style={styles.newConversationButton}
               onPress={handleNewConversation}
             >
-              <Ionicons name="add-circle" size={20} color={COLORS.white} />
-              <Text style={styles.newConversationButtonText}>Start New Conversation</Text>
+              <Ionicons name="add-circle" size={20} color={SF.paper} />
+              <Text style={styles.newConversationButtonText}>{t('startNewConversation')}</Text>
             </TouchableOpacity>
 
             {/* Conversation List */}
             <ScrollView style={styles.historyList} showsVerticalScrollIndicator={false}>
               {isLoadingConversations ? (
                 <View style={styles.historyLoading}>
-                  <ActivityIndicator size="large" color={COLORS.orange} />
-                  <Text style={styles.historyLoadingText}>Loading conversations...</Text>
+                  <ActivityIndicator size="large" color={SF.awning} />
+                  <Text style={styles.historyLoadingText}>{t('loadingConversations')}</Text>
                 </View>
               ) : conversationList.length === 0 ? (
                 <View style={styles.historyEmpty}>
-                  <MaterialCommunityIcons name="chat-outline" size={48} color={COLORS.lightGrey} />
-                  <Text style={styles.historyEmptyText}>No past conversations</Text>
-                  <Text style={styles.historyEmptySubtext}>Your chat history will appear here</Text>
+                  <MaterialCommunityIcons name="chat-outline" size={48} color={SF.ink2} />
+                  <Text style={styles.historyEmptyText}>{t('noPastConversations')}</Text>
+                  <Text style={styles.historyEmptySubtext}>{t('chatHistoryWillAppear')}</Text>
                 </View>
               ) : (
                 conversationList.map((conv) => (
@@ -1700,7 +1707,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
                     onPress={() => handleSelectConversation(conv.thread_id)}
                   >
                     <View style={styles.historyItemIcon}>
-                      <MaterialCommunityIcons name="message-text" size={24} color={COLORS.orange} />
+                      <MaterialCommunityIcons name="message-text" size={24} color={SF.awning} />
                     </View>
                     <View style={styles.historyItemContent}>
                       <Text style={styles.historyItemTitle} numberOfLines={1}>
@@ -1716,11 +1723,11 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
                           {new Date(conv.updated_at).toLocaleDateString()}
                         </Text>
                         <Text style={styles.historyItemMessageCount}>
-                          {conv.message_count} messages
+                          {conv.message_count} {t('messagesCount')}
                         </Text>
                       </View>
                     </View>
-                    <Ionicons name="chevron-forward" size={20} color={COLORS.lightGrey} />
+                    <Ionicons name="chevron-forward" size={22} color={SF.ink2} />
                   </TouchableOpacity>
                 ))
               )}
@@ -1740,7 +1747,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
           const completedMessage: Message = {
             id: `ai_voice_order_${Date.now()}`,
             role: 'assistant',
-            content: `Your voice order #${orderId} has been placed successfully!`,
+            content: `${t('voiceOrderPlaced')} ${orderId}`,
             timestamp: new Date(),
           };
           setMessages(prev => [...prev, completedMessage]);
@@ -1766,8 +1773,10 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
               <TouchableOpacity
                 onPress={() => setIsModalVisible(false)}
                 style={styles.closeButton}
+                accessibilityRole="button"
+                accessibilityLabel={t('close')}
               >
-                <Ionicons name="close" size={24} color="#333" />
+                <Ionicons name="close" size={24} color={SF.cocoa} />
               </TouchableOpacity>
             </View>
             <KeyboardAvoidingView
@@ -1792,7 +1801,7 @@ const { width, height } = Dimensions.get('window');
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: COLORS.offWhite,
+    backgroundColor: SF.paper,
   },
   keyboardContainer: {
     flex: 1,
@@ -1803,34 +1812,32 @@ const styles = StyleSheet.create({
   compactButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: COLORS.white,
+    backgroundColor: SF.paper,
     paddingHorizontal: 16,
-    paddingVertical: 14,
-    borderRadius: 16,
+    paddingVertical: 12,
+    minHeight: 56,
+    borderRadius: RADIUS.lg,
     borderWidth: 1,
-    borderColor: COLORS.lightGrey,
-    elevation: 3,
-    shadowColor: COLORS.orange,
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.15,
-    shadowRadius: 6,
+    borderColor: SF.line,
   },
   compactButtonGradient: {
     width: 36,
     height: 36,
     borderRadius: 18,
+    backgroundColor: SF.cream,
     justifyContent: 'center',
     alignItems: 'center',
+    marginRight: 12,
   },
   compactButtonText: {
     marginLeft: 12,
     fontSize: 16,
-    color: COLORS.darkBlueGrey,
+    color: SF.cocoa,
     fontWeight: '600',
     flex: 1,
   },
   messageCount: {
-    backgroundColor: COLORS.orange,
+    backgroundColor: SF.awning,
     borderRadius: 12,
     minWidth: 24,
     height: 24,
@@ -1839,16 +1846,20 @@ const styles = StyleSheet.create({
     marginRight: 8,
   },
   messageCountText: {
-    color: COLORS.white,
-    fontSize: 12,
+    color: SF.paper,
+    fontSize: 14,
     fontWeight: 'bold',
   },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingVertical: 16,
+    paddingHorizontal: SPACE.xs,
+    paddingVertical: SPACE.xs,
+    minHeight: 60,
+    backgroundColor: SF.paper,
+    borderBottomWidth: 1,
+    borderBottomColor: SF.line,
   },
   headerLeft: {
     flexDirection: 'row',
@@ -1857,38 +1868,60 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   backButton: {
-    padding: 8,
-    marginRight: 8,
+    marginRight: 4,
+    minWidth: MIN_TOUCH,
+    minHeight: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   aiAvatarContainer: {
     width: 44,
     height: 44,
     borderRadius: 22,
-    backgroundColor: 'rgba(255,255,255,0.2)',
+    backgroundColor: SF.cream,
     justifyContent: 'center',
     alignItems: 'center',
-    marginRight: 12,
+    marginRight: 10,
   },
   headerTitleContainer: {
     flex: 1,
     marginRight: 8,
   },
   headerTitle: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: COLORS.white,
+    fontSize: 21,
+    lineHeight: 27,
+    color: SF.cocoa,
   },
   headerSubtitle: {
-    fontSize: 11,
-    color: 'rgba(255,255,255,0.8)',
-    marginTop: 2,
+    ...TYPE.meta,
+    color: SF.ink2,
+  },
+  voiceOrderBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    minHeight: 56,
+    marginHorizontal: SPACE.lg,
+    marginTop: SPACE.md,
+    paddingHorizontal: SPACE.lg,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.awning,
+    overflow: 'hidden',
+  },
+  voiceOrderBarText: {
+    ...TYPE.button,
+    color: SF.paper,
   },
   newChatButton: {
-    padding: 4,
+    minWidth: MIN_TOUCH,
+    minHeight: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   messagesContainer: {
     flex: 1,
-    backgroundColor: COLORS.offWhite,
+    backgroundColor: SF.paper,
   },
   messagesContent: {
     padding: 16,
@@ -1906,24 +1939,20 @@ const styles = StyleSheet.create({
     width: 80,
     height: 80,
     borderRadius: 40,
+    backgroundColor: SF.cream,
     justifyContent: 'center',
     alignItems: 'center',
     marginBottom: 20,
-    shadowColor: COLORS.orange,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    elevation: 8,
   },
   loadingHistoryText: {
     fontSize: 18,
     fontWeight: '600',
-    color: COLORS.darkBlueGrey,
+    color: SF.cocoa,
     marginBottom: 4,
   },
   loadingHistorySubtext: {
     fontSize: 14,
-    color: COLORS.grey,
+    color: SF.ink2,
   },
   welcomeContainer: {
     alignItems: 'center',
@@ -1938,31 +1967,29 @@ const styles = StyleSheet.create({
     width: 100,
     height: 100,
     borderRadius: 50,
+    backgroundColor: SF.cream,
     justifyContent: 'center',
     alignItems: 'center',
-    shadowColor: COLORS.orange,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    elevation: 8,
   },
   welcomeTitle: {
-    fontSize: 28,
-    fontWeight: '700',
-    color: COLORS.darkBlueGrey,
+    fontSize: 26,
+    lineHeight: 32,
+    color: SF.cocoa,
+    textAlign: 'center',
     marginBottom: 4,
   },
   welcomeSubtitle: {
+    ...TYPE.label,
     fontSize: 16,
-    color: COLORS.orange,
-    fontWeight: '500',
+    color: SF.awning,
     marginBottom: 12,
+    textAlign: 'center',
   },
   welcomeText: {
-    fontSize: 15,
-    color: COLORS.grey,
+    fontSize: 16,
+    color: SF.ink2,
     textAlign: 'center',
-    lineHeight: 22,
+    lineHeight: 24,
     paddingHorizontal: 10,
   },
   quickActionsContainer: {
@@ -1970,9 +1997,9 @@ const styles = StyleSheet.create({
     marginTop: 28,
   },
   quickActionsTitle: {
-    fontSize: 14,
+    fontSize: 16,
     fontWeight: '600',
-    color: COLORS.grey,
+    color: SF.ink2,
     marginBottom: 12,
     textAlign: 'center',
   },
@@ -1984,22 +2011,19 @@ const styles = StyleSheet.create({
   },
   quickActionCard: {
     width: (width - 80) / 2,
-    backgroundColor: COLORS.white,
-    borderRadius: 12,
+    backgroundColor: SF.paper,
+    borderRadius: RADIUS.lg,
     padding: 14,
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: COLORS.lightGrey,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 3,
-    elevation: 2,
+    borderColor: SF.line,
+    minHeight: 72,
+    justifyContent: 'center',
   },
   quickActionText: {
-    fontSize: 13,
+    fontSize: 15,
     fontWeight: '500',
-    color: COLORS.darkBlueGrey,
+    color: SF.cocoa,
     marginTop: 8,
     textAlign: 'center',
   },
@@ -2029,6 +2053,7 @@ const styles = StyleSheet.create({
     width: 28,
     height: 28,
     borderRadius: 14,
+    backgroundColor: SF.cream,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -2036,46 +2061,39 @@ const styles = StyleSheet.create({
     width: 28,
     height: 28,
     borderRadius: 14,
-    backgroundColor: COLORS.darkBlueGrey,
+    backgroundColor: SF.cocoa,
     justifyContent: 'center',
     alignItems: 'center',
   },
   messageBubble: {
-    maxWidth: width * 0.70,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderRadius: 18,
+    maxWidth: width * 0.75,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: RADIUS.lg,
   },
   userBubble: {
-    backgroundColor: COLORS.darkBlueGrey,
+    backgroundColor: SF.cocoa,
     borderBottomRightRadius: 4,
   },
   aiBubble: {
-    backgroundColor: COLORS.white,
+    backgroundColor: SF.cream,
     borderBottomLeftRadius: 4,
-    borderWidth: 1,
-    borderColor: COLORS.lightGrey,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 2,
-    elevation: 1,
   },
   messageText: {
-    fontSize: 15,
-    lineHeight: 22,
+    ...TYPE.body,
+    lineHeight: 23,
   },
   userText: {
-    color: COLORS.white,
+    color: SF.onCocoa,
   },
   aiText: {
-    color: COLORS.darkBlueGrey,
+    color: SF.cocoa,
   },
   functionCallsContainer: {
     marginTop: 10,
     paddingTop: 10,
     borderTopWidth: 1,
-    borderTopColor: COLORS.lightGrey,
+    borderTopColor: SF.line,
   },
   functionCallItem: {
     marginBottom: 6,
@@ -2083,64 +2101,67 @@ const styles = StyleSheet.create({
   functionChipContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#E8F5E9',
+    backgroundColor: SF.cream,
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 12,
     alignSelf: 'flex-start',
   },
   functionChipText: {
-    fontSize: 12,
-    color: COLORS.success,
+    fontSize: 14,
+    color: SF.save,
     fontWeight: '500',
     marginLeft: 4,
   },
   functionResultText: {
-    fontSize: 13,
-    color: COLORS.grey,
+    fontSize: 14,
+    color: SF.ink2,
     marginTop: 6,
     padding: 10,
-    backgroundColor: COLORS.offWhite,
+    backgroundColor: SF.wash,
     borderRadius: 8,
     borderLeftWidth: 3,
-    borderLeftColor: COLORS.orange,
+    borderLeftColor: SF.awning,
   },
   // Feedback Styles
   feedbackContainer: {
     flexDirection: 'row',
     justifyContent: 'flex-end',
-    marginTop: 8,
-    paddingTop: 8,
+    marginTop: 6,
+    paddingTop: 4,
     borderTopWidth: 1,
-    borderTopColor: COLORS.lightGrey,
-    gap: 8,
+    borderTopColor: SF.cream2,
+    gap: 4,
   },
   feedbackButton: {
-    padding: 6,
-    borderRadius: 16,
-    backgroundColor: COLORS.offWhite,
+    borderRadius: MIN_TOUCH / 2,
+    backgroundColor: 'transparent',
+    minWidth: MIN_TOUCH,
+    minHeight: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   feedbackButtonActive: {
-    backgroundColor: '#E8F5E9',
+    backgroundColor: SF.paper,
   },
   feedbackButtonActiveNegative: {
-    backgroundColor: '#FFEBEE',
+    backgroundColor: SF.paper,
   },
   // Feedback Modal Styles
   feedbackModalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.5)',
+    backgroundColor: 'rgba(46,33,29,0.5)',
     justifyContent: 'center',
     alignItems: 'center',
     padding: 20,
   },
   feedbackModalContent: {
-    backgroundColor: COLORS.white,
+    backgroundColor: SF.paper,
     borderRadius: 20,
     padding: 24,
     width: '100%',
     maxWidth: 400,
-    shadowColor: '#000',
+    shadowColor: SF.cocoa,
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.2,
     shadowRadius: 10,
@@ -2154,16 +2175,19 @@ const styles = StyleSheet.create({
   feedbackModalTitle: {
     fontSize: 18,
     fontWeight: '700',
-    color: COLORS.darkBlueGrey,
+    color: SF.cocoa,
     marginLeft: 10,
     flex: 1,
   },
   feedbackModalClose: {
-    padding: 4,
+    minWidth: MIN_TOUCH,
+    minHeight: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   feedbackModalSubtitle: {
-    fontSize: 14,
-    color: COLORS.grey,
+    fontSize: 16,
+    color: SF.ink2,
     marginBottom: 16,
   },
   feedbackCategoryContainer: {
@@ -2178,34 +2202,35 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderRadius: 20,
-    backgroundColor: COLORS.offWhite,
+    backgroundColor: SF.wash,
     borderWidth: 1,
-    borderColor: COLORS.lightGrey,
+    borderColor: SF.line,
     gap: 6,
+    minHeight: MIN_TOUCH,
   },
   feedbackCategoryButtonActive: {
-    backgroundColor: COLORS.orange,
-    borderColor: COLORS.orange,
+    backgroundColor: SF.awning,
+    borderColor: SF.awning,
   },
   feedbackCategoryText: {
-    fontSize: 13,
-    color: COLORS.grey,
+    fontSize: 15,
+    color: SF.cocoa,
     fontWeight: '500',
   },
   feedbackCategoryTextActive: {
-    color: COLORS.white,
+    color: SF.paper,
   },
   feedbackTextInput: {
-    backgroundColor: COLORS.offWhite,
+    backgroundColor: SF.wash,
     borderRadius: 12,
     padding: 14,
-    fontSize: 14,
-    color: COLORS.darkBlueGrey,
+    fontSize: 16,
+    color: SF.cocoa,
     minHeight: 80,
     textAlignVertical: 'top',
     marginBottom: 16,
     borderWidth: 1,
-    borderColor: COLORS.lightGrey,
+    borderColor: SF.line,
   },
   feedbackModalActions: {
     flexDirection: 'row',
@@ -2215,40 +2240,37 @@ const styles = StyleSheet.create({
     flex: 1,
     paddingVertical: 14,
     borderRadius: 12,
-    backgroundColor: COLORS.offWhite,
+    backgroundColor: SF.wash,
     alignItems: 'center',
+    minHeight: MIN_TOUCH,
+    justifyContent: 'center',
   },
   feedbackCancelButtonText: {
     fontSize: 16,
     fontWeight: '600',
-    color: COLORS.grey,
+    color: SF.cocoa,
   },
   feedbackSubmitButton: {
     flex: 1,
     paddingVertical: 14,
     borderRadius: 12,
-    backgroundColor: COLORS.orange,
+    backgroundColor: SF.awning,
     alignItems: 'center',
+    minHeight: MIN_TOUCH,
+    justifyContent: 'center',
   },
   feedbackSubmitButtonText: {
     fontSize: 16,
     fontWeight: '600',
-    color: COLORS.white,
+    color: SF.paper,
   },
   loadingContainer: {
     flexDirection: 'column',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 20,
-    backgroundColor: COLORS.white,
+    paddingVertical: 16,
     marginHorizontal: 16,
-    borderRadius: 16,
     marginBottom: 16,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 3,
-    elevation: 2,
   },
   loadingDots: {
     flexDirection: 'row',
@@ -2261,8 +2283,8 @@ const styles = StyleSheet.create({
     borderRadius: 5,
   },
   loadingText: {
-    fontSize: 14,
-    color: COLORS.grey,
+    fontSize: 16,
+    color: SF.ink2,
     fontWeight: '500',
   },
   speakingContainer: {
@@ -2271,49 +2293,46 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingVertical: 12,
     paddingHorizontal: 16,
-    backgroundColor: 'rgba(255, 125, 0, 0.1)',
+    backgroundColor: SF.cream,
     marginHorizontal: 16,
     borderRadius: 12,
     marginBottom: 16,
     borderWidth: 1,
-    borderColor: COLORS.orange,
+    borderColor: SF.awning,
+    minHeight: MIN_TOUCH,
   },
   speakingDots: {
     marginRight: 8,
   },
   speakingText: {
-    fontSize: 14,
-    color: COLORS.orange,
+    fontSize: 16,
+    color: SF.awning,
     fontWeight: '500',
+    flexShrink: 1,
   },
   suggestionsContainer: {
-    maxHeight: 56,
-    backgroundColor: COLORS.white,
+    maxHeight: 72,
+    backgroundColor: SF.paper,
     borderTopWidth: 1,
-    borderTopColor: COLORS.lightGrey,
+    borderTopColor: SF.line,
   },
   suggestionsContent: {
     paddingHorizontal: 16,
-    paddingVertical: 10,
+    paddingVertical: 8,
     alignItems: 'center',
   },
   suggestionChip: {
-    backgroundColor: COLORS.white,
+    backgroundColor: SF.cream,
     paddingHorizontal: 14,
     paddingVertical: 8,
-    borderRadius: 20,
+    borderRadius: RADIUS.pill,
     marginRight: 10,
-    borderWidth: 1.5,
-    borderColor: COLORS.orange,
-    shadowColor: COLORS.orange,
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.1,
-    shadowRadius: 2,
-    elevation: 1,
+    minHeight: MIN_TOUCH,
+    justifyContent: 'center',
   },
   suggestionText: {
-    fontSize: 14,
-    color: COLORS.orange,
+    fontSize: 15,
+    color: SF.awning,
     fontWeight: '500',
   },
   inputContainer: {
@@ -2321,23 +2340,24 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
     paddingHorizontal: 12,
     paddingVertical: 12,
-    backgroundColor: COLORS.white,
+    backgroundColor: SF.paper,
     borderTopWidth: 1,
-    borderTopColor: COLORS.lightGrey,
+    borderTopColor: SF.line,
     minHeight: 64,
     zIndex: 100,
   },
   textInput: {
     flex: 1,
-    borderWidth: 1,
-    borderColor: COLORS.lightGrey,
+    borderWidth: 1.5,
+    borderColor: SF.line,
     borderRadius: 24,
     paddingHorizontal: 18,
     paddingVertical: 12,
-    fontSize: 15,
-    maxHeight: 100,
-    backgroundColor: COLORS.offWhite,
-    color: COLORS.darkBlueGrey,
+    ...TYPE.body,
+    maxHeight: 120,
+    backgroundColor: SF.paper,
+    color: SF.cocoa,
+    minHeight: MIN_TOUCH,
   },
   inputActions: {
     flexDirection: 'row',
@@ -2345,51 +2365,51 @@ const styles = StyleSheet.create({
     marginLeft: 8,
   },
   voiceButton: {
-    padding: 10,
-    borderRadius: 22,
-    backgroundColor: COLORS.offWhite,
+    borderRadius: MIN_TOUCH / 2,
+    backgroundColor: SF.cream,
     marginRight: 6,
-    borderWidth: 1,
-    borderColor: COLORS.lightGrey,
+    minWidth: MIN_TOUCH,
+    minHeight: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   voiceConversationButton: {
     padding: 10,
     borderRadius: 22,
-    backgroundColor: COLORS.offWhite,
+    backgroundColor: SF.wash,
     marginRight: 6,
     borderWidth: 1,
-    borderColor: COLORS.orange,
+    borderColor: SF.awning,
   },
   sendButton: {
-    padding: 12,
-    borderRadius: 24,
-    backgroundColor: COLORS.orange,
-    shadowColor: COLORS.orange,
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.3,
-    shadowRadius: 4,
-    elevation: 3,
+    borderRadius: MIN_TOUCH / 2,
+    backgroundColor: SF.awning,
+    minWidth: MIN_TOUCH,
+    minHeight: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   sendButtonDisabled: {
-    backgroundColor: COLORS.lightGrey,
-    shadowOpacity: 0,
-    elevation: 0,
+    backgroundColor: SF.line,
   },
   modalContainer: {
     flex: 1,
-    backgroundColor: COLORS.offWhite,
+    backgroundColor: SF.wash,
   },
   modalHeader: {
     flexDirection: 'row',
     justifyContent: 'flex-end',
     paddingHorizontal: 16,
     paddingVertical: 8,
-    backgroundColor: COLORS.white,
+    backgroundColor: SF.paper,
     borderBottomWidth: 1,
-    borderBottomColor: COLORS.lightGrey,
+    borderBottomColor: SF.line,
   },
   closeButton: {
-    padding: 8,
+    minWidth: MIN_TOUCH,
+    minHeight: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   modalContent: {
     flex: 1,
@@ -2400,9 +2420,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: 16,
     paddingVertical: 10,
-    backgroundColor: '#FFF8F0',
+    backgroundColor: SF.cream,
     borderTopWidth: 1,
-    borderTopColor: COLORS.lightOrange,
+    borderTopColor: SF.cream2,
   },
   imagePreview: {
     width: 64,
@@ -2410,15 +2430,15 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     marginRight: 12,
     borderWidth: 2,
-    borderColor: COLORS.orange,
+    borderColor: SF.awning,
   },
   removeImageButton: {
     position: 'absolute',
     top: 4,
     left: 68,
-    backgroundColor: COLORS.white,
+    backgroundColor: SF.paper,
     borderRadius: 12,
-    shadowColor: '#000',
+    shadowColor: SF.cocoa,
     shadowOffset: { width: 0, height: 1 },
     shadowOpacity: 0.2,
     shadowRadius: 2,
@@ -2427,7 +2447,7 @@ const styles = StyleSheet.create({
   imagePreviewText: {
     flex: 1,
     fontSize: 14,
-    color: COLORS.orange,
+    color: SF.awning,
     fontWeight: '600',
   },
   processingContainer: {
@@ -2435,32 +2455,33 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     paddingVertical: 14,
-    backgroundColor: '#FFF8F0',
+    backgroundColor: SF.cream,
     borderTopWidth: 1,
-    borderTopColor: COLORS.lightOrange,
+    borderTopColor: SF.cream2,
   },
   processingText: {
     marginLeft: 10,
     fontSize: 14,
-    color: COLORS.orange,
+    color: SF.awning,
     fontWeight: '600',
   },
   imagePickerButton: {
-    padding: 10,
-    borderRadius: 22,
-    backgroundColor: COLORS.offWhite,
+    borderRadius: MIN_TOUCH / 2,
+    backgroundColor: SF.cream,
     marginRight: 6,
-    borderWidth: 1,
-    borderColor: COLORS.lightGrey,
+    minWidth: MIN_TOUCH,
+    minHeight: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   // Action sheet styles (Android)
   actionSheetOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    backgroundColor: 'rgba(46,33,29,0.5)',
     justifyContent: 'flex-end',
   },
   actionSheetContainer: {
-    backgroundColor: COLORS.white,
+    backgroundColor: SF.paper,
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     paddingTop: 20,
@@ -2472,7 +2493,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     textAlign: 'center',
     marginBottom: 24,
-    color: COLORS.darkBlueGrey,
+    color: SF.cocoa,
   },
   actionSheetButton: {
     flexDirection: 'row',
@@ -2480,27 +2501,29 @@ const styles = StyleSheet.create({
     paddingVertical: 16,
     paddingHorizontal: 20,
     borderRadius: 14,
-    backgroundColor: COLORS.offWhite,
+    backgroundColor: SF.wash,
     marginBottom: 12,
     borderWidth: 1,
-    borderColor: COLORS.lightGrey,
+    borderColor: SF.line,
+    minHeight: 56,
   },
   actionSheetButtonText: {
     fontSize: 16,
     marginLeft: 16,
-    color: COLORS.darkBlueGrey,
+    color: SF.cocoa,
     fontWeight: '500',
   },
   actionSheetCancelButton: {
-    backgroundColor: COLORS.white,
+    backgroundColor: SF.paper,
     borderWidth: 1.5,
-    borderColor: COLORS.error,
+    borderColor: SF.danger,
     marginTop: 8,
     justifyContent: 'center',
+    minHeight: MIN_TOUCH,
   },
   actionSheetCancelText: {
     fontSize: 16,
-    color: COLORS.error,
+    color: SF.danger,
     textAlign: 'center',
     fontWeight: '600',
   },
@@ -2512,18 +2535,20 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   historyButton: {
-    padding: 6,
-    borderRadius: 18,
-    backgroundColor: 'rgba(255,255,255,0.15)',
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   // Chat History Modal Styles
   historyModalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.5)',
+    backgroundColor: 'rgba(46,33,29,0.5)',
     justifyContent: 'flex-end',
   },
   historyModalContent: {
-    backgroundColor: COLORS.white,
+    backgroundColor: SF.paper,
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     paddingTop: 20,
@@ -2539,26 +2564,30 @@ const styles = StyleSheet.create({
   historyModalTitle: {
     fontSize: 18,
     fontWeight: '700',
-    color: COLORS.darkBlueGrey,
+    color: SF.cocoa,
     marginLeft: 10,
     flex: 1,
   },
   historyModalClose: {
-    padding: 4,
+    minWidth: MIN_TOUCH,
+    minHeight: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   newConversationButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: COLORS.orange,
+    backgroundColor: SF.awning,
     borderRadius: 12,
     paddingVertical: 12,
     paddingHorizontal: 20,
     marginBottom: 16,
     gap: 8,
+    minHeight: MIN_TOUCH,
   },
   newConversationButtonText: {
-    color: COLORS.white,
+    color: SF.paper,
     fontSize: 16,
     fontWeight: '600',
   },
@@ -2572,8 +2601,8 @@ const styles = StyleSheet.create({
   },
   historyLoadingText: {
     marginTop: 12,
-    fontSize: 14,
-    color: COLORS.grey,
+    fontSize: 16,
+    color: SF.ink2,
   },
   historyEmpty: {
     alignItems: 'center',
@@ -2583,12 +2612,12 @@ const styles = StyleSheet.create({
   historyEmptyText: {
     fontSize: 16,
     fontWeight: '600',
-    color: COLORS.grey,
+    color: SF.ink2,
     marginTop: 12,
   },
   historyEmptySubtext: {
     fontSize: 14,
-    color: COLORS.lightGrey,
+    color: SF.ink2,
     marginTop: 4,
   },
   historyItem: {
@@ -2596,13 +2625,14 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 12,
     borderBottomWidth: 1,
-    borderBottomColor: COLORS.lightGrey,
+    borderBottomColor: SF.line,
+    minHeight: 64,
   },
   historyItemIcon: {
     width: 44,
     height: 44,
     borderRadius: 22,
-    backgroundColor: COLORS.offWhite,
+    backgroundColor: SF.wash,
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: 12,
@@ -2611,13 +2641,13 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   historyItemTitle: {
-    fontSize: 15,
+    fontSize: 16,
     fontWeight: '600',
-    color: COLORS.darkBlueGrey,
+    color: SF.cocoa,
   },
   historyItemPreview: {
-    fontSize: 13,
-    color: COLORS.grey,
+    fontSize: 14,
+    color: SF.ink2,
     marginTop: 2,
   },
   historyItemMeta: {
@@ -2627,12 +2657,12 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   historyItemDate: {
-    fontSize: 12,
-    color: COLORS.lightGrey,
+    fontSize: 14,
+    color: SF.ink2,
   },
   historyItemMessageCount: {
-    fontSize: 12,
-    color: COLORS.orange,
+    fontSize: 14,
+    color: SF.awning,
     fontWeight: '500',
   },
 });

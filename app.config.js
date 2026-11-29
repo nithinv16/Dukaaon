@@ -96,12 +96,117 @@ if (migratingSecrets.length > 0) {
   console.warn('\n[app.config] SECURITY WARNING: ' + message + '\n');
 }
 
+// Over-the-air updates.
+//
+// Updates are served from our own infrastructure (S3 + CloudFront + a Lambda that
+// implements the Expo Updates protocol) rather than EAS Update. Two reasons:
+// end-to-end code signing is gated behind EAS's $199/mo Production plan, and this
+// app already has an AWS account for Bedrock/Textract, so the marginal cost is a
+// bucket and a distribution.
+//
+// EXPO_UPDATE_URL is intentionally optional. Until the AWS side is provisioned it
+// is unset, and updates stay disabled so builds keep working exactly as before.
+// Setting it is the single switch that turns OTA on — no code change required.
+//
+// Note this is read by `expo-updates configuration:syncnative`, which writes the
+// values into android/app/src/main/AndroidManifest.xml and res/values/strings.xml.
+// This project builds from a committed android/ directory and does not run
+// `expo prebuild`, so syncnative is how app config reaches the native project.
+const updateUrl = process.env.EXPO_UPDATE_URL;
+const updatesEnabled = !!updateUrl;
+
+if (!updatesEnabled) {
+  console.warn(
+    '\n[app.config] EXPO_UPDATE_URL is not set — over-the-air updates are DISABLED ' +
+      'for this build. Shipping JS changes will require a full store release.\n'
+  );
+}
+
+// Code signing for updates.
+//
+// This is coupled to updatesEnabled on purpose: if OTA is on, signing is
+// mandatory. An unsigned update channel means whoever can write to the S3 bucket
+// or the Lambda can execute arbitrary JavaScript inside every installed app, with
+// no store review in the path. For an app that takes payments that is not an
+// acceptable default, so a missing certificate is a hard build failure rather than
+// a silent downgrade to unsigned.
+//
+// The certificate is public — expo-updates inlines its PEM contents into
+// AndroidManifest.xml, so it ships inside the APK regardless — and is committed.
+// The private key is not: it lives in AWS Secrets Manager and is read only by the
+// manifest Lambda.
+//
+// keyid and alg must match what the server sends in the expo-signature header.
+// 'main' and 'rsa-v1_5-sha256' are what `expo-updates codesigning:configure`
+// defaults to, and what infra/lambda/manifest is configured with.
+const CODE_SIGNING_CERTIFICATE_PATH = './certs/code-signing/certificate.pem';
+
+function resolveCodeSigning() {
+  if (!updatesEnabled) {
+    return null;
+  }
+
+  const fs = require('fs');
+  const path = require('path');
+  const absolute = path.join(__dirname, CODE_SIGNING_CERTIFICATE_PATH);
+
+  if (!fs.existsSync(absolute)) {
+    throw new Error(
+      'Refusing to build with over-the-air updates enabled but no code signing ' +
+        `certificate.\n\n  expected: ${absolute}\n\n` +
+        'Without it, any write access to the update bucket becomes arbitrary code ' +
+        'execution on every installed app.\n\n' +
+        'Generate a keypair with:\n' +
+        '  node node_modules/expo-updates/bin/cli.js codesigning:generate \\\n' +
+        '    --key-output-directory certs/code-signing \\\n' +
+        '    --certificate-output-directory certs/code-signing \\\n' +
+        '    --certificate-validity-duration-years 10 \\\n' +
+        '    --certificate-common-name "Dukaaon"\n\n' +
+        'The certificate is committed; the private key goes to Secrets Manager. ' +
+        'See infra/README.md.'
+    );
+  }
+
+  return {
+    codeSigningCertificate: CODE_SIGNING_CERTIFICATE_PATH,
+    codeSigningMetadata: {
+      keyid: 'main',
+      alg: 'rsa-v1_5-sha256',
+    },
+  };
+}
+
+const codeSigning = resolveCodeSigning();
+
 // Expo configuration
 const expoConfig = {
   name: "dukaaon",
   slug: "dukaaon",
   version: "1.0.0",
-  orientation: "default",
+  updates: {
+    enabled: updatesEnabled,
+    // `url` must be absent rather than undefined when disabled, otherwise the
+    // native sync writes an empty EXPO_UPDATE_URL that the client then tries to
+    // fetch from.
+    ...(updatesEnabled ? { url: updateUrl } : {}),
+    // Check on launch, but never block the splash screen waiting for the network.
+    // A downloaded update is applied on the *next* launch; the app decides when to
+    // prompt-and-reload rather than reloading under the user mid-task.
+    checkAutomatically: 'ON_LOAD',
+    fallbackToCacheTimeout: 0,
+    // Present only when updates are enabled — see resolveCodeSigning above.
+    ...(codeSigning ?? {}),
+  },
+  // Fingerprint policy, not a hand-maintained version string. The fingerprint is a
+  // hash of the native layer (dependencies, native project files, config), so an
+  // update physically cannot be served to a binary whose native code differs.
+  // Given how much native surface this app carries (Firebase, Razorpay, maps,
+  // voice), that guard is what makes OTA safe rather than a way to brick installs.
+  runtimeVersion: {
+    policy: 'fingerprint',
+  },
+  // Portrait only: layouts are built for a phone held upright (header + nav fill a landscape screen).
+  orientation: "portrait",
   icon: "./assets/icon.png",
   userInterfaceStyle: "light",
   scheme: "dukaaon",

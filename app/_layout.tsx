@@ -1,5 +1,8 @@
 // Import global polyfills first
 import '../global-setup';
+// App-wide text size setting (wraps react-native Text). Must load before screens.
+import '../utils/installFontScaling';
+import '../utils/installAlertDefaults';
 
 // Import Hermes fix for property errors
 import '../native-modules/hermes-fix';
@@ -17,10 +20,13 @@ import { LanguageProvider } from '../contexts/LanguageContext';
 
 import { NotificationProvider } from '../providers/NotificationProvider';
 import { useAuthStore } from '../store/auth';
+import { startDistanceAccountSync } from '../store/distanceAccountSync';
+
 import { useSettingsStore } from '../store/settings';
 import { View, ActivityIndicator, Text } from 'react-native';
 import { CartAnimationProvider } from '../contexts/CartAnimationContext';
 import CartAnimationOverlay from '../components/cart/CartAnimationOverlay';
+import { UpdateReadyBanner } from '../components/updates/UpdateReadyBanner';
 import React, { useEffect, useRef, useState } from 'react';
 import { NotificationService } from '../services/notifications/NotificationService';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -35,6 +41,13 @@ import { ProductCacheService } from '../services/products/ProductCacheService';
 import { dynamicCategoryService } from '../services/dynamic/dynamicCategoryService';
 import { translationService } from '../services/translationService';
 import { supabaseConfigError } from '../config/secrets';
+import { loadDisplayFonts } from '../utils/displayFont';
+
+// One distance setting per account, not per phone.
+startDistanceAccountSync();
+
+// Bundled display fonts load in the background; text uses the system font until ready.
+loadDisplayFonts();
 
 Sentry.init({
   dsn: 'https://571c5f83af1d8cbcd0fb71edfd76a1c0@o4509453256622080.ingest.de.sentry.io/4509453272744016',
@@ -228,8 +241,11 @@ export default Sentry.wrap(function RootLayout() {
   if (loading && !session && showLoading) {
     return (
       <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
-        <ActivityIndicator size="large" />
-        <Text style={{ marginTop: 10 }}>Loading app...</Text>
+        <ActivityIndicator size="large" color="#B35400" />
+        {/* Outside LanguageProvider, so read the bundled translation directly. */}
+        <Text style={{ marginTop: 12, fontSize: 17, color: '#555555' }}>
+          {translationService.getCachedTranslationSync('Loading...', useSettingsStore.getState().language as any) ?? 'Loading...'}
+        </Text>
       </View>
     );
   }
@@ -273,6 +289,12 @@ export default Sentry.wrap(function RootLayout() {
                   )}
                 </Stack>
                 <CartAnimationOverlay />
+                {/* Offers a restart once an OTA update has downloaded. Renders
+                    nothing when no update is pending, and hides itself entirely
+                    during checkout/payment so a restart can never interrupt a
+                    transaction. Inside ErrorBoundary so a fault here cannot take
+                    down the app. */}
+                <UpdateReadyBanner />
               </ErrorBoundary>
             </NotificationProvider>
           </ThemeProvider>

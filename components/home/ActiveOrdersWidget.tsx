@@ -1,30 +1,37 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, StyleSheet, Animated, Pressable, PanResponder } from 'react-native';
+import { View, StyleSheet, Animated, Pressable, PanResponder, Easing } from 'react-native';
 import { Text, IconButton } from 'react-native-paper';
 import { useRouter } from 'expo-router';
 import { supabase } from '../../services/supabase/supabase';
 import { useAuthStore } from '../../store/auth';
-import { LinearGradient } from 'expo-linear-gradient';
+import { useLanguage } from '../../contexts/LanguageContext';
+import { orderStatusLabel } from '../../constants/orderStatus';
+import { translateNow } from '../../utils/userFacingError';
+import { MOTION, RADIUS, SF, SHADOW } from '../../constants/shopfront';
+import { isReducedMotion } from '../../hooks/useReducedMotion';
+import { DisplayText } from '../shopfront/DisplayText';
+import { formatOrderDate, formatRupees, orderPayableTotal } from '../orders/orderFormat';
 
-const CARD_WIDTH = 150;
+const CARD_WIDTH = 240;
 
 interface Order {
     id: string;
     order_number: string;
     status: string;
     total_amount: number;
+    delivery_fee?: number | null;
     created_at: string;
     payment_status?: string;
     payment_method?: string;
 }
 
-const ACTIVE_STATUSES = ['pending', 'confirmed', 'accepted', 'processing', 'picked_up', 'in_transit', 'out_for_delivery', 'shipped'];
+const ACTIVE_STATUSES = ['pending', 'placed', 'confirmed', 'ready', 'accepted', 'processing', 'picked_up', 'in_transit', 'out_for_delivery', 'shipped'];
 
 const VerticalTrackingStep = React.memo(({ status, label, currentStatus, isLast, icon }: { status: string, label: string, currentStatus: string, isLast: boolean, icon: string }) => {
     const steps = ['placed', 'confirmed', 'picked_up', 'in_transit', 'delivered'];
     const getStepIndex = (s: string) => {
         const st = s?.toLowerCase()?.trim();
-        if (['pending', 'draft'].includes(st)) return 0;
+        if (['pending', 'placed', 'draft'].includes(st)) return 0;
         if (['confirmed', 'accepted', 'preparing', 'ready'].includes(st)) return 1;
         if (['processing', 'picked_up'].includes(st)) return 2;
         if (['shipped', 'in_transit', 'out_for_delivery', 'intransit'].includes(st)) return 3;
@@ -38,42 +45,42 @@ const VerticalTrackingStep = React.memo(({ status, label, currentStatus, isLast,
     const isCurrent = stepIndex === currentIdx;
 
     return (
-        <View style={{ flexDirection: 'row', minHeight: 24 }}>
-            <View style={{ alignItems: 'center', width: 20, marginRight: 6 }}>
+        <View style={{ flexDirection: 'row', minHeight: 30 }}>
+            <View style={{ alignItems: 'center', width: 22, marginRight: 8 }}>
                 <View style={{
-                    width: 16,
-                    height: 16,
-                    borderRadius: 8,
-                    backgroundColor: isActive ? '#FF7D00' : '#F0F0F0',
+                    width: 20,
+                    height: 20,
+                    borderRadius: 10,
+                    backgroundColor: isActive ? SF.awning : SF.line,
                     justifyContent: 'center',
                     alignItems: 'center',
                     zIndex: 2,
                     borderWidth: isCurrent ? 1 : 0,
-                    borderColor: '#FF7D00',
+                    borderColor: SF.awning,
                 }}>
                     {isActive ? (
-                        <IconButton icon={icon} size={10} iconColor="#FFF" style={{ margin: 0 }} />
+                        <IconButton icon={icon} size={12} iconColor={SF.paper} style={{ margin: 0 }} />
                     ) : (
-                        <View style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: '#DDD' }} />
+                        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: SF.ink2 }} />
                     )}
                 </View>
                 {!isLast && (
                     <View style={{
                         position: 'absolute',
-                        top: 16,
+                        top: 20,
                         bottom: -2,
                         width: 2,
-                        backgroundColor: stepIndex < currentIdx ? '#FF7D00' : '#F0F0F0',
+                        backgroundColor: stepIndex < currentIdx ? SF.awning : SF.line,
                         zIndex: 1,
                     }} />
                 )}
             </View>
             <View style={{ flex: 1, justifyContent: 'center', marginBottom: isLast ? 0 : 6 }}>
                 <Text style={{
-                    fontSize: 10,
-                    fontWeight: isActive ? '700' : '400',
-                    color: isActive ? '#333' : '#AAA',
-                }} numberOfLines={1}>
+                    fontSize: 14,
+                    fontWeight: isCurrent ? '700' : '400',
+                    color: isActive ? SF.cocoa : SF.ink2,
+                }}>
                     {label}
                 </Text>
             </View>
@@ -81,21 +88,24 @@ const VerticalTrackingStep = React.memo(({ status, label, currentStatus, isLast,
     );
 });
 
+// Step labels come from the shared status labels (bundled translations).
+const stepLabel = (status: string) => translateNow(orderStatusLabel(status));
+
 const CardContent = React.memo(({ order, formatTime }: { order: Order, formatTime: (s?: string) => string }) => (
     <>
         <View style={styles.cardHeader}>
-            <View>
+            <View style={{ flex: 1, marginRight: 8 }}>
                 <Text style={styles.orderNumber}>#{order.order_number?.slice(-6)}</Text>
                 <Text style={styles.orderTime}>{formatTime(order.created_at)}</Text>
             </View>
-            <Text style={styles.orderAmount}>₹{order.total_amount?.toFixed(0)}</Text>
+            <DisplayText style={styles.orderAmount}>{formatRupees(orderPayableTotal(order))}</DisplayText>
         </View>
         <View style={styles.trackingContainer}>
-            <VerticalTrackingStep status="placed" label="Placed" currentStatus={order.status} isLast={false} icon="clipboard-text-outline" />
-            <VerticalTrackingStep status="confirmed" label="Confirm" currentStatus={order.status} isLast={false} icon="check" />
-            <VerticalTrackingStep status="picked_up" label="Picked" currentStatus={order.status} isLast={false} icon="package-variant" />
-            <VerticalTrackingStep status="in_transit" label="Transit" currentStatus={order.status} isLast={false} icon="truck-delivery" />
-            <VerticalTrackingStep status="delivered" label="Done" currentStatus={order.status} isLast={true} icon="home" />
+            <VerticalTrackingStep status="placed" label={stepLabel('placed')} currentStatus={order.status} isLast={false} icon="clipboard-text-outline" />
+            <VerticalTrackingStep status="confirmed" label={stepLabel('confirmed')} currentStatus={order.status} isLast={false} icon="check" />
+            <VerticalTrackingStep status="picked_up" label={stepLabel('picked_up')} currentStatus={order.status} isLast={false} icon="package-variant" />
+            <VerticalTrackingStep status="in_transit" label={stepLabel('in_transit')} currentStatus={order.status} isLast={false} icon="truck-delivery" />
+            <VerticalTrackingStep status="delivered" label={stepLabel('delivered')} currentStatus={order.status} isLast={true} icon="home" />
         </View>
     </>
 ));
@@ -103,6 +113,7 @@ const CardContent = React.memo(({ order, formatTime }: { order: Order, formatTim
 export const ActiveOrdersWidget = () => {
     const router = useRouter();
     const user = useAuthStore((state) => state.user);
+    const { currentLanguage } = useLanguage();
     const [activeOrders, setActiveOrders] = useState<Order[]>([]);
     const [expanded, setExpanded] = useState(false);
     const [currentIndex, setCurrentIndex] = useState(0);
@@ -120,6 +131,7 @@ export const ActiveOrdersWidget = () => {
     currentIndexRef.current = currentIndex;
 
     useEffect(() => {
+        if (!user?.id) return;
         fetchActiveOrders();
         const subscription = supabase
             .channel('active_orders_widget')
@@ -137,7 +149,7 @@ export const ActiveOrdersWidget = () => {
         try {
             const { data, error } = await supabase
                 .from('orders')
-                .select('id, order_number, status, total_amount, created_at, payment_status, payment_method')
+                .select('id, order_number, status, total_amount, delivery_fee, created_at, payment_status, payment_method')
                 .eq('user_id', user.id)
                 .in('status', ACTIVE_STATUSES)
                 .order('created_at', { ascending: false });
@@ -183,19 +195,19 @@ export const ActiveOrdersWidget = () => {
         }
     };
 
+    // Decelerating, never bouncing (DESIGN.md "Motion"); exits run faster.
     const toggleExpand = () => {
         if (!expanded) {
             setExpanded(true);
-            Animated.spring(animation, { toValue: 1, useNativeDriver: true }).start();
+            Animated.timing(animation, { toValue: 1, duration: MOTION.enter, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
         } else {
-            Animated.spring(animation, { toValue: 0, useNativeDriver: true }).start(() => setExpanded(false));
+            Animated.timing(animation, { toValue: 0, duration: MOTION.enter * MOTION.exitFactor, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start(() => setExpanded(false));
         }
     };
 
     const formatTime = (isoString?: string) => {
         if (!isoString) return '';
-        const date = new Date(isoString);
-        return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        return formatOrderDate(isoString, currentLanguage, { hour: '2-digit', minute: '2-digit' });
     };
 
     const panResponder = useRef(
@@ -222,6 +234,14 @@ export const ActiveOrdersWidget = () => {
                         setExpanded(false);
                         router.push(`/(main)/orders/${order.id}`);
                     }
+                    pan.setValue(0);
+                    return;
+                }
+
+                // Reduce Motion: change the order without the page flip.
+                if (isReducedMotion() && Math.abs(gesture.dx) > swipeThreshold) {
+                    if (gesture.dx < 0 && idx < orders.length - 1) setCurrentIndex(prev => prev + 1);
+                    else if (gesture.dx > 0 && idx > 0) setCurrentIndex(prev => prev - 1);
                     pan.setValue(0);
                     return;
                 }
@@ -268,10 +288,11 @@ export const ActiveOrdersWidget = () => {
                 }
                 // Reset if not enough swipe
                 else {
-                    Animated.spring(pan, {
+                    Animated.timing(pan, {
                         toValue: 0,
+                        duration: MOTION.state,
+                        easing: Easing.out(Easing.cubic),
                         useNativeDriver: true,
-                        friction: 8,
                     }).start();
                 }
             },
@@ -280,7 +301,7 @@ export const ActiveOrdersWidget = () => {
 
     if (activeOrders.length === 0) return null;
 
-    const scale = animation.interpolate({ inputRange: [0, 1], outputRange: [0.5, 1] });
+    const scale = animation.interpolate({ inputRange: [0, 1], outputRange: [isReducedMotion() ? 1 : 0.9, 1] });
     const opacity = animation.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, 0, 1] });
 
     // Book page flip rotation
@@ -320,7 +341,7 @@ export const ActiveOrdersWidget = () => {
                                 <Text style={styles.pageText}>{currentIndex + 1}/{activeOrders.length}</Text>
                             </View>
                         )}
-                        <CardContent order={currentOrder} formatTime={formatTime} />
+                        <CardContent key={currentLanguage} order={currentOrder} formatTime={formatTime} />
                     </Animated.View>
                 </View>
             </Animated.View>
@@ -329,20 +350,15 @@ export const ActiveOrdersWidget = () => {
             {expanded && <View style={styles.connector} />}
 
             {/* FAB Button */}
-            <Pressable onPress={() => toggleExpand()} style={styles.fabContainer}>
-                <LinearGradient
-                    colors={['#FF7D00', '#FF5722']}
-                    style={styles.fab}
-                    start={{ x: 0, y: 0 }}
-                    end={{ x: 1, y: 1 }}
-                >
+            <Pressable onPress={() => toggleExpand()} style={styles.fabContainer} android_ripple={{ color: SF.cream2, borderless: true }} accessibilityRole="button">
+                <View style={styles.fab}>
                     <View style={styles.badge}>
                         <Text style={styles.badgeText}>{activeOrders.length}</Text>
                     </View>
-                    <Animated.View style={{ transform: [{ rotate: animation.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '180deg'] }) }] }}>
-                        <IconButton icon={expanded ? "chevron-down" : "package-variant-closed"} iconColor="#fff" size={24} />
+                    <Animated.View style={{ transform: [{ rotate: animation.interpolate({ inputRange: [0, 1], outputRange: ['0deg', isReducedMotion() ? '0deg' : '180deg'] }) }] }}>
+                        <IconButton icon={expanded ? "chevron-down" : "package-variant-closed"} iconColor={SF.paper} size={24} />
                     </Animated.View>
-                </LinearGradient>
+                </View>
             </Pressable>
         </View >
     );
@@ -374,21 +390,17 @@ const styles = StyleSheet.create({
     connector: {
         height: 12,
         width: 2,
-        backgroundColor: '#FF7D00',
+        backgroundColor: SF.awning,
         alignSelf: 'center',
     },
     card: {
-        backgroundColor: 'white',
-        borderRadius: 12,
-        padding: 10,
+        backgroundColor: SF.paper,
+        borderRadius: RADIUS.lg,
+        padding: 14,
         width: '100%',
-        elevation: 6,
-        shadowColor: '#000',
-        shadowOffset: { width: 0, height: 3 },
-        shadowOpacity: 0.15,
-        shadowRadius: 6,
+        ...SHADOW.raised,
         borderWidth: 1,
-        borderColor: '#FF7D0020',
+        borderColor: SF.line,
         minHeight: 160,
     },
     cardHeader: {
@@ -397,23 +409,23 @@ const styles = StyleSheet.create({
         alignItems: 'flex-start',
         marginBottom: 8,
         borderBottomWidth: 1,
-        borderBottomColor: '#F5F5F5',
+        borderBottomColor: SF.line,
         paddingBottom: 6,
     },
     orderNumber: {
-        fontSize: 12,
+        fontSize: 16,
         fontWeight: 'bold',
-        color: '#333',
+        color: SF.cocoa,
     },
     orderTime: {
-        fontSize: 9,
-        color: '#999',
-        marginTop: 1,
+        fontSize: 14,
+        color: SF.ink2,
+        marginTop: 2,
     },
     orderAmount: {
-        fontSize: 12,
-        fontWeight: 'bold',
-        color: '#FF7D00',
+        fontSize: 18,
+        lineHeight: 22,
+        color: SF.cocoa,
     },
     trackingContainer: {
         paddingLeft: 2,
@@ -422,19 +434,19 @@ const styles = StyleSheet.create({
         position: 'absolute',
         top: -8,
         right: -8,
-        backgroundColor: '#333',
-        borderRadius: 8,
-        paddingHorizontal: 6,
-        paddingVertical: 2,
+        backgroundColor: SF.cocoa,
+        borderRadius: 10,
+        paddingHorizontal: 8,
+        paddingVertical: 3,
         zIndex: 10,
     },
     pageText: {
-        color: 'white',
-        fontSize: 8,
+        color: SF.onCocoa,
+        fontSize: 13,
         fontWeight: 'bold',
     },
     fabContainer: {
-        shadowColor: "#FF7D00",
+        shadowColor: SF.cocoa,
         shadowOffset: { width: 0, height: 4 },
         shadowOpacity: 0.3,
         shadowRadius: 8,
@@ -446,6 +458,7 @@ const styles = StyleSheet.create({
         width: 56,
         height: 56,
         borderRadius: 28,
+        backgroundColor: SF.awning,
         justifyContent: 'center',
         alignItems: 'center',
     },
@@ -453,19 +466,19 @@ const styles = StyleSheet.create({
         position: 'absolute',
         top: -4,
         right: -4,
-        backgroundColor: '#D32F2F',
-        borderRadius: 10,
-        minWidth: 20,
-        height: 20,
+        backgroundColor: SF.cocoa,
+        borderRadius: 12,
+        minWidth: 24,
+        minHeight: 24,
         justifyContent: 'center',
         alignItems: 'center',
         borderWidth: 2,
-        borderColor: '#fff',
+        borderColor: SF.paper,
         zIndex: 2,
     },
     badgeText: {
-        color: '#fff',
-        fontSize: 10,
+        color: SF.onCocoa,
+        fontSize: 13,
         fontWeight: 'bold',
         paddingHorizontal: 4,
     },

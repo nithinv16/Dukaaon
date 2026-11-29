@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { View, StyleSheet, ScrollView, TouchableOpacity, Keyboard, Alert } from 'react-native';
 import { TextInput, Text, Card, ActivityIndicator } from 'react-native-paper';
 import { debounce } from 'lodash';
+import { translateNow, userFacingError } from '../../utils/userFacingError';
 
 interface PlaceResult {
   place_id: string;
@@ -183,15 +184,15 @@ export const GooglePlacesAutocomplete: React.FC<GooglePlacesAutocompleteProps> =
           Keyboard.dismiss();
         } else {
           console.error('Invalid geometry data from Places API:', geometry);
-          Alert.alert('Error', 'Could not get location coordinates for this place');
+          Alert.alert('', translateNow('Could not find this place on the map. Please try another address.'));
         }
       } else {
         console.error('Places API error:', data.status, data.error_message);
-        Alert.alert('Error', 'Could not get place details');
+        Alert.alert('', translateNow('Could not find this place on the map. Please try another address.'));
       }
     } catch (error) {
       console.error('Error fetching place details:', error);
-      Alert.alert('Error', 'Network error while fetching place details');
+      Alert.alert('', userFacingError(error, 'Could not find this place on the map. Please try another address.'));
     } finally {
       setLoading(false);
     }

@@ -6,6 +6,7 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { WHOLESALER_COLORS } from '../../../constants/colors';
 import { useLanguage } from '../../../contexts/LanguageContext';
 import { translationService } from '../../../services/translationService';
+import { SUPPORT_EMAIL } from '../../../constants/support';
 
 interface FAQItem {
   question: string;
@@ -36,7 +37,7 @@ export default function WholesalerHelp() {
     frequentlyAskedQuestions: 'Frequently Asked Questions',
     needMoreHelp: 'Need More Help?',
     getInTouch: 'Get in touch with our support team',
-    supportEmail: 'support@dukaaon.com',
+    supportEmail: SUPPORT_EMAIL,
     supportPhone: '+91 80896 68552'
   });
 
@@ -148,7 +149,7 @@ export default function WholesalerHelp() {
   };
 
   const contactSupport = () => {
-    Linking.openURL('mailto:support@dukaaon.com?subject=Wholesaler%20Support%20Request');
+    Linking.openURL(`mailto:${SUPPORT_EMAIL}?subject=Wholesaler%20Support%20Request`);
   };
 
   const openWhatsapp = () => {

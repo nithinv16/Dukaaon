@@ -504,7 +504,23 @@ export class MasterOrderService {
     deliveryFee: number,
     paymentMethod?: string,
     deliveryInstructions?: string
-  ): Promise<{ success: boolean; masterOrderId?: string; error?: string }> {
+  ): Promise<{
+    success: boolean;
+    masterOrderId?: string;
+    /** Master order number. */
+    orderNumber?: string;
+    /** One row per seller: what the buyer and each seller see. */
+    orders?: { id: string; order_number: string; seller_id: string }[];
+    error?: string;
+  }> {
+    // Once the order rows exist, the buyer must be told it worked: a failure
+    // in a later, best-effort step (notifications, delivery batch) must never
+    // make them retry and order twice.
+    let placed: {
+      masterOrderId: string;
+      orderNumber: string;
+      orders?: { id: string; order_number: string; seller_id: string }[];
+    } | null = null;
     try {
       // 1. Create master order
       const masterOrderResponse = await this.createMasterOrder({
@@ -533,6 +549,7 @@ export class MasterOrderService {
       if (!ordersResponse.success) {
         return { success: false, error: ordersResponse.error };
       }
+      placed = { masterOrderId, orderNumber, orders: ordersResponse.orders };
 
       // 3. Fetch retailer and seller details for notifications
       console.log('[MasterOrder] Step 3: Fetching data for notifications');
@@ -602,7 +619,45 @@ export class MasterOrderService {
       // Create seller map for O(1) lookups (used in notifications and pickup locations)
       const sellerMap = new Map(transformedSellers.map(s => [s.id, s]));
 
-      if (retailerData && transformedSellers.length > 0) {
+      // Only notify sellers now if payment is guaranteed at creation time.
+      //
+      // For pay-on-delivery there is nothing left to verify, so the seller should
+      // start preparing immediately. For online payments the order row is created
+      // BEFORE the Razorpay sheet opens (see app/(main)/checkout/index.tsx), so
+      // notifying here would tell the seller about an order that may never be
+      // paid for — and if the buyer abandons the sheet, cleanup_pending_orders()
+      // deletes the row 15 minutes later, leaving the seller with a WhatsApp
+      // message for an order that no longer exists.
+      //
+      // Online orders are notified from the payment-success path instead, once
+      // verify-razorpay-payment has confirmed payment_status = 'paid'.
+      const payOnDelivery = ['cod', 'cash'].includes(
+        (paymentMethod || 'cod').toLowerCase()
+      );
+
+      if (!payOnDelivery) {
+        console.log(
+          '[MasterOrder] Online payment — deferring seller notifications until payment is verified'
+        );
+      } else if (retailerData && transformedSellers.length > 0) {
+        // In-app notice for each seller first: it does not depend on WhatsApp.
+        try {
+          const notices = (ordersResponse.orders || [])
+            .filter((o: any) => o?.seller_id && o?.id)
+            .map((o: any) => ({
+              seller_id: o.seller_id,
+              type: 'new_order',
+              order_id: o.id,
+              message: `New order received: ${o.order_number || orderNumber}`,
+              status: 'unread',
+            }));
+          if (notices.length > 0) {
+            const { error: noticeError } = await supabase.from('seller_notifications').insert(notices);
+            if (noticeError) console.warn('[MasterOrder] Seller in-app notices failed:', noticeError.message);
+          }
+        } catch (noticeError) {
+          console.warn('[MasterOrder] Seller in-app notices failed:', noticeError);
+        }
         // One request for the whole order. The notify-order-whatsapp edge function
         // resolves each seller's phone number and builds the message body from the
         // database, so the client no longer chooses recipients or content — and no
@@ -679,7 +734,12 @@ export class MasterOrderService {
         };
       });
 
-      // 6. Create delivery batch
+      // 6. Create delivery batch — only for pay-later orders. For online payment
+      // the database creates it once the payment is settled
+      // (trg_master_paid_create_batch), so abandoned payments leave no job.
+      if (!payOnDelivery) {
+        return { success: true, masterOrderId, orderNumber, orders: ordersResponse.orders };
+      }
       const deliveryBatchResponse = await this.createDeliveryBatch({
         master_order_id: masterOrderId,
         pickup_locations: pickupLocations,
@@ -688,13 +748,38 @@ export class MasterOrderService {
         delivery_fee: deliveryFee
       });
 
+      // The orders exist and the sellers have been told by now. Reporting
+      // failure here made the buyer retry and place the whole order twice, so a
+      // missing delivery batch is logged and reported, not fatal. Operations can
+      // create the batch from the master order later.
       if (!deliveryBatchResponse.success) {
-        return { success: false, error: deliveryBatchResponse.error };
+        console.error(
+          '[MasterOrder] Delivery batch could not be created (order kept):',
+          masterOrderId,
+          deliveryBatchResponse.error
+        );
+        try {
+          const Sentry = require('@sentry/react-native');
+          Sentry?.captureMessage?.('Delivery batch creation failed after order placement', {
+            level: 'error',
+            extra: { masterOrderId, error: deliveryBatchResponse.error },
+          });
+        } catch {
+          // Sentry unavailable: the console error above is the record.
+        }
       }
 
-      return { success: true, masterOrderId };
+      return {
+        success: true,
+        masterOrderId,
+        orderNumber,
+        orders: ordersResponse.orders,
+      };
     } catch (error) {
       console.error('Error in placeCompleteOrder:', error);
+      if (placed) {
+        return { success: true, ...placed };
+      }
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error'

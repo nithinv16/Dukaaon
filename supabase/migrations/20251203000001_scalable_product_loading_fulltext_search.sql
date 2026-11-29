@@ -19,7 +19,7 @@ ON products USING gin(search_vector);
 
 -- Function to update search vector on insert/update
 CREATE OR REPLACE FUNCTION products_search_vector_update() 
-RETURNS trigger AS $
+RETURNS trigger AS $$
 BEGIN
   NEW.search_vector := to_tsvector('english', 
     coalesce(NEW.name, '') || ' ' || 
@@ -30,7 +30,7 @@ BEGIN
   );
   RETURN NEW;
 END;
-$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql;
 
 -- Drop existing trigger if exists
 DROP TRIGGER IF EXISTS products_search_vector_trigger ON products;
@@ -61,7 +61,7 @@ WHERE search_vector IS NULL;
 COMMENT ON COLUMN public.products.search_vector IS 'Full-text search vector for fast product search using GIN index';
 
 -- Log the migration completion
-DO $
+DO $$
 BEGIN
     RAISE NOTICE 'Added full-text search column and trigger to products table';
-END $;
+END $$;

@@ -1,45 +1,58 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { View, StyleSheet, TouchableOpacity, Alert } from 'react-native';
-import { Text, Button, Searchbar, ActivityIndicator } from 'react-native-paper';
-import { Stack, useRouter } from 'expo-router';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import { View, Text, StyleSheet, Pressable, Alert, ScrollView, ActivityIndicator } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { useNavigation } from '@react-navigation/native';
+import { useRouter } from 'expo-router';
 import { useSettingsStore } from '../../../store/settings';
 import { useLanguage } from '../../../contexts/LanguageContext';
-import { translationService } from '../../../services/translationService';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
+import { classifyError, translateNow, withTimeout } from '../../../utils/userFacingError';
+import { SF, SPACE, TYPE } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import { tapHaptic } from '../../../utils/haptics';
+import { AwningRadio, NAV_CLEARANCE, ROW_RIPPLE, RowDivider, TaskHeader } from '../../../components/settings/AccountUI';
+import { ScaledTextInput } from '../../../components/common/ScaledTextInput';
 
+// Native name shown large; the English name below it for helpers who read English.
 const LANGUAGES = [
-  { code: 'en', name: 'English' },
-  { code: 'ml', name: 'മലയാളം (Malayalam)' },
-  { code: 'hi', name: 'हिंदी (Hindi)' },
-  { code: 'ta', name: 'தமிழ் (Tamil)' },
-  { code: 'te', name: 'తెలుగు (Telugu)' },
-  { code: 'kn', name: 'ಕನ್ನಡ (Kannada)' },
-  { code: 'mr', name: 'मराठी (Marathi)' },
-  { code: 'bn', name: 'বাংলা (Bengali)' },
+  { code: 'en', native: 'English', english: 'English', name: 'English' },
+  { code: 'ml', native: 'മലയാളം', english: 'Malayalam', name: 'മലയാളം (Malayalam)' },
+  { code: 'hi', native: 'हिंदी', english: 'Hindi', name: 'हिंदी (Hindi)' },
+  { code: 'ta', native: 'தமிழ்', english: 'Tamil', name: 'தமிழ் (Tamil)' },
+  { code: 'te', native: 'తెలుగు', english: 'Telugu', name: 'తెలుగు (Telugu)' },
+  { code: 'kn', native: 'ಕನ್ನಡ', english: 'Kannada', name: 'ಕನ್ನಡ (Kannada)' },
+  { code: 'mr', native: 'मराठी', english: 'Marathi', name: 'मराठी (Marathi)' },
+  { code: 'bn', native: 'বাংলা', english: 'Bengali', name: 'বাংলা (Bengali)' },
 ];
 
 // Original English text (never changes) - defined outside component to prevent recreation
 const ORIGINAL_TEXTS = {
-  title: 'Language Settings',
+  title: 'Language',
+  heading: 'Choose your language',
+  hint: 'The app changes to the new language right away.',
   searchPlaceholder: 'Search languages...',
-  languageChanged: 'Language changed successfully!',
-  error: 'Error changing language',
-  loading: 'Changing language...'
+  error: 'Could not change the language. Please try again.',
+  loading: 'Changing language...',
+  goBack: 'Go back',
 };
 
 export default function LanguageSettings() {
-  const router = useRouter();
   const { setLanguage } = useSettingsStore();
-  const { currentLanguage, changeLanguage, isLoading } = useLanguage();
+  const { currentLanguage, changeLanguage } = useLanguage();
   const [searchQuery, setSearchQuery] = useState('');
   const [isChangingLanguage, setIsChangingLanguage] = useState(false);
+  const { t: translations } = useInstantTranslation(ORIGINAL_TEXTS);
+  const navigation = useNavigation();
+  const router = useRouter();
+
+  // The screen draws its own white task header (title follows the selected
+  // language), so the navigator's header stays hidden.
+  useLayoutEffect(() => {
+    navigation.setOptions({ title: translations.title, headerShown: false });
+  }, [navigation, translations.title]);
 
   // Track if component is mounted to prevent state updates after unmount
   const isMountedRef = useRef(true);
-  // Track current language change request to cancel stale requests
-  const languageChangeIdRef = useRef(0);
-
-  // Dynamic translations state
-  const [translations, setTranslations] = useState(ORIGINAL_TEXTS);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -49,81 +62,23 @@ export default function LanguageSettings() {
     };
   }, []);
 
-  // Load translations when language changes - with proper cancellation
-  useEffect(() => {
-    // Skip translation loading during language change to prevent race conditions
-    if (isChangingLanguage) {
-      return;
-    }
-
-    const currentRequestId = ++languageChangeIdRef.current;
-
-    const loadTranslations = async () => {
-      console.log('Loading settings translations for language:', currentLanguage);
-
-      if (currentLanguage === 'en') {
-        if (isMountedRef.current && currentRequestId === languageChangeIdRef.current) {
-          setTranslations(ORIGINAL_TEXTS);
-        }
-        return;
-      }
-
-      try {
-        // Add a timeout to prevent indefinite waits
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Translation timeout')), 10000)
-        );
-
-        const translationPromise = (async () => {
-          const translationPromises = Object.entries(ORIGINAL_TEXTS).map(async ([key, value]) => {
-            const translated = await translationService.translateText(value, currentLanguage);
-            return [key, translated.translatedText];
-          });
-          return Promise.all(translationPromises);
-        })();
-
-        const translatedEntries = await Promise.race([translationPromise, timeoutPromise]) as [string, string][];
-
-        // Only update state if this is still the current request and component is mounted
-        if (isMountedRef.current && currentRequestId === languageChangeIdRef.current) {
-          const newTranslations = Object.fromEntries(translatedEntries) as typeof ORIGINAL_TEXTS;
-          console.log('All settings translations loaded:', newTranslations);
-          setTranslations(newTranslations);
-        }
-      } catch (error) {
-        console.error('Language settings translation error:', error);
-        // Fallback to original text on error
-        if (isMountedRef.current && currentRequestId === languageChangeIdRef.current) {
-          setTranslations(ORIGINAL_TEXTS);
-        }
-      }
-    };
-
-    loadTranslations();
-  }, [currentLanguage, isChangingLanguage]);
-
+  // changeLanguage (contexts/LanguageContext) switches the UI language
+  // immediately and then saves it in the background, so no "changed" alert is
+  // needed: the screen itself re-renders in the new language.
   const handleLanguageChange = useCallback(async (selectedLanguage: string) => {
     if (selectedLanguage === currentLanguage) return;
 
     setIsChangingLanguage(true);
-    // Increment request ID to cancel any in-flight translation requests
-    languageChangeIdRef.current++;
 
     try {
-      // Change language using context (don't clear cache before - let new translations use cache if available)
-      await changeLanguage(selectedLanguage as any);
-
-      // Update settings store
+      // The save step also updates the profile online; don't let a slow
+      // network keep the buttons disabled. The language has already switched.
+      await withTimeout(changeLanguage(selectedLanguage as any), 8000);
       setLanguage(selectedLanguage as any);
-
-      if (isMountedRef.current) {
-        // Show success alert
-        Alert.alert(ORIGINAL_TEXTS.languageChanged);
-      }
     } catch (error) {
       console.error('Error changing language:', error);
-      if (isMountedRef.current) {
-        Alert.alert(ORIGINAL_TEXTS.error);
+      if (isMountedRef.current && classifyError(error) === 'other') {
+        Alert.alert('', translateNow(ORIGINAL_TEXTS.error));
       }
     } finally {
       if (isMountedRef.current) {
@@ -138,113 +93,148 @@ export default function LanguageSettings() {
   );
 
   return (
-    <>
-      <Stack.Screen
-        options={{
-          title: 'Language Settings',
-          headerShown: true,
-          headerBackTitleVisible: false,
-        }}
-      />
-      <View style={styles.container}>
-      <Text variant="headlineSmall" style={styles.title}>
-        {translations.title}
-      </Text>
+    <View style={styles.container}>
+      <TaskHeader title={translations.title} onBack={() => router.back()} backLabel={translations.goBack} />
 
-      <Searchbar
-        placeholder={translations.searchPlaceholder}
-        onChangeText={setSearchQuery}
-        value={searchQuery}
-        style={styles.searchbar}
-        iconColor="#FF7D00"
-        editable={!isChangingLanguage}
-      />
+      <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+        <View style={styles.intro}>
+          <DisplayText style={styles.title}>{translations.heading}</DisplayText>
+          <Text style={styles.hint}>{translations.hint}</Text>
 
-      <View style={styles.languages}>
-        {filteredLanguages.map((lang) => (
-          <TouchableOpacity
-            key={lang.code}
-            style={[
-              styles.languageButton,
-              currentLanguage === lang.code && styles.activeLanguage
-            ]}
-            onPress={() => handleLanguageChange(lang.code)}
-            disabled={isChangingLanguage}
-          >
-            <Text variant="titleMedium" style={styles.languageText}>
-              {lang.name}
-            </Text>
-            {currentLanguage === lang.code && (
-              <Text style={styles.activeIndicator}>✓</Text>
-            )}
-          </TouchableOpacity>
-        ))}
-      </View>
-
-      {isChangingLanguage && (
-        <View style={styles.loadingContainer}>
-          <ActivityIndicator size="large" color="#FF7D00" />
-          <Text style={styles.loadingText}>{translations.loading}</Text>
+          <View style={styles.search}>
+            <MaterialCommunityIcons name="magnify" size={22} color={SF.ink2} style={styles.searchIcon} />
+            <ScaledTextInput
+              placeholder={translations.searchPlaceholder}
+              onChangeText={setSearchQuery}
+              value={searchQuery}
+              style={styles.searchInput}
+              placeholderTextColor={SF.ink2}
+              selectionColor={SF.awning}
+              editable={!isChangingLanguage}
+              accessibilityLabel={translations.searchPlaceholder}
+            />
+          </View>
         </View>
-      )}
+
+        {isChangingLanguage && (
+          <View style={styles.loadingContainer} accessibilityLiveRegion="polite">
+            <ActivityIndicator size="small" color={SF.awning} />
+            <Text style={styles.loadingText}>{translations.loading}</Text>
+          </View>
+        )}
+
+        <View accessibilityRole="radiogroup">
+          {filteredLanguages.map((lang, index) => {
+            const selected = currentLanguage === lang.code;
+            return (
+              <View key={lang.code}>
+                <Pressable
+                  style={[styles.languageRow, selected && styles.activeLanguage]}
+                  android_ripple={ROW_RIPPLE}
+                  onPress={() => {
+                    tapHaptic();
+                    handleLanguageChange(lang.code);
+                  }}
+                  disabled={isChangingLanguage}
+                  accessibilityRole="radio"
+                  accessibilityLabel={lang.name}
+                  accessibilityState={{ selected, checked: selected, disabled: isChangingLanguage }}
+                >
+                  <View style={styles.languageText}>
+                    <DisplayText style={styles.nativeName}>{lang.native}</DisplayText>
+                    {lang.english !== lang.native ? (
+                      <Text style={styles.englishName}>{lang.english}</Text>
+                    ) : null}
+                  </View>
+                  <AwningRadio selected={selected} />
+                </Pressable>
+                {index < filteredLanguages.length - 1 && <RowDivider inset={SPACE.lg} />}
+              </View>
+            );
+          })}
+        </View>
+      </ScrollView>
     </View>
-    </>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#fff',
-    padding: 20,
+    backgroundColor: SF.paper,
+  },
+  content: {
+    paddingBottom: NAV_CLEARANCE,
+  },
+  intro: {
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.lg,
+    paddingBottom: SPACE.md,
   },
   title: {
-    marginBottom: 20,
-    textAlign: 'center',
-    fontWeight: 'bold',
+    fontSize: 20,
+    lineHeight: 26,
+    color: SF.cocoa,
   },
-  searchbar: {
-    marginBottom: 20,
-    backgroundColor: '#f5f5f5',
-    borderRadius: 10,
-    elevation: 0,
+  hint: {
+    ...TYPE.body,
+    color: SF.ink2,
+    marginTop: 2,
+    marginBottom: SPACE.md,
   },
-  languages: {
-    flex: 1,
-  },
-  languageButton: {
-    backgroundColor: '#f0f0f0',
-    borderRadius: 8,
-    padding: 16,
-    marginBottom: 12,
+  search: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
+    minHeight: 56,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    borderRadius: 14,
+    backgroundColor: SF.paper,
+    paddingHorizontal: 14,
+  },
+  searchIcon: {
+    marginRight: 8,
+  },
+  searchInput: {
+    flex: 1,
+    ...TYPE.body,
+    color: SF.cocoa,
+    minHeight: 48,
+    paddingVertical: 8,
+  },
+  languageRow: {
+    minHeight: 64,
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: SF.paper,
   },
   activeLanguage: {
-    backgroundColor: '#ffe0b2',
-    borderColor: '#FF7D00',
-    borderWidth: 2,
+    backgroundColor: SF.cream,
   },
   languageText: {
-    fontWeight: '500',
     flex: 1,
+    marginRight: SPACE.md,
   },
-  activeIndicator: {
-    color: '#FF7D00',
-    fontSize: 18,
-    fontWeight: 'bold',
+  nativeName: {
+    fontSize: 20,
+    lineHeight: 28,
+    color: SF.cocoa,
+  },
+  englishName: {
+    ...TYPE.meta,
+    color: SF.ink2,
   },
   loadingContainer: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    marginVertical: 20,
+    paddingHorizontal: SPACE.lg,
+    paddingBottom: SPACE.md,
   },
   loadingText: {
-    marginTop: 8,
-    fontSize: 16,
-    fontWeight: '500',
-    color: '#666',
+    ...TYPE.body,
+    marginLeft: SPACE.sm,
+    color: SF.ink2,
   },
 });
-

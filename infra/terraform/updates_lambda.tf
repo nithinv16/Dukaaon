@@ -31,6 +31,27 @@ resource "aws_secretsmanager_secret" "code_signing_private_key" {
   recovery_window_in_days = 7
 }
 
+# Release approval secret.
+#
+# Separates publishing from signing. The manifest Lambda reads this to verify that
+# an update was approved before it will sign it; a human approver writes approvals
+# using it. The OTA publish CodeBuild role is deliberately NOT granted access —
+# see the aws_iam_policy_document for the publish role. Without that separation the
+# signature only proved "the publish role wrote these bytes", so stolen publish
+# credentials were enough to get malicious JavaScript signed by our own key.
+#
+# Value is set out-of-band, same reasoning as the private key above:
+#   openssl rand -base64 48 | tr -d '\n' | \
+#     aws secretsmanager put-secret-value --secret-id <name> --secret-string file:///dev/stdin
+resource "aws_secretsmanager_secret" "release_approval" {
+  count = var.code_signing_enabled ? 1 : 0
+
+  name        = "${local.name_prefix}/release-approval-secret"
+  description = "Shared secret proving an OTA update was approved by a principal other than the publisher. Populated out-of-band."
+
+  recovery_window_in_days = 7
+}
+
 data "aws_iam_policy_document" "manifest_lambda_assume" {
   statement {
     effect  = "Allow"
@@ -81,6 +102,19 @@ data "aws_iam_policy_document" "manifest_lambda" {
       resources = [aws_secretsmanager_secret.code_signing_private_key[0].arn]
     }
   }
+
+  # Read-only on the approval secret: the Lambda verifies approvals, it never
+  # creates them.
+  dynamic "statement" {
+    for_each = var.code_signing_enabled ? [1] : []
+
+    content {
+      sid       = "ReadReleaseApprovalSecret"
+      effect    = "Allow"
+      actions   = ["secretsmanager:GetSecretValue"]
+      resources = [aws_secretsmanager_secret.release_approval[0].arn]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "manifest_lambda" {
@@ -118,6 +152,9 @@ resource "aws_lambda_function" "manifest" {
       ASSET_BASE_URL       = "https://${local.updates_fqdn}"
       CODE_SIGNING_ENABLED = tostring(var.code_signing_enabled)
       CODE_SIGNING_SECRET  = var.code_signing_enabled ? aws_secretsmanager_secret.code_signing_private_key[0].name : ""
+      # Signing is gated on a valid approval. Absent or unreadable, the function
+      # serves 204 (no update) rather than signing unattested bytes.
+      RELEASE_APPROVAL_SECRET = var.code_signing_enabled ? aws_secretsmanager_secret.release_approval[0].name : ""
       # Must match the keyid embedded in the app's certificate metadata. The
       # client uses it to pick which certificate verifies the signature.
       CODE_SIGNING_KEY_ID = "main"

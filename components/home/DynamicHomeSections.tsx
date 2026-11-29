@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, StyleSheet, ActivityIndicator, AppState, AppStateStatus } from 'react-native';
-import { Text } from 'react-native-paper';
+import { View, StyleSheet, AppState, AppStateStatus } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../../services/supabase/supabase';
 import { DynamicBanners } from '../dynamic/DynamicBanners';
@@ -8,6 +7,7 @@ import { ProductCarousel } from './ProductCarousel';
 import { CategoryCarousel } from './CategoryCarousel';
 import { NearbyWholesalers } from './NearbyWholesalers';
 import { NearbyManufacturers } from './NearbyManufacturers';
+import { OrderAgainRow } from './OrderAgainRow';
 import { useAuthStore } from '../../store/auth';
 import { useInstantTranslation } from '../../hooks/useInstantTranslation';
 
@@ -18,20 +18,19 @@ const STORAGE_KEY = '@home_sections_cache';
 
 // Original texts for translation - defined outside component for stability
 const ORIGINAL_TEXTS = {
-  nearbyWholesalers: "Nearby Wholesalers",
-  nearbyManufacturers: "Nearby Manufacturers",
   shopByCategory: "Shop by Category",
   featuredProducts: "Featured Products",
+  fromSellersNearYou: "From sellers near you",
+  recommendedForYou: "Recommended for you",
   trendingProducts: "Trending Products",
-  recommendedForYou: "Recommended for You",
   newArrivals: "New Arrivals",
-  loadingContent: "Loading content...",
 };
 
 interface HomeSection {
   id: string;
-  section_type: 'banner' | 'categories' | 'products' | 'sellers' | 'manufacturers' | 'personalized';
+  section_type: 'banner' | 'categories' | 'products' | 'sellers' | 'manufacturers' | 'personalized' | 'order_again';
   title: string;
+  target_user_types?: string[] | null;
   display_order: number;
   is_active: boolean;
   config: {
@@ -42,6 +41,7 @@ interface HomeSection {
     auto_scroll?: boolean;
     interval?: number;
     show_product_count?: boolean;
+    show_indicators?: boolean;
   };
 }
 
@@ -49,6 +49,23 @@ interface DynamicHomeSectionsProps {
   userId?: string;
 }
 
+// The Home layout is driven by the `home_sections` table: sections render in
+// its `display_order`, and editing the table reorders Home without an app
+// release. The client only sorts, drops sections not meant for this user type,
+// and never re-ranks.
+// 4-column grid: 7 categories plus the "All" tile.
+const CATEGORY_GRID_LIMIT = 8;
+export function arrangeHomeSections<T extends { section_type: string; display_order: number; target_user_types?: string[] | null }>(
+  input: T[],
+  userType?: string | null
+): T[] {
+  return [...input]
+    .filter((section) => {
+      const targets = section.target_user_types;
+      return !targets || targets.length === 0 || !userType || targets.includes(userType);
+    })
+    .sort((a, b) => (a.display_order ?? 0) - (b.display_order ?? 0));
+}
 export function DynamicHomeSections({ userId: propUserId }: DynamicHomeSectionsProps) {
   // Use specific selectors to prevent re-renders when user object reference changes
   // but the actual values we care about haven't changed
@@ -62,8 +79,6 @@ export function DynamicHomeSections({ userId: propUserId }: DynamicHomeSectionsP
   // This ensures consistent translation behavior with other components
   const { t } = useInstantTranslation(ORIGINAL_TEXTS);
 
-  // Debug: Log translations whenever they change
-  console.log(`[DynamicHomeSections] Current translations: nearbyWholesalers="${t.nearbyWholesalers}", nearbyManufacturers="${t.nearbyManufacturers}"`);
 
   const [sections, setSections] = useState<HomeSection[]>([]);
   const [loading, setLoading] = useState(true);
@@ -324,84 +339,65 @@ export function DynamicHomeSections({ userId: propUserId }: DynamicHomeSectionsP
 
     switch (section.section_type) {
       case 'banner':
+        // Moving carousel driven by the section config (auto_scroll, interval).
+        // Renders nothing without banners.
         return (
-          <View key={section.id} style={styles.section}>
-            <DynamicBanners
-              config={{
-                auto_scroll: config.auto_scroll !== false,
-                interval: config.interval || 3000,
-              }}
-            />
-          </View>
+          <DynamicBanners
+            key={section.id}
+            config={{
+              auto_scroll: config.auto_scroll !== false,
+              interval: config.interval || 4000,
+              show_indicators: config.show_indicators !== false,
+            }}
+          />
         );
 
       case 'categories':
         return (
-          <View key={section.id} style={styles.section}>
-            <CategoryCarousel
-              title={section.title || t.shopByCategory}
-              limit={config.limit || 20}
-              showProductCount={config.show_product_count !== false}
-            />
-          </View>
+          <CategoryCarousel
+            key={section.id}
+            title={section.title || t.shopByCategory}
+            limit={CATEGORY_GRID_LIMIT}
+            layout="grid"
+            showProductCount={config.show_product_count !== false}
+          />
         );
 
       case 'products':
         return (
-          <View key={section.id} style={styles.section}>
-            <ProductCarousel
-              title={section.title || t.featuredProducts}
-              filter={config.filter as any || 'all'}
-              limit={config.limit || 10}
-            />
-          </View>
+          <ProductCarousel
+            key={section.id}
+            title={section.title || t.featuredProducts}
+            filter={config.filter as any || 'all'}
+            limit={config.limit || 10}
+          />
         );
 
       case 'personalized':
-        // Defensive data check: Only show for logged-in users with valid userId
-        if (!userId) {
-          console.log('[DynamicHomeSections] Skipping personalized section - no userId available');
-          return null;
-        }
-        return (
-          <View key={section.id} style={styles.section}>
-            <ProductCarousel
-              title={section.title || t.recommendedForYou}
-              filter="personalized"
-              limit={config.limit || 10}
-              userId={userId}
-            />
-          </View>
-        );
+      case 'order_again':
+        // "Recommended for You" in the DB is the retailer's Order again row, built
+        // from their own past orders (it hides itself when they have none).
+        if (!userId) return null;
+        return <OrderAgainRow key={section.id} userId={userId} />;
 
       case 'sellers':
         // Always use translated title for sellers section
         // section.title from database is typically in English, so we ignore it for translation
-        console.log(`[DynamicHomeSections] Rendering 'sellers' section: using translated t.nearbyWholesalers="${t.nearbyWholesalers}"`);
         return (
-          <View key={section.id} style={styles.section}>
-            {config.show_title !== false && (
-              <Text variant="titleLarge" style={styles.sectionTitle}>
-                {t.nearbyWholesalers}
-              </Text>
-            )}
-            <NearbyWholesalers showTitle={false} userId={userId} />
-          </View>
+          <NearbyWholesalers key={section.id} showTitle={config.show_title !== false} userId={userId} />
         );
 
       case 'manufacturers':
         // Always use translated title for manufacturers section
         // section.title from database is typically in English, so we ignore it for translation
-        console.log(`[DynamicHomeSections] Rendering 'manufacturers' section: using translated t.nearbyManufacturers="${t.nearbyManufacturers}"`);
         return (
-          <View key={section.id} style={styles.section}>
-            {config.show_title !== false && (
-              <Text variant="titleLarge" style={styles.sectionTitle}>
-                {t.nearbyManufacturers}
-              </Text>
-            )}
-            <NearbyManufacturers showTitle={false} userId={userId} />
-          </View>
+          // Only one distance control on home: it lives in the wholesalers section
+          <NearbyManufacturers
+            key={section.id}
+            showTitle={config.show_title !== false}
+            userId={userId}
+            showDistanceControl={!sections.some((s) => s.section_type === 'sellers')}
+          />
         );
 
       default:
@@ -409,79 +405,33 @@ export function DynamicHomeSections({ userId: propUserId }: DynamicHomeSectionsP
     }
   };
 
+  // Used only when home_sections cannot be loaded: mirrors the DB's default order
+  // (banner, nearby wholesalers, nearby manufacturers, order again, trending,
+  // new arrivals, categories).
   const renderDefaultLayout = () => {
     return (
       <>
-        {/* Default Layout: Static sections */}
-        {/* Order matches database: Banners → Nearby Wholesalers → Nearby Manufacturers → Recommended → Trending → New Arrivals → Categories */}
-        <View style={styles.section}>
-          <DynamicBanners />
-        </View>
-
-        {/* Nearby wholesalers/manufacturers for retailers - PRIORITY after banner */}
-        {userRole === 'retailer' && userId && (
-          <>
-            <View style={styles.section}>
-              <Text variant="titleLarge" style={styles.sectionTitle}>
-                {t.nearbyWholesalers}
-              </Text>
-              <NearbyWholesalers showTitle={false} userId={userId} />
-            </View>
-
-            <View style={styles.section}>
-              <Text variant="titleLarge" style={styles.sectionTitle}>
-                {t.nearbyManufacturers}
-              </Text>
-              <NearbyManufacturers showTitle={false} userId={userId} />
-            </View>
-          </>
-        )}
-
-        {/* Personalized Recommendations - Order 4 in DB */}
-        {userId && (
-          <View style={styles.section}>
-            <ProductCarousel
-              title={t.recommendedForYou}
-              filter="personalized"
-              limit={10}
-              userId={userId}
-            />
-          </View>
-        )}
-
-        {/* Trending Products - Order 5 in DB */}
-        <View style={styles.section}>
-          <ProductCarousel title={t.trendingProducts} filter="trending" limit={10} />
-        </View>
-
-        {/* New Arrivals - Order 6 in DB */}
-        <View style={styles.section}>
-          <ProductCarousel title={t.newArrivals} filter="new" limit={10} />
-        </View>
-
-        {/* Categories - Order 7 in DB (last) */}
-        <View style={styles.section}>
-          <CategoryCarousel title={t.shopByCategory} limit={20} />
-        </View>
+        <DynamicBanners config={{ auto_scroll: true }} />
+        {userId && <NearbyWholesalers showTitle userId={userId} />}
+        {userId && <NearbyManufacturers showTitle userId={userId} showDistanceControl={false} />}
+        {userId && <OrderAgainRow userId={userId} />}
+        <ProductCarousel title={t.trendingProducts} filter="trending" limit={10} />
+        <ProductCarousel title={t.newArrivals} filter="new" limit={10} />
+        <CategoryCarousel title={t.shopByCategory} limit={CATEGORY_GRID_LIMIT} layout="grid" />
       </>
     );
   };
-
-
   // OPTIMIZATION: Never show a blocking loading indicator
   // Child components will appear as they become ready
   // This provides a faster perceived load time
 
   return (
     <View style={styles.container}>
+      {/* Restocking the same items is the main job: "Order again" always comes first. */}
       {useDynamicSections && sections.length > 0 ? (
-        <>
-          {console.log(`[DynamicHomeSections] RENDERING: Dynamic sections (${sections.length} sections)`)}
-          {sections.map((section) => renderSection(section))}
-        </>
+        <>{arrangeHomeSections(sections, userRole).map((section) => renderSection(section))}</>
       ) : (
         <>
-          {console.log(`[DynamicHomeSections] RENDERING: Default layout, userRole=${userRole}, userId=${userId}`)}
           {renderDefaultLayout()}
         </>
       )}
@@ -493,23 +443,4 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
   },
-  section: {
-    marginBottom: 8,
-  },
-  sectionTitle: {
-    paddingHorizontal: 16,
-    marginBottom: 12,
-    fontWeight: 'bold',
-  },
-  loadingContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingVertical: 40,
-  },
-  loadingText: {
-    marginTop: 12,
-    color: '#666',
-  },
 });
-

@@ -1,8 +1,8 @@
 // AI Components Index
+import { SF } from '../../constants/shopfront';
 // Centralized exports for all AI-related components
 
 export { default as AIChatInterface } from './AIChatInterface';
-export { default as VoiceOrderingInterface } from './VoiceOrderingInterface';
 export { default as AIRecommendations } from './AIRecommendations';
 
 // Re-export types for convenience
@@ -31,15 +31,6 @@ export interface AIChatInterfaceProps {
   maxHeight?: number;
 }
 
-export interface VoiceOrderingInterfaceProps {
-  userId: string;
-  onOrderComplete?: (order: any) => void;
-  onError?: (error: string) => void;
-  style?: any;
-  language?: string;
-  voiceId?: string;
-  autoStart?: boolean;
-}
 
 export interface AIRecommendationsProps {
   userId: string;
@@ -170,9 +161,9 @@ export const aiUtils = {
 
   // Calculate confidence color
   getConfidenceColor: (confidence: number): string => {
-    if (confidence >= 0.8) return '#4caf50'; // Green
-    if (confidence >= 0.6) return '#ff9800'; // Orange
-    return '#f44336'; // Red
+    if (confidence >= 0.8) return SF.save;
+    if (confidence >= 0.6) return SF.awning;
+    return SF.danger;
   },
 
   // Truncate text
@@ -267,8 +258,8 @@ export const DEFAULT_AI_CONFIG = {
 
 // No default export.
 //
-// This previously listed AIChatInterface, VoiceOrderingInterface and
-// AIRecommendations as shorthand properties. `export { default as X } from '...'`
+// This previously listed AIChatInterface, VoiceOrderingInterface (since removed)
+// and AIRecommendations as shorthand properties. `export { default as X } from '...'`
 // re-exports a binding without introducing `X` into this module's scope, so those
 // three names did not exist here and the object was a type error. Import the named
 // exports above instead:

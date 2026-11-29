@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { View, StyleSheet, ScrollView, Image, TouchableOpacity, Alert, Platform } from 'react-native';
 import { Text, TextInput, Button, IconButton, HelperText, SegmentedButtons, List, ProgressBar, Portal, Modal } from 'react-native-paper';
 import { useRouter } from 'expo-router';
+import { useNavigation } from '@react-navigation/native';
 import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
 import { supabase } from '../../../../services/supabase/supabase';
@@ -40,11 +41,15 @@ interface ProductForm {
   description: string;
   category: string;
   price: string;
+  /** Maximum Retail Price. Optional - blank means "not specified" and stores NULL. */
+  mrp: string;
   minOrderQuantity: string;
   availableQuantity: string;
   minStockAlert: string;
   unit: string;
-  status: 'active' | 'inactive';
+  // 'available' is the value retailer screens show (Home, Trending, "more from
+  // this seller" filter on status = 'available'); 'inactive' hides the product.
+  status: 'available' | 'inactive';
   subcategory: string;
 }
 
@@ -78,13 +83,20 @@ export default function AddProduct() {
     description: 'Description',
     selectCategory: 'Select Category',
     price: 'Price (INR)',
+    mrp: 'MRP (INR)',
+    mrpInvalid: 'MRP must be a valid number',
+    mrpBelowPrice: 'MRP cannot be less than your selling price',
+    mrpHint: 'Optional. Retailers see their margin per unit calculated from this.',
     unit: 'Unit',
     availableQuantity: 'Available Quantity',
-    minStockAlert: 'Min Stock Alert',
+    minStockAlert: 'Minimum order (for shops)',
+    minOrderHint: 'Shops must order at least this many. Use 1 for no minimum.',
     status: 'Status',
     active: 'Active',
     inactive: 'Inactive',
     addProduct: 'Create Product',
+    photoRequired: 'Add a photo of the product. Retailers buy what they can see.',
+    fixBeforeSaving: 'Please fix this before saving',
   });
 
   useEffect(() => {
@@ -118,11 +130,20 @@ export default function AddProduct() {
           translationService.translateText('Price (INR)', currentLanguage),
           translationService.translateText('Unit', currentLanguage),
           translationService.translateText('Available Quantity', currentLanguage),
-          translationService.translateText('Min Stock Alert', currentLanguage),
+          translationService.translateText('Minimum order (for shops)', currentLanguage),
           translationService.translateText('Status', currentLanguage),
           translationService.translateText('Active', currentLanguage),
           translationService.translateText('Inactive', currentLanguage),
           translationService.translateText('Create Product', currentLanguage),
+          // Appended at the end deliberately: the mapping below is positional,
+          // so inserting mid-array would silently shift every later key.
+          translationService.translateText('MRP (INR)', currentLanguage),
+          translationService.translateText('MRP must be a valid number', currentLanguage),
+          translationService.translateText('MRP cannot be less than your selling price', currentLanguage),
+          translationService.translateText('Optional. Retailers see their margin per unit calculated from this.', currentLanguage),
+          translationService.translateText('Add a photo of the product. Retailers buy what they can see.', currentLanguage),
+          translationService.translateText('Please fix this before saving', currentLanguage),
+          translationService.translateText('Shops must order at least this many. Use 1 for no minimum.', currentLanguage),
         ]);
 
         setTranslations({
@@ -156,6 +177,13 @@ export default function AddProduct() {
           active: results[27].translatedText,
           inactive: results[28].translatedText,
           addProduct: results[29].translatedText,
+          mrp: results[30].translatedText,
+          mrpInvalid: results[31].translatedText,
+          mrpBelowPrice: results[32].translatedText,
+          mrpHint: results[33].translatedText,
+          photoRequired: results[34].translatedText,
+          fixBeforeSaving: results[35].translatedText,
+          minOrderHint: results[36].translatedText,
         });
       } catch (error) {
         console.error('Failed to load translations:', error);
@@ -170,17 +198,22 @@ export default function AddProduct() {
     description: '',
     category: '',
     price: '',
+    mrp: '',
     minOrderQuantity: '1',
     availableQuantity: '',
-    minStockAlert: '',
+    minStockAlert: '1',
     unit: 'pieces',
-    status: 'active',
+    status: 'available',
     subcategory: '',
   });
   const [image, setImage] = useState<string | null>(null); // Main image (for backward compatibility)
   const [imageBase64, setImageBase64] = useState<string | null>(null);
   const [additionalImages, setAdditionalImages] = useState<Array<{ uri: string; base64: string; id: string }>>([]);
   const [errors, setErrors] = useState<Partial<ProductForm>>({});
+  const [photoError, setPhotoError] = useState(false);
+  // Leaving with Back used to throw away everything typed without asking.
+  const navigation = useNavigation();
+  const allowLeaveRef = useRef(false);
   const [loading, setLoading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [categoryModalVisible, setCategoryModalVisible] = useState(false);
@@ -242,6 +275,7 @@ export default function AddProduct() {
         );
 
         setImage(manipulatedImage.uri);
+        setPhotoError(false);
 
         // Convert to base64 for upload
         const response = await fetch(manipulatedImage.uri);
@@ -335,7 +369,7 @@ export default function AddProduct() {
         .select('id, name, price, image_url, has_variants')
         .eq('seller_id', user?.id)
         .ilike('name', `%${baseName}%`)
-        .eq('status', 'active')
+        .in('status', ['available', 'active'])
         .limit(5);
 
       if (error) {
@@ -371,6 +405,25 @@ export default function AddProduct() {
     return () => clearTimeout(timeoutId);
   }, [form.name]);
 
+  const isDirty = !!(form.name.trim() || form.description.trim() || form.price.trim() || image);
+  useEffect(() => {
+    const unsubscribe = (navigation as any).addListener('beforeRemove', (e: any) => {
+      if (allowLeaveRef.current || !isDirty || loading) return;
+      e.preventDefault();
+      Alert.alert('Discard this product?', 'What you entered will be lost.', [
+        { text: 'Keep editing', style: 'cancel' },
+        {
+          text: 'Discard',
+          style: 'destructive',
+          onPress: () => {
+            allowLeaveRef.current = true;
+            (navigation as any).dispatch(e.data.action);
+          },
+        },
+      ]);
+    });
+    return unsubscribe;
+  }, [navigation, isDirty, loading]);
   const validateForm = () => {
     const newErrors: Partial<ProductForm> = {};
 
@@ -379,15 +432,33 @@ export default function AddProduct() {
     if (!form.price || isNaN(Number(form.price))) {
       newErrors.price = translations.priceInvalid;
     }
+    // MRP is optional. Only validate when the seller actually entered something,
+    // so leaving it blank stays a valid submission that stores NULL.
+    if (form.mrp.trim()) {
+      if (isNaN(Number(form.mrp))) {
+        newErrors.mrp = translations.mrpInvalid;
+      } else if (!isNaN(Number(form.price)) && Number(form.mrp) < Number(form.price)) {
+        newErrors.mrp = translations.mrpBelowPrice;
+      }
+    }
     if (!form.availableQuantity || isNaN(Number(form.availableQuantity))) {
       newErrors.availableQuantity = translations.availableQuantityInvalid;
     }
-    if (!image) {
-      newErrors.name = translations.nameRequired;
-    }
-
+    // The photo is required. It used to be reported as "Product name is
+    // required" next to the name field, so a seller with a name typed and the
+    // button at the bottom of the screen saw nothing happen.
+    const photoMissing = !image;
+    setPhotoError(photoMissing);
     setErrors(newErrors);
-    return Object.keys(newErrors).length === 0;
+    const messages = [
+      ...(photoMissing ? [translations.photoRequired] : []),
+      ...Object.values(newErrors).filter(Boolean),
+    ] as string[];
+    if (messages.length > 0) {
+      // The fields with problems may be scrolled off screen: say what is wrong.
+      Alert.alert(translations.fixBeforeSaving, messages[0]);
+    }
+    return messages.length === 0;
   };
 
   const compressImage = async (uri: string) => {
@@ -511,17 +582,26 @@ export default function AddProduct() {
           category_id: selectedCategoryId,
           subcategory_id: selectedSubcategoryId,
           price: Number(form.price),
-          min_order_quantity: Number(form.minOrderQuantity),
+          // NULL rather than 0 when unspecified, so the product details page can
+          // distinguish "no MRP recorded" from "MRP of zero" and hide the
+          // retailer margin row instead of showing a 100% margin.
+          mrp: form.mrp.trim() ? Number(form.mrp) : null,
+          // One meaning for both columns: the smallest quantity a shop can order.
+          // Retailer screens enforce min_quantity; min_order_quantity is kept equal.
+          min_order_quantity: Math.max(1, Number(form.minStockAlert) || 1),
           stock_available: Number(form.availableQuantity),
-          min_quantity: Number(form.minStockAlert),
+          min_quantity: Math.max(1, Number(form.minStockAlert) || 1),
           unit: form.unit,
           status: form.status,
+          is_active: form.status === 'available',
           image_url: imageUrl
         })
         .select()
         .single();
 
       if (error) throw error;
+      // Saved: later navigation (variants, back to the list) must not ask to discard.
+      allowLeaveRef.current = true;
 
       // Upload main image to product_media as primary (display_order: 0)
       if (productData?.id && imageBase64) {
@@ -620,7 +700,21 @@ export default function AddProduct() {
     setCreatingCategoryLoading(true);
     try {
       const cat = await dynamicCategoryService.createCategory(newCategory);
-      if (cat) {
+
+      // createCategory returns null when the name is not one of the canonical
+      // departments. Surface that instead of failing silently -- the seller can
+      // still add a new *subcategory*, but the top level is a fixed set so that
+      // browsing does not fragment into near-duplicate departments.
+      if (!cat) {
+        alert(
+          `"${newCategory.trim()}" is not an existing category.\n\n` +
+            'Please choose one of the listed categories, then add your ' +
+            'subcategory under it.'
+        );
+        return;
+      }
+
+      {
         const sub = await dynamicCategoryService.createSubcategory(cat.id, newSubcategory);
         if (sub) {
           // Refresh list
@@ -814,7 +908,7 @@ export default function AddProduct() {
                   <MaterialCommunityIcons name="camera-plus-outline" size={32} color={THEME.secondary} />
                 </View>
                 <Text style={styles.uploadText}>{translations.uploadProductImage}</Text>
-                <Text style={styles.uploadSubtext}>Tap to select form gallery</Text>
+                <Text style={styles.uploadSubtext}>Tap to select from gallery</Text>
               </TouchableOpacity>
             )}
 
@@ -844,6 +938,9 @@ export default function AddProduct() {
           </View>
         </View>
 
+        {photoError && !image && (
+          <HelperText type="error" style={{ marginHorizontal: 16 }}>{translations.photoRequired}</HelperText>
+        )}
         {/* Basic Information */}
         <View style={styles.sectionContainer}>
           <Text style={styles.sectionHeader}>Basic Information</Text>
@@ -855,6 +952,7 @@ export default function AddProduct() {
             value={form.name}
             onChangeText={(text) => {
               setForm({ ...form, name: text });
+              if (errors.name && text.trim()) setErrors({ ...errors, name: undefined });
             }}
             error={!!errors.name}
             style={styles.input}
@@ -968,6 +1066,25 @@ export default function AddProduct() {
           </View>
           {errors.price && <HelperText type="error">{errors.price}</HelperText>}
 
+          {/* MRP - optional, full width so the explanatory hint has room. */}
+          <Text style={styles.inputLabel}>{translations.mrp}</Text>
+          <TextInput
+            mode="outlined"
+            placeholder="0.00"
+            value={form.mrp}
+            onChangeText={(text) => setForm({ ...form, mrp: text })}
+            keyboardType="numeric"
+            error={!!errors.mrp}
+            style={styles.input}
+            outlineColor="transparent"
+            activeOutlineColor={THEME.secondary}
+            textColor={THEME.textPrimary}
+            left={<TextInput.Affix text="₹ " />}
+          />
+          <HelperText type={errors.mrp ? 'error' : 'info'}>
+            {errors.mrp || translations.mrpHint}
+          </HelperText>
+
           <View style={styles.row}>
             <View style={styles.halfCol}>
               <Text style={styles.inputLabel}>{translations.availableQuantity}</Text>
@@ -997,6 +1114,7 @@ export default function AddProduct() {
                 activeOutlineColor={THEME.secondary}
                 textColor={THEME.textPrimary}
               />
+              <HelperText type="info">{translations.minOrderHint}</HelperText>
             </View>
           </View>
           {errors.availableQuantity && (
@@ -1006,13 +1124,13 @@ export default function AddProduct() {
           <Text style={styles.inputLabel}>{translations.status}</Text>
           <SegmentedButtons
             value={form.status}
-            onValueChange={(value) => setForm({ ...form, status: value as 'active' | 'inactive' })}
+            onValueChange={(value) => setForm({ ...form, status: value as 'available' | 'inactive' })}
             buttons={[
               {
-                value: 'active',
+                value: 'available',
                 label: translations.active,
                 checkedColor: '#fff',
-                style: { backgroundColor: form.status === 'active' ? THEME.success : 'transparent', borderColor: THEME.divider }
+                style: { backgroundColor: form.status === 'available' ? THEME.success : 'transparent', borderColor: THEME.divider }
               },
               {
                 value: 'inactive',

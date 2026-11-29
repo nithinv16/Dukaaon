@@ -384,8 +384,12 @@ const withAndroid15Compatibility = (config) => {
       // FORCE theme to use NoActionBar - always override to hide action bar
       mainActivity.$['android:theme'] = '@style/AppTheme';
 
-      // Android 15 edge-to-edge by default
-      mainActivity.$['android:enableOnBackInvokedCallback'] = 'true';
+      // Predictive back must stay OFF: React Native 0.79's ReactActivity handles
+      // Back through the legacy onBackPressed(), which Android 13+ never calls
+      // when this flag is true. With it on, Back/back-gesture skipped every JS
+      // handler and navigation and closed the app from any screen (e.g. Cart).
+      // (This flag has nothing to do with edge-to-edge.)
+      mainActivity.$['android:enableOnBackInvokedCallback'] = 'false';
 
       console.log('✅ Set MainActivity theme to @style/AppTheme (NoActionBar)');
     }

@@ -9,14 +9,11 @@ const path = require('path');
 // Files to update (excluding already updated ones)
 const filesToUpdate = [
   'app/(auth)/retailer-kyc.tsx',
-  'app/(auth)/kyc.tsx',
   'app/(main)/wholesaler/profile.tsx',
   'app/(main)/payment/add.tsx',
   'app/(auth)/seller-kyc.tsx',
   'app/(main)/orders/index.tsx',
   'app/(main)/wholesaler/loan.tsx',
-  'app/(auth)/email-verification.tsx',
-  'app/(auth)/wholesaler-kyc.tsx',
   'app/(auth)/login.tsx',
   'app/(auth)/otp.tsx',
   'app/(main)/wholesaler/index.tsx',

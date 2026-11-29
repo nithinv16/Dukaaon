@@ -8,6 +8,10 @@
 import { supabase } from '../supabase/supabase';
 import { supabaseConfig, supabaseAuthStorageKey } from '../../config/secrets';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {
+  CANONICAL_CATEGORY_NAMES,
+  CANONICAL_CATEGORY_SLUGS,
+} from '../../constants/categories';
 
 // Helper to get auth key
 const SUPABASE_AUTH_KEY = supabaseAuthStorageKey;
@@ -41,7 +45,17 @@ class DynamicCategoryService {
   private subcategoriesCache: Map<string, Subcategory[]> = new Map();
   private lastFetch: number = 0;
   private CACHE_DURATION = 10 * 60 * 1000; // 10 minutes
-  private STORAGE_KEY = '@dynamic_categories';
+
+  // Key is versioned. Bumping it retires every previously persisted cache, which
+  // is required whenever category UUIDs change: the old format was a bare array
+  // with no timestamp that was returned unconditionally, so a device could serve
+  // a pre-migration category list indefinitely. See getCategoriesFromStorage.
+  private STORAGE_KEY = '@dynamic_categories_v2';
+
+  // How long a persisted list may be served without revalidating. Past this the
+  // network is preferred, but the stale copy is still used if the fetch fails --
+  // offline browsing beats an empty category screen.
+  private STORAGE_TTL = 24 * 60 * 60 * 1000; // 24 hours
   private isInitialized = false;
   private initPromise: Promise<void> | null = null;
 
@@ -59,11 +73,20 @@ class DynamicCategoryService {
 
   private async _doInitialize(): Promise<void> {
     try {
-      const cached = await this.getCategoriesFromStorage();
-      if (cached && cached.length > 0) {
-        this.categoriesCache = cached;
-        this.lastFetch = Date.now() - (this.CACHE_DURATION / 2); // Mark as half-valid to trigger background refresh
-        console.log(`[DynamicCategoryService] Initialized with ${cached.length} cached categories`);
+      const stored = await this.getCategoriesFromStorage();
+      if (stored && stored.categories.length > 0) {
+        // Seed the in-memory cache for instant first paint, but carry the real
+        // savedAt through so isCacheValid() reflects actual age.
+        //
+        // This previously set lastFetch to `now - CACHE_DURATION / 2`, which
+        // reported the cache as still valid regardless of how old it really was,
+        // so getCategories() kept serving it instead of refreshing.
+        this.categoriesCache = stored.categories;
+        this.lastFetch = stored.savedAt;
+        console.log(
+          `[DynamicCategoryService] Initialized with ${stored.categories.length} cached categories ` +
+            `(age ${Math.round((Date.now() - stored.savedAt) / 1000)}s)`
+        );
       }
       this.isInitialized = true;
     } catch (error) {
@@ -84,18 +107,33 @@ class DynamicCategoryService {
    * Fetch all active categories
    */
   async getCategories(forceRefresh: boolean = false): Promise<Category[]> {
+    // Declared outside the try so the catch can fall back to it.
+    let staleCategories: Category[] | null = null;
+
     try {
       // Return cache if valid
       if (!forceRefresh && this.isCacheValid() && this.categoriesCache.length > 0) {
         return this.categoriesCache;
       }
 
-      // Try to get from AsyncStorage first
+      // Persisted cache: serve it only while still fresh.
+      //
+      // This branch previously returned any stored list unconditionally, with no
+      // timestamp check, so a device kept serving whatever it first cached. After
+      // the taxonomy migration that meant the old category list with old UUIDs,
+      // and CategoryGrid counts products by category_id -- every stale id matched
+      // zero products, so the whole grid filtered itself down to nothing.
+      //
+      // A stale copy is still kept as a fallback for a failed fetch below.
       if (!forceRefresh) {
-        const cached = await this.getCategoriesFromStorage();
-        if (cached && cached.length > 0) {
-          this.categoriesCache = cached;
-          return cached;
+        const stored = await this.getCategoriesFromStorage();
+        if (stored && stored.categories.length > 0) {
+          if (Date.now() - stored.savedAt < this.STORAGE_TTL) {
+            this.categoriesCache = stored.categories;
+            this.lastFetch = stored.savedAt;
+            return stored.categories;
+          }
+          staleCategories = stored.categories;
         }
       }
 
@@ -111,7 +149,7 @@ class DynamicCategoryService {
 
       if (!accessToken) {
         console.warn('[DynamicCategoryService] getCategories: No access token');
-        return this.categoriesCache;
+        return staleCategories ?? this.categoriesCache;
       }
 
       const response = await fetch(
@@ -128,13 +166,21 @@ class DynamicCategoryService {
 
       if (!response.ok) {
         console.error('[DynamicCategoryService] getCategories: Fetch failed');
-        return this.categoriesCache;
+        return staleCategories ?? this.categoriesCache;
       }
 
       const data = await response.json();
       console.log('[DynamicCategoryService] getCategories: Fetched', data?.length, 'categories');
 
-      this.categoriesCache = data || [];
+      // An empty result is treated as a failed refresh rather than truth. The
+      // categories table is never legitimately empty, so persisting [] here would
+      // blank the category screen and then be re-served from storage.
+      if (!Array.isArray(data) || data.length === 0) {
+        console.warn('[DynamicCategoryService] getCategories: empty result, keeping previous list');
+        return staleCategories ?? this.categoriesCache;
+      }
+
+      this.categoriesCache = data;
       this.lastFetch = Date.now();
 
       // Save to storage for offline access
@@ -143,8 +189,8 @@ class DynamicCategoryService {
       return this.categoriesCache;
     } catch (error: any) {
       console.error('[DynamicCategoryService] getCategories: Error:', error?.message);
-      // Return cached data if available
-      return this.categoriesCache;
+      // Prefer a stale persisted list over nothing.
+      return staleCategories ?? this.categoriesCache;
     }
   }
 
@@ -337,25 +383,53 @@ class DynamicCategoryService {
   /**
    * Get products count for each category
    */
-  async getCategoriesWithProductCount(): Promise<(Category & { product_count: number })[]> {
+  /**
+   * Get product count for each category.
+   *
+   * One grouped request for every category. This previously issued one
+   * `count: 'exact'` request PER category inside a Promise.all, so rendering the
+   * category screen cost as many round trips as there are categories — each one
+   * a separate COUNT over products. On a slow connection that is the difference
+   * between one wait and twenty.
+   *
+   * @param sellerIds Optional seller scope. Passing the in-range sellers makes the
+   *                  count agree with what tapping the category actually shows;
+   *                  omitting it counts across all sellers.
+   */
+  async getCategoriesWithProductCount(
+    sellerIds?: string[]
+  ): Promise<(Category & { product_count: number })[]> {
     try {
       const categories = await this.getCategories();
 
-      const categoriesWithCount = await Promise.all(
-        categories.map(async (category) => {
-          const { count, error } = await supabase
-            .from('products')
-            .select('*', { count: 'exact', head: true })
-            .eq('category_id', category.id);
+      const { data, error } = await supabase.rpc('get_category_product_counts', {
+        p_seller_ids: sellerIds && sellerIds.length > 0 ? sellerIds : null,
+      });
 
-          return {
-            ...category,
-            product_count: count || 0,
-          };
-        })
+      if (error) {
+        // Counts are decoration; the category list is the content. Degrade to
+        // zeroes rather than failing the screen, which is what the previous
+        // per-category catch effectively did on error.
+        console.warn(
+          '[DynamicCategoryService] Category counts unavailable, returning categories without counts:',
+          error.message
+        );
+        return categories.map(category => ({ ...category, product_count: 0 }));
+      }
+
+      // The RPC only returns categories that have at least one visible product,
+      // so the payload stays proportional to what is actually in stock.
+      const countsByCategoryId = new Map<string, number>(
+        (data || []).map((row: { category_id: string; product_count: number | string }) => [
+          row.category_id,
+          Number(row.product_count) || 0,
+        ])
       );
 
-      return categoriesWithCount;
+      return categories.map(category => ({
+        ...category,
+        product_count: countsByCategoryId.get(category.id) || 0,
+      }));
     } catch (error) {
       console.error('Error fetching categories with product count:', error);
       return [];
@@ -375,6 +449,35 @@ class DynamicCategoryService {
       if (existing) {
         console.log('[DynamicCategoryService] createCategory: Category already exists');
         return existing;
+      }
+
+      // Top-level categories are a closed set.
+      //
+      // Free-text creation here is what produced the duplicate browsable
+      // categories this taxonomy work had to clean up: 'Groceries',
+      // 'food & groceries' and 'Food & Beverages' all existed side by side,
+      // splitting the same products across three departments and making the
+      // category screen unusable. Every new spelling a seller typed became a
+      // new department.
+      //
+      // The canonical set in constants/categories.ts covers general trade
+      // including lines not yet stocked, so a genuinely new department is rare
+      // and should be a deliberate change (add it to the constant AND to the
+      // seed migration), not a side effect of adding one product.
+      //
+      // Subcategories remain creatable via createSubcategory: they are scoped
+      // to a parent, so they cannot fragment the top level.
+      const isCanonical =
+        CANONICAL_CATEGORY_SLUGS.includes(slug) ||
+        CANONICAL_CATEGORY_NAMES.includes(name.trim().toLowerCase());
+
+      if (!isCanonical) {
+        console.warn(
+          '[DynamicCategoryService] createCategory: refusing to create ' +
+            `non-canonical category "${name}". Pick an existing category, or add ` +
+            'it to constants/categories.ts and the taxonomy seed migration.'
+        );
+        return null;
       }
 
       // Get access token for direct fetch
@@ -493,10 +596,30 @@ class DynamicCategoryService {
   }
 
   /**
-   * Migrate old string-based categories to new table
-   * Call this once to migrate existing data
+   * @deprecated DO NOT CALL. Retained for reference only; returns immediately.
+   *
+   * This is the function that created the duplicate-category problem. It reads
+   * every DISTINCT free-text value from products.category and inserts one
+   * `categories` row per value, so misspellings and casing variants each became
+   * their own browsable department ('Groceries', 'food & groceries',
+   * 'Food & Beverages', 'Agiriculture & farming supplies').
+   *
+   * Categories are now a curated set, seeded by
+   * supabase/migrations/20260827000000_seed_canonical_taxonomy.sql, with
+   * products mapped onto it by 20260827000001. Running this again would
+   * resurrect junk departments from any residual non-canonical text and undo
+   * that work.
+   *
+   * To change the taxonomy, edit constants/categories.ts and add a migration.
    */
   async migrateOldCategories(): Promise<void> {
+    console.warn(
+      '[DynamicCategoryService] migrateOldCategories is deprecated and does ' +
+        'nothing. Categories are curated; see the taxonomy seed migration.'
+    );
+    return;
+
+    // eslint-disable-next-line no-unreachable
     try {
       console.log('Starting category migration...');
 
@@ -636,6 +759,14 @@ class DynamicCategoryService {
     this.categoriesCache = [];
     this.subcategoriesCache.clear();
     this.lastFetch = 0;
+
+    // Also drop the persisted copy. Without this, clearing only the in-memory
+    // cache is ineffective: the next getCategories() call reads the stale list
+    // straight back out of AsyncStorage. Fire-and-forget to keep this sync for
+    // existing callers.
+    AsyncStorage.removeItem(this.STORAGE_KEY).catch(() => {
+      /* best effort */
+    });
   }
 
   // ============ Private Helper Methods ============
@@ -644,18 +775,44 @@ class DynamicCategoryService {
     return Date.now() - this.lastFetch < this.CACHE_DURATION;
   }
 
+  /**
+   * Persisted as a timestamped envelope: { savedAt, categories }.
+   *
+   * The previous format was a bare array, which left no way to tell how old the
+   * data was, so getCategories served it forever. Anything that is not a valid
+   * envelope is discarded, which also means any leftover bare-array payload from
+   * the old key is ignored rather than misread.
+   */
   private async saveCategoriesToStorage(categories: Category[]): Promise<void> {
     try {
-      await AsyncStorage.setItem(this.STORAGE_KEY, JSON.stringify(categories));
+      await AsyncStorage.setItem(
+        this.STORAGE_KEY,
+        JSON.stringify({ savedAt: Date.now(), categories })
+      );
     } catch (error) {
       console.warn('Error saving categories to storage:', error);
     }
   }
 
-  private async getCategoriesFromStorage(): Promise<Category[] | null> {
+  private async getCategoriesFromStorage(): Promise<
+    { categories: Category[]; savedAt: number } | null
+  > {
     try {
-      const data = await AsyncStorage.getItem(this.STORAGE_KEY);
-      return data ? JSON.parse(data) : null;
+      const raw = await AsyncStorage.getItem(this.STORAGE_KEY);
+      if (!raw) return null;
+
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        typeof parsed.savedAt !== 'number' ||
+        !Array.isArray(parsed.categories)
+      ) {
+        // Unrecognised or legacy shape -- drop it and refetch.
+        await AsyncStorage.removeItem(this.STORAGE_KEY);
+        return null;
+      }
+
+      return { categories: parsed.categories, savedAt: parsed.savedAt };
     } catch (error) {
       return null;
     }

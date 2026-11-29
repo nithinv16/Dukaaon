@@ -1,14 +1,22 @@
 import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, FlatList, Image, TouchableOpacity, Dimensions } from 'react-native';
-import { Text, Card, ActivityIndicator } from 'react-native-paper';
+import { View, StyleSheet, FlatList, Image, Pressable } from 'react-native';
+import { Text, ActivityIndicator } from 'react-native-paper';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
 import { useRouter } from 'expo-router';
 import { dynamicCategoryService } from '../../services/dynamic/dynamicCategoryService';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { translationService } from '../../services/translationService';
 import { getCategoryImage } from '../../constants/categoryImages';
+import { categoryImageSource, ALL_CATEGORIES_IMAGE } from '../../utils/categoryImage';
+import { RADIUS, SF } from '../../constants/shopfront';
+import { useFontScale } from '../../utils/fontScale';
 
-const { width } = Dimensions.get('window');
-const COLUMN_WIDTH = width * 0.25; // Each column takes ~25% of screen width (showing ~4 columns aka 8 items)
+const TEXTS = {
+    seeAll: 'See All',
+    allCategories: 'All categories',
+    all: 'All',
+};
 
 interface Category {
     id: string;
@@ -22,15 +30,22 @@ interface CategoryCarouselProps {
     title?: string;
     limit?: number;
     showProductCount?: boolean;
+    /** 'grid' = large 3-column grid (home screen); 'carousel' = the old 2-row horizontal list. */
+    layout?: 'grid' | 'carousel';
 }
 
 export function CategoryCarousel({
     title = 'Shop by Category',
     limit = 20, // Increased limit for 2 rows
     showProductCount = false,
+    layout = 'carousel',
 }: CategoryCarouselProps) {
     const router = useRouter();
+    const { t } = useInstantTranslation(TEXTS);
     const { currentLanguage } = useLanguage();
+    const largeText = useFontScale() > 1;
+    const gridTileStyle = largeText ? [styles.gridTile, styles.gridTileWide] : styles.gridTile;
+    const nameLines = largeText ? 3 : 2;
     // OPTIMIZATION: Initialize with cached categories SYNCHRONOUSLY
     const [categories, setCategories] = useState<Category[]>(() => {
         const cached = dynamicCategoryService.getCategoriesSync();
@@ -58,6 +73,12 @@ export function CategoryCarousel({
 
     // Store original (English) categories for re-translation when language changes
     const [originalCategories, setOriginalCategories] = React.useState<Category[]>([]);
+    // English names by id: pictograms are matched on the English name, not the translation.
+    const englishNames = React.useMemo(() => {
+        const map: Record<string, string> = {};
+        for (const cat of originalCategories) map[cat.id] = cat.name;
+        return map;
+    }, [originalCategories]);
 
     // Fetch categories ONCE - do NOT depend on currentLanguage
     useEffect(() => {
@@ -165,6 +186,87 @@ export function CategoryCarousel({
         return chunks;
     }, [categories]);
 
+    const header = (
+        <View style={styles.header}>
+            <Text variant="titleLarge" style={styles.title}>{translatedTitle}</Text>
+            <Pressable
+                onPress={() => router.push('/(main)/screens/categories')}
+                style={styles.seeAllButton}
+                accessibilityRole="button"
+                hitSlop={4}
+            >
+                <Text style={styles.seeAll}>{t.seeAll}</Text>
+                <MaterialCommunityIcons name="chevron-right" size={22} color={SF.awning} />
+            </Pressable>
+        </View>
+    );
+
+    if (layout === 'grid') {
+        // Shopfront grid (DESIGN.md): 4 columns of cream wells showing each
+        // category's own image (DB image_url, else the bundled category image),
+        // the last tile "All". Product owner's choice: keep the original images here.
+        // At Large / Extra Large text, four columns cut names mid-word, so use
+        // three wider columns and a third line, and fill the last row.
+        const columns = largeText ? 3 : 4;
+        const tileCount = Math.ceil(Math.max(1, limit) / columns) * columns;
+        const gridItems = categories.slice(0, Math.max(1, tileCount - 1));
+        if (gridItems.length === 0) {
+            if (!loading) return null; // No data and not loading - hide completely
+            // Static placeholder wells in the grid's shape (nothing moves).
+            return (
+                <View style={styles.grid} accessible={false} importantForAccessibility="no-hide-descendants">
+                    {Array.from({ length: tileCount }, (_, i) => (
+                        <View key={i} style={gridTileStyle}>
+                            <View style={[styles.well, styles.wellPlaceholder]} />
+                        </View>
+                    ))}
+                </View>
+            );
+        }
+        return (
+            <View style={styles.grid}>
+                {gridItems.map((category) => {
+                    return (
+                        <Pressable
+                            key={category.id}
+                            style={gridTileStyle}
+                            android_ripple={{ color: SF.cream2 }}
+                            onPress={() => handleCategoryPress(category)}
+                            accessibilityRole="button"
+                            accessibilityLabel={category.name}
+                        >
+                            <View style={styles.well}>
+                                <Image
+                                    source={categoryImageSource(category, englishNames[category.id])}
+                                    style={styles.wellImage}
+                                    resizeMode="contain"
+                                    accessible={false}
+                                />
+                            </View>
+                            <Text style={styles.gridName} numberOfLines={nameLines}>
+                                {category.name}
+                            </Text>
+                        </Pressable>
+                    );
+                })}
+                <Pressable
+                    style={gridTileStyle}
+                    android_ripple={{ color: SF.cream2 }}
+                    onPress={() => router.push('/(main)/screens/categories')}
+                    accessibilityRole="button"
+                    accessibilityLabel={t.allCategories}
+                >
+                    <View style={styles.well}>
+                        <Image source={ALL_CATEGORIES_IMAGE} style={styles.wellImage} resizeMode="contain" accessible={false} />
+                    </View>
+                    <Text style={styles.gridName} numberOfLines={nameLines}>
+                        {t.all}
+                    </Text>
+                </Pressable>
+            </View>
+        );
+    }
+
     // Show minimal skeleton while loading (title + small indicator)
     // This provides visual feedback without blocking the entire UI
     if (categories.length === 0) {
@@ -175,7 +277,7 @@ export function CategoryCarousel({
                         <Text variant="titleLarge" style={styles.title}>{translatedTitle}</Text>
                     </View>
                     <View style={styles.loadingContainer}>
-                        <ActivityIndicator size="small" color="#FF7D00" />
+                        <ActivityIndicator size="small" color={SF.awning} />
                     </View>
                 </View>
             );
@@ -185,12 +287,7 @@ export function CategoryCarousel({
 
     return (
         <View style={styles.container}>
-            <View style={styles.header}>
-                <Text variant="titleLarge" style={styles.title}>{translatedTitle}</Text>
-                <TouchableOpacity onPress={() => router.push('/(main)/screens/categories')}>
-                    <Text style={styles.seeAll}>See All</Text>
-                </TouchableOpacity>
-            </View>
+            {header}
 
             <FlatList
                 data={chunkedCategories}
@@ -201,11 +298,11 @@ export function CategoryCarousel({
                 renderItem={({ item: chunk }) => (
                     <View style={styles.column}>
                         {chunk.map((category) => (
-                            <TouchableOpacity
+                            <Pressable
                                 key={category.id}
                                 style={styles.cardContainer}
                                 onPress={() => handleCategoryPress(category)}
-                                activeOpacity={0.7}
+                                accessibilityRole="button"
                             >
                                 <View style={styles.imageWrapper}>
                                     <Image
@@ -217,7 +314,7 @@ export function CategoryCarousel({
                                 <Text style={styles.categoryName} numberOfLines={2}>
                                     {category.name}
                                 </Text>
-                            </TouchableOpacity>
+                            </Pressable>
                         ))}
                     </View>
                 )}
@@ -245,46 +342,95 @@ const styles = StyleSheet.create({
     title: {
         fontWeight: '700',
         fontSize: 20,
-        color: '#1A1A1A',
+        color: SF.cocoa,
         letterSpacing: -0.5,
     },
+    seeAllButton: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        minHeight: 48,
+        paddingLeft: 12,
+    },
     seeAll: {
-        color: '#FF7D00',
-        fontSize: 14,
+        color: SF.awning,
+        fontSize: 16,
+        fontWeight: '700',
+    },
+    grid: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        paddingHorizontal: 12,
+        marginTop: 20,
+        rowGap: 6,
+    },
+    gridTileWide: {
+        width: '33.333%',
+    },
+    gridTile: {
+        width: '25%',
+        alignItems: 'center',
+        paddingHorizontal: 4,
+        paddingTop: 2,
+        paddingBottom: 6,
+        borderRadius: RADIUS.lg,
+        overflow: 'hidden',
+    },
+    wellImage: {
+        width: '86%',
+        height: '86%',
+        borderRadius: RADIUS.md,
+    },
+    well: {
+        alignSelf: 'stretch',
+        height: 66,
+        borderRadius: RADIUS.xl,
+        backgroundColor: SF.cream,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    wellPlaceholder: {
+        backgroundColor: SF.wash,
+    },
+    gridName: {
+        marginTop: 6,
+        fontSize: 13.5,
+        lineHeight: 17,
+        color: SF.cocoa,
+        textAlign: 'center',
         fontWeight: '600',
     },
     listContent: {
         paddingHorizontal: 8,
     },
     column: {
-        width: 80, // Fixed width for columns
+        width: 92,
         marginRight: 12,
         gap: 16, // Space between rows
     },
     cardContainer: {
         alignItems: 'center',
         justifyContent: 'flex-start',
-        height: 100, // Fixed height for consistent layout
+        minHeight: 112,
     },
     imageWrapper: {
         width: 64,
         height: 64,
         borderRadius: 32, // Circular
-        backgroundColor: '#F0F0F0',
+        backgroundColor: SF.wash,
         overflow: 'hidden',
         marginBottom: 8,
         borderWidth: 1,
-        borderColor: '#EFEFEF',
+        borderColor: SF.line,
     },
     image: {
         width: '100%',
         height: '100%',
     },
     categoryName: {
-        fontSize: 11,
-        color: '#333',
+        fontSize: 14,
+        color: SF.ink,
         textAlign: 'center',
         fontWeight: '500',
-        lineHeight: 14,
+        lineHeight: 18,
     },
 });

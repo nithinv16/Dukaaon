@@ -44,11 +44,18 @@ module.exports = function(api) {
       // module-resolver plugin removed as aliasing is handled in metro.config.js
       'react-native-paper/babel',
       '@babel/plugin-transform-class-static-block'
-      // Note: Console log removal is handled by ProGuard in release builds
+      // babel-preset-expo adds the Reanimated/worklets plugin itself, after these.
     ],
     env: {
       test: {
         plugins: [dynamicImportToRequireForJest]
+      },
+      // Strip console.log/info/debug from production JS bundles (Metro sets
+      // NODE_ENV/BABEL_ENV=production for release and EAS builds). ProGuard/R8
+      // only shrinks Java/Kotlin code and never touches the JS bundle.
+      // console.error and console.warn are kept for crash reporting.
+      production: {
+        plugins: [['transform-remove-console', { exclude: ['error', 'warn'] }]]
       }
     }
   };

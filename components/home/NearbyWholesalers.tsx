@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { View, Text, StyleSheet, ActivityIndicator, FlatList, Pressable, ViewToken, Image, Animated } from 'react-native';
-import { Card, Button } from 'react-native-paper';
+import { View, Text, StyleSheet, ActivityIndicator, FlatList, Pressable, ViewToken, Image, Platform } from 'react-native';
 import { useRouter } from 'expo-router';
-import { useLocationStore } from '../../store/location';
+import { useLocationStore, clampDistance, MIN_DISTANCE_KM, MAX_DISTANCE_KM } from '../../store/location';
+import { userFacingError } from '../../utils/userFacingError';
 import { useAuthStore } from '../../store/auth';
 import { SellersDataService } from '../../services/data/SellersDataService';
 import Slider from '@react-native-community/slider';
@@ -10,35 +10,268 @@ import { useInstantTranslation } from '../../hooks/useInstantTranslation';
 import { translationService } from '../../services/translationService';
 import { useSellerPrefetch } from '../../hooks/useSellerPrefetch';
 import { useLanguage } from '../../contexts/LanguageContext';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { SF, RADIUS, SPACE, MIN_TOUCH } from '../../constants/shopfront';
+import { SectionHeader } from './SectionHeader';
 
 // Add optional title prop and userId for defensive checks
 interface NearbyWholesalersProps {
   showTitle?: boolean;
   userId?: string;
+  /** Show the distance slider/chips (default true). Home shows only one distance control. */
+  showDistanceControl?: boolean;
 }
+
+const DISTANCE_TEXTS = {
+  within: 'Showing sellers within {km} km',
+  km: 'km',
+  distance: 'Distance',
+};
+const DISTANCE_CHIPS = [10, 25, 50, 75, 100];
+const SCALE_MARKS = [MIN_DISTANCE_KM, 25, 50, 75, MAX_DISTANCE_KM];
+// The native slider draws its track inset from the view edges by about the thumb
+// radius; scale labels use the same inset so each number sits under its position.
+const SLIDER_INSET = Platform.OS === 'android' ? 15 : 12;
+const SCALE_LABEL_WIDTH = 40;
+
+/**
+ * The single distance setting (store/location.ts distanceFilter, 1-100 km):
+ * a slider with aligned scale labels plus big quick-pick chips.
+ */
+export function DistanceControl({ value, onChange }: { value: number; onChange: (km: number) => void }) {
+  const { t } = useInstantTranslation(DISTANCE_TEXTS);
+  const [dragValue, setDragValue] = useState<number | null>(null);
+  const [trackWidth, setTrackWidth] = useState(0);
+  const shown = Math.round(dragValue ?? value);
+  const usable = Math.max(0, trackWidth - 2 * SLIDER_INSET);
+  const posFor = (km: number) =>
+    SLIDER_INSET + ((km - MIN_DISTANCE_KM) / (MAX_DISTANCE_KM - MIN_DISTANCE_KM)) * usable;
+
+  return (
+    <View style={distanceStyles.container}>
+      <Text style={distanceStyles.valueText}>{t.within.replace('{km}', String(shown))}</Text>
+      <View onLayout={(e) => setTrackWidth(e.nativeEvent.layout.width)}>
+        <Slider
+          value={value}
+          minimumValue={MIN_DISTANCE_KM}
+          maximumValue={MAX_DISTANCE_KM}
+          step={1}
+          onValueChange={(v: number) => setDragValue(v)}
+          onSlidingComplete={(v: number) => {
+            setDragValue(null);
+            onChange(clampDistance(v));
+          }}
+          minimumTrackTintColor={SF.awning}
+          maximumTrackTintColor={SF.line}
+          thumbTintColor={SF.awning}
+          style={distanceStyles.slider}
+          accessibilityLabel={t.distance}
+        />
+        {trackWidth > 0 && (
+          <View style={distanceStyles.scale} pointerEvents="none">
+            {SCALE_MARKS.map((km) => (
+              <Text
+                key={km}
+                style={[distanceStyles.scaleLabel, { left: posFor(km) - SCALE_LABEL_WIDTH / 2 }]}
+              >
+                {km}
+              </Text>
+            ))}
+          </View>
+        )}
+      </View>
+      <View style={distanceStyles.chips}>
+        {DISTANCE_CHIPS.map((km) => {
+          const active = shown === km;
+          return (
+            <Pressable
+              key={km}
+              onPress={() => onChange(km)}
+              android_ripple={{ color: SF.cream2 }}
+              style={[distanceStyles.chip, active && distanceStyles.chipActive]}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+            >
+              <Text style={[distanceStyles.chipText, active && distanceStyles.chipTextActive]}>
+                {km} {t.km}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
+const distanceStyles = StyleSheet.create({
+  container: {
+    paddingHorizontal: SPACE.lg,
+    marginBottom: SPACE.sm,
+  },
+  valueText: {
+    fontSize: 16,
+    lineHeight: 22,
+    fontWeight: '600',
+    color: SF.cocoa,
+    marginBottom: 2,
+  },
+  slider: {
+    height: 44,
+  },
+  scale: {
+    height: 20,
+    position: 'relative',
+  },
+  scaleLabel: {
+    position: 'absolute',
+    top: 0,
+    width: SCALE_LABEL_WIDTH,
+    textAlign: 'center',
+    fontSize: 14,
+    color: SF.ink2,
+  },
+  chips: {
+    flexDirection: 'row',
+    gap: 6,
+    marginTop: 10,
+  },
+  chip: {
+    flex: 1,
+    minHeight: MIN_TOUCH,
+    minWidth: 48,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
+    overflow: 'hidden',
+  },
+  chipActive: {
+    backgroundColor: SF.awning,
+  },
+  chipText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: SF.cocoa,
+    textAlign: 'center',
+  },
+  chipTextActive: {
+    color: SF.paper,
+    fontWeight: '700',
+  },
+});
 
 // Original texts for translation - defined outside component for stability
 const ORIGINAL_TEXTS = {
-  nearbyText: "Nearby Wholesalers",
+  nearbyText: "Nearby wholesalers",
+  seeAll: "See all",
   loadingText: "Loading wholesalers...",
   kmAwayText: "km away",
   noneFoundText: "No wholesalers found nearby",
   kmLabel: "km",
   gettingLocation: "Getting your location...",
+  locationNotFound: "We could not find your location. Turn on location and tap Retry.",
   pleaseLogin: "Please log in to see nearby wholesalers",
   viewAll: "View All Wholesalers",
-  addressNotAvailable: "Address not available"
+  addressNotAvailable: "Address not available",
+  loadFailed: "Could not load sellers. Please try again.",
+  retry: "Retry",
+  shop: "Shop",
 };
 
-export function NearbyWholesalers({ showTitle = false, userId: propUserId }: NearbyWholesalersProps) {
+const CARD_WIDTH = 220;
+const CARD_GAP = 12;
+
+// Wholesaler tile: the shop's photo when it has one, otherwise a cream panel
+// with a shop icon (no stock photo standing in for every seller). No shadow,
+// no border; press shows the cream ripple. Module scope (not inside the
+// section's render) so it is not remounted on every render; translated
+// strings arrive as props, so a language change re-renders it.
+type WholesalerCardProps = {
+  wholesaler: any;
+  address: string;
+  shopLabel: string;
+  kmLabel: string;
+  onOpen: (sellerId: string) => void;
+  onPrefetch: (sellerId: string) => void;
+};
+
+const WholesalerCard = React.memo(function WholesalerCard({
+  wholesaler,
+  address,
+  shopLabel,
+  kmLabel,
+  onOpen,
+  onPrefetch,
+}: WholesalerCardProps) {
+  const photo = wholesaler.image_url || wholesaler.business_details?.image_url;
+  const [photoFailed, setPhotoFailed] = useState(false);
+  const name = wholesaler.seller_details?.business_name || wholesaler.business_details?.shopName || shopLabel;
+  const distance = (() => {
+    const value = typeof wholesaler.distance === 'number' ? wholesaler.distance : parseFloat(wholesaler.distance);
+    return isNaN(value) ? null : value.toFixed(1);
+  })();
+
+  return (
+    <Pressable
+      onPress={() => onOpen(wholesaler.id)}
+      // Start loading the seller's page as soon as the finger is down, so a
+      // slow tap is never swallowed by a long-press handler.
+      onPressIn={() => onPrefetch(wholesaler.id)}
+      android_ripple={{ color: SF.cream2 }}
+      style={styles.card}
+      accessibilityRole="button"
+      accessibilityLabel={[name, distance ? `${distance} ${kmLabel}` : null].filter(Boolean).join(', ')}
+    >
+      <View style={styles.imageContainer}>
+        {photo && !photoFailed ? (
+          <Image
+            source={{ uri: photo }}
+            style={styles.cardImage}
+            resizeMode="cover"
+            onError={() => setPhotoFailed(true)}
+          />
+        ) : (
+          <MaterialCommunityIcons name="storefront-outline" size={40} color={SF.awning} />
+        )}
+        {distance !== null && (
+          <View style={styles.distanceBadge}>
+            <Text style={styles.distanceText}>
+              {distance} {kmLabel}
+            </Text>
+          </View>
+        )}
+      </View>
+      <View style={styles.cardContent}>
+        <Text numberOfLines={2} style={styles.shopName}>
+          {name}
+        </Text>
+        {(wholesaler.seller_details?.description || wholesaler.description) && (
+          <Text style={styles.description} numberOfLines={1}>
+            {wholesaler.seller_details?.description || wholesaler.description}
+          </Text>
+        )}
+        <Text style={styles.address} numberOfLines={1}>
+          {address}
+        </Text>
+      </View>
+    </Pressable>
+  );
+});
+
+
+export function NearbyWholesalers({ showTitle = false, userId: propUserId, showDistanceControl = true }: NearbyWholesalersProps) {
   // Use stable selector to prevent re-renders when user object reference changes
   // but the ID stays the same
   const storeUserId = useAuthStore((state) => state.user?.id);
   const userId = propUserId || storeUserId;
   const router = useRouter();
   const { userLocation, distanceFilter, setDistanceFilter } = useLocationStore();
+  const locationFailed = useLocationStore((state) => state.locationFailed);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [wholesalers, setWholesalers] = useState<any[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const requestIdRef = useRef(0);
 
   // Use instant translation hook - provides cached translations immediately
   const { t } = useInstantTranslation(ORIGINAL_TEXTS);
@@ -53,7 +286,7 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
   }, [currentLanguage]);
 
   // Prefetch hook for visible wholesalers - Requirements 3.1, 3.2
-  const { prefetchVisible, onLongPress } = useSellerPrefetch({ enabled: true });
+  const { prefetchVisible, onLongPress: prefetchNow } = useSellerPrefetch({ enabled: true });
 
   // Track visible items for prefetching
   const viewabilityConfig = useRef({
@@ -65,18 +298,12 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
   // Initialize from store's distanceFilter
   const initialDistance = typeof distanceFilter === 'number' && distanceFilter > 0 ? distanceFilter : 50;
   const [localDistanceFilter, setLocalDistanceFilter] = useState<number>(initialDistance);
-  const [isSliding, setIsSliding] = useState<boolean>(false);
-  const [thumbPosition, setThumbPosition] = useState<number>(((initialDistance - 1) / (100 - 1)) * 100);
-  const [sliderWidth, setSliderWidth] = useState<number>(0);
 
   // Sync with store when distanceFilter changes, with better safeguards
   useEffect(() => {
     // Ensure we always have a valid number
     const safeDistance = typeof distanceFilter === 'number' && distanceFilter > 0 ? distanceFilter : 50;
     setLocalDistanceFilter(safeDistance);
-    // Update thumb position when distance changes
-    const percentage = ((safeDistance - 1) / (100 - 1)) * 100;
-    setThumbPosition(percentage);
   }, [distanceFilter]);
 
   // Use the local distance filter as the safe value with additional safeguard
@@ -102,31 +329,21 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
     // Create a key from fetch parameters to detect duplicates
     const fetchKey = `${userLocation.latitude.toFixed(3)}_${userLocation.longitude.toFixed(3)}_${safeDistanceFilter}`;
 
-    // Skip if we're already fetching or if parameters haven't changed
-    if (isFetchingRef.current || lastFetchParamsRef.current === fetchKey) {
-      console.log('[NearbyWholesalers] Skipping duplicate fetch');
+    // Skip if parameters haven't changed. A newer request always wins: stale
+    // responses are dropped inside fetchNearbyWholesalers (requestIdRef).
+    if (lastFetchParamsRef.current === fetchKey) {
       return;
     }
 
     let isMounted = true;
-    isFetchingRef.current = true;
     lastFetchParamsRef.current = fetchKey;
     setIsLoading(true);
 
-    const loadData = async () => {
-      try {
-        await fetchNearbyWholesalers();
-      } catch (error) {
-        console.error('[NearbyWholesalers] Fetch error:', error);
-      } finally {
-        if (isMounted) {
-          setIsLoading(false);
-          isFetchingRef.current = false;
-        }
-      }
-    };
-
-    loadData();
+    fetchNearbyWholesalers(safeDistanceFilter)
+      .catch((error) => console.error('[NearbyWholesalers] Fetch error:', error))
+      .finally(() => {
+        if (isMounted) setIsLoading(false);
+      });
 
     return () => {
       isMounted = false;
@@ -186,24 +403,13 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
       console.log(`[NearbyWholesalers] Background translation to ${lang}`);
       const textsToTranslate: string[] = [];
       const indexMap: {
-        shopNameIdx: number;
-        sellerBusinessNameIdx: number | null;
         businessAddressIdx: number | null;
         sellerAddressIdx: number | null;
         descriptionIdx: number | null;
       }[] = [];
 
       for (const wholesaler of wholesalersToTranslate) {
-        const shopNameIdx = textsToTranslate.length;
-        textsToTranslate.push(wholesaler.business_details.shopName);
-
-        // Also translate seller_details.business_name if different from shopName
-        let sellerBusinessNameIdx: number | null = null;
-        if (wholesaler.seller_details?.business_name &&
-          wholesaler.seller_details.business_name !== wholesaler.business_details.shopName) {
-          sellerBusinessNameIdx = textsToTranslate.length;
-          textsToTranslate.push(wholesaler.seller_details.business_name);
-        }
+        // Shop and seller names are proper nouns: shown as the seller typed them, never machine-translated.
 
         // Translate business_details.address (extract string from any format)
         let businessAddressIdx: number | null = null;
@@ -229,14 +435,13 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
           textsToTranslate.push(description.trim());
         }
 
-        indexMap.push({ shopNameIdx, sellerBusinessNameIdx, businessAddressIdx, sellerAddressIdx, descriptionIdx });
+        indexMap.push({ businessAddressIdx, sellerAddressIdx, descriptionIdx });
       }
 
       const results = await translationService.translateBatch(textsToTranslate, lang as any);
 
       const translatedWholesalers = wholesalersToTranslate.map((wholesaler: any, i: number) => {
-        const { shopNameIdx, sellerBusinessNameIdx, businessAddressIdx, sellerAddressIdx, descriptionIdx } = indexMap[i];
-        const translatedShopName = results[shopNameIdx]?.translatedText || wholesaler.business_details.shopName;
+        const { businessAddressIdx, sellerAddressIdx, descriptionIdx } = indexMap[i];
 
         // Get original address strings for fallback
         const originalBusinessAddress = extractAddressString(wholesaler.business_details?.address);
@@ -257,16 +462,11 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
           ...wholesaler,
           business_details: {
             ...wholesaler.business_details,
-            shopName: translatedShopName,
             // Store translated address as string (overrides original object/string)
             address: translatedBusinessAddress || wholesaler.business_details?.address,
           },
           seller_details: {
             ...wholesaler.seller_details,
-            // Use translated seller business name if we translated it, otherwise use the same as shopName
-            business_name: sellerBusinessNameIdx !== null
-              ? (results[sellerBusinessNameIdx]?.translatedText || wholesaler.seller_details.business_name)
-              : translatedShopName,
             // Store translated address as string (overrides original object/string)
             address: translatedSellerAddress || wholesaler.seller_details?.address,
             // Store translated description
@@ -294,9 +494,10 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
     }
 
     const distanceToUse = overrideDistance ?? safeDistanceFilter;
+    const requestId = ++requestIdRef.current;
 
     try {
-      console.log(`[NearbyWholesalers] Fetching wholesalers within ${distanceToUse} km`);
+      setLoadError(null);
 
       // Use SellersDataService with cache-first strategy
       const result = await SellersDataService.fetchNearbySellers({
@@ -307,8 +508,14 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
         useCache: false, // Disable cache when explicitly fetching
       });
 
+      if (requestId !== requestIdRef.current) return; // a newer distance was chosen
+
       if (result.error) {
         console.error('[NearbyWholesalers] Error fetching wholesalers:', result.error);
+        if (result.sellers.length === 0) {
+          // A failed request is not "no wholesalers nearby": show Retry instead.
+          throw new Error(result.error);
+        }
       }
 
       // Format sellers for display
@@ -354,9 +561,17 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
       console.error('[NearbyWholesalers] Error fetching nearby wholesalers:', error);
       // Try to get cached data as fallback
       try {
-        const cachedResult = await SellersDataService.getCachedSellers(userId || '', 'wholesaler');
-        if (cachedResult) {
-          console.log('[NearbyWholesalers] Using cached data as fallback');
+        // Pass location + radius so only a cache entry for THIS radius is
+        // reused. Without them a cached wider-radius result could be shown,
+        // surfacing wholesalers outside the current distance filter.
+        const cachedResult = await SellersDataService.getCachedSellers(
+          userId || '',
+          'wholesaler',
+          userLocation,
+          distanceToUse
+        );
+        if (requestId !== requestIdRef.current) return;
+        if (cachedResult && cachedResult.sellers.length > 0) {
           const formattedWholesalers = cachedResult.sellers.map((seller: any) => ({
             id: seller.user_id,
             business_details: {
@@ -384,10 +599,12 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
         } else {
           setWholesalers([]);
           setOriginalWholesalers([]);
+          setLoadError(userFacingError(error, ORIGINAL_TEXTS.loadFailed));
         }
       } catch {
         setWholesalers([]);
         setOriginalWholesalers([]);
+        setLoadError(userFacingError(error, ORIGINAL_TEXTS.loadFailed));
       }
     }
   }, [userLocation, safeDistanceFilter, userId]); // Removed currentLanguage
@@ -430,24 +647,13 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
         // Collect all texts to translate in a single batch
         const textsToTranslate: string[] = [];
         const indexMap: {
-          shopNameIdx: number;
-          sellerBusinessNameIdx: number | null;
           businessAddressIdx: number | null;
           sellerAddressIdx: number | null;
           descriptionIdx: number | null;
         }[] = [];
 
         for (const wholesaler of originalWholesalers) {
-          const shopNameIdx = textsToTranslate.length;
-          textsToTranslate.push(wholesaler.business_details.shopName);
-
-          // Also translate seller_details.business_name if different from shopName
-          let sellerBusinessNameIdx: number | null = null;
-          if (wholesaler.seller_details?.business_name &&
-            wholesaler.seller_details.business_name !== wholesaler.business_details.shopName) {
-            sellerBusinessNameIdx = textsToTranslate.length;
-            textsToTranslate.push(wholesaler.seller_details.business_name);
-          }
+          // Shop and seller names are proper nouns: shown as the seller typed them, never machine-translated.
 
           // Translate business_details.address (extract string from any format)
           let businessAddressIdx: number | null = null;
@@ -473,7 +679,7 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
             textsToTranslate.push(description.trim());
           }
 
-          indexMap.push({ shopNameIdx, sellerBusinessNameIdx, businessAddressIdx, sellerAddressIdx, descriptionIdx });
+          indexMap.push({ businessAddressIdx, sellerAddressIdx, descriptionIdx });
         }
 
         // Single batch API call for all translations
@@ -483,8 +689,7 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
 
         // Apply translations
         const translatedWholesalers = originalWholesalers.map((wholesaler: any, i: number) => {
-          const { shopNameIdx, sellerBusinessNameIdx, businessAddressIdx, sellerAddressIdx, descriptionIdx } = indexMap[i];
-          const translatedShopName = results[shopNameIdx]?.translatedText || wholesaler.business_details.shopName;
+          const { businessAddressIdx, sellerAddressIdx, descriptionIdx } = indexMap[i];
 
           // Get original address strings for fallback
           const originalBusinessAddress = extractAddressString(wholesaler.business_details?.address);
@@ -505,16 +710,11 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
             ...wholesaler,
             business_details: {
               ...wholesaler.business_details,
-              shopName: translatedShopName,
               // Store translated address as string (overrides original object/string)
               address: translatedBusinessAddress || wholesaler.business_details?.address,
             },
             seller_details: {
               ...wholesaler.seller_details,
-              // Use translated seller business name if we translated it, otherwise use the same as shopName
-              business_name: sellerBusinessNameIdx !== null
-                ? (results[sellerBusinessNameIdx]?.translatedText || wholesaler.seller_details.business_name)
-                : translatedShopName,
               // Store translated address as string (overrides original object/string)
               address: translatedSellerAddress || wholesaler.seller_details?.address,
               // Store translated description
@@ -568,12 +768,7 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
       return wholesaler.business_details.address;
     }
 
-    // Use coordinates as fallback if available
-    if (wholesaler.seller_details) {
-      if (wholesaler.seller_details.latitude && wholesaler.seller_details.longitude) {
-        return `Lat: ${wholesaler.seller_details.latitude.toFixed(4)}, Lng: ${wholesaler.seller_details.longitude.toFixed(4)}`;
-      }
-    }
+    // (Raw "Lat/Lng" coordinates are not an address a shopkeeper can use.)
 
     // Final fallback - use translated text
     return t.addressNotAvailable;
@@ -599,88 +794,40 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
    * Handle long press on wholesaler card - Requirements 3.2
    * Triggers high-priority prefetch
    */
-  const handleLongPress = useCallback((sellerId: string) => {
-    onLongPress(sellerId);
-  }, [onLongPress]);
+  const prefetchSeller = useCallback((sellerId: string) => {
+    prefetchNow(sellerId);
+  }, [prefetchNow]);
 
-  // Wholesaler Card Component with Animation
-  const WholesalerCard = React.memo(({ wholesaler }: { wholesaler: any }) => {
-    const scaleAnim = useRef(new Animated.Value(1)).current;
+  const openSeller = useCallback((sellerId: string) => {
+    router.push(`/(main)/screens/category/${sellerId}`);
+  }, [router]);
 
-    const onPressIn = () => {
-      Animated.spring(scaleAnim, {
-        toValue: 0.95,
-        useNativeDriver: true,
-        friction: 5,
-        tension: 40
-      }).start();
-    };
-
-    const onPressOut = () => {
-      Animated.spring(scaleAnim, {
-        toValue: 1,
-        useNativeDriver: true,
-        friction: 5,
-        tension: 40
-      }).start();
-    };
-
-    return (
-      <Pressable
-        onPress={() => router.push(`/(main)/screens/category/${wholesaler.id}`)}
-        onLongPress={() => handleLongPress(wholesaler.id)}
-        onPressIn={onPressIn}
-        onPressOut={onPressOut}
-        delayLongPress={300}
-        style={{ marginRight: 16 }}
-      >
-        <Animated.View style={[styles.card, { transform: [{ scale: scaleAnim }] }]}>
-          <View style={styles.imageContainer}>
-            <Image
-              source={{
-                uri: wholesaler.image_url ||
-                  wholesaler.business_details?.image_url ||
-                  'https://via.placeholder.com/240x140?text=No+Image'
-              }}
-              style={styles.cardImage}
-              resizeMode="cover"
-            />
-            <View style={styles.distanceBadge}>
-              <Text style={styles.distanceText}>
-                {(() => {
-                  let distanceValue = wholesaler.distance;
-                  if (typeof distanceValue === 'number') return distanceValue.toFixed(1);
-                  if (typeof distanceValue === 'string') {
-                    const parsed = parseFloat(distanceValue);
-                    return isNaN(parsed) ? '0.0' : parsed.toFixed(1);
-                  }
-                  return '0.0';
-                })()} {t.kmLabel}
-              </Text>
-            </View>
-          </View>
-          <View style={styles.cardContent}>
-            <Text numberOfLines={1} style={styles.shopName}>
-              {wholesaler.seller_details?.business_name || wholesaler.business_details?.shopName || 'Shop'}
-            </Text>
-            {(wholesaler.seller_details?.description || wholesaler.description) && (
-              <Text style={styles.description} numberOfLines={1}>
-                {wholesaler.seller_details?.description || wholesaler.description}
-              </Text>
-            )}
-            <Text style={styles.address} numberOfLines={1}>
-              {getFormattedAddress(wholesaler)}
-            </Text>
-          </View>
-        </Animated.View>
-      </Pressable>
-    );
-  });
-
-  // Render individual wholesaler card
+  // Render individual wholesaler card. Deps include the translated labels so
+  // the list re-renders its cards when the language changes.
   const renderWholesalerCard = useCallback(({ item }: { item: any }) => (
-    <WholesalerCard wholesaler={item} />
-  ), []);
+    <WholesalerCard
+      wholesaler={item}
+      address={getFormattedAddress(item)}
+      shopLabel={t.shop}
+      kmLabel={t.kmLabel}
+      onOpen={openSeller}
+      onPrefetch={prefetchSeller}
+    />
+  ), [getFormattedAddress, t.shop, t.kmLabel, openSeller, prefetchSeller]);
+
+  const handleDistanceChange = (km: number) => {
+    const next = clampDistance(km);
+    setLocalDistanceFilter(next);
+    SellersDataService.invalidateCache();
+    // The store is the one distance setting; the fetch effect reacts to it.
+    setDistanceFilter(next);
+  };
+
+  const retryLoad = () => {
+    lastFetchParamsRef.current = null;
+    SellersDataService.invalidateCache();
+    setFetchTrigger((n) => n + 1);
+  };
 
   // Defensive data check: Don't render if user is not logged in
   if (!userId) {
@@ -698,16 +845,30 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
     return (
       <View style={styles.section}>
         {showTitle && (
-          <View style={styles.headerContainer}>
-            <Text style={styles.sectionTitle}>
-              {t.nearbyText}
-            </Text>
+          <SectionHeader
+            title={t.nearbyText}
+            actionLabel={t.seeAll}
+            onAction={() => router.push('/(main)/screens/sellers?type=wholesaler')}
+          />
+        )}
+        {locationFailed ? (
+          <View style={styles.errorContainer}>
+            <Text style={styles.errorMessage}>{t.locationNotFound}</Text>
+            <Pressable
+              onPress={() => useLocationStore.getState().getCurrentLocation(true)}
+              android_ripple={{ color: SF.cream2 }}
+              style={styles.retryButton}
+              accessibilityRole="button"
+            >
+              <Text style={styles.retryText}>{t.retry}</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <View style={styles.locationLoadingContainer}>
+            <ActivityIndicator size="small" color={SF.awning} />
+            <Text style={styles.locationLoadingText}>{t.gettingLocation}</Text>
           </View>
         )}
-        <View style={styles.locationLoadingContainer}>
-          <ActivityIndicator size="small" color="#FF7D00" />
-          <Text style={styles.locationLoadingText}>{t.gettingLocation}</Text>
-        </View>
       </View>
     );
   }
@@ -715,195 +876,28 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
   return (
     <View style={styles.section}>
       {showTitle && (
-        <View style={styles.headerContainer}>
-          <Text style={styles.sectionTitle}>
-            {t.nearbyText}
-          </Text>
-        </View>
+        <SectionHeader
+          title={t.nearbyText}
+          actionLabel={t.seeAll}
+          onAction={() => router.push('/(main)/screens/sellers?type=wholesaler')}
+        />
       )}
 
-      <View style={styles.sliderContainer}>
-        <View
-          style={styles.sliderWrapper}
-          onLayout={(event) => {
-            const { width } = event.nativeEvent.layout;
-            setSliderWidth(width);
-          }}
-        >
-          <Slider
-            value={localDistanceFilter}
-            onValueChange={(value: number) => {
-              setLocalDistanceFilter(value);
-              setDistanceFilter(value);
-              // Calculate thumb position for popup
-              if (sliderWidth > 0) {
-                const percentage = ((value - 1) / (100 - 1)) * 100;
-                setThumbPosition(percentage);
-              }
-            }}
-            onSlidingStart={() => {
-              setIsSliding(true);
-              // Calculate initial position
-              if (sliderWidth > 0) {
-                const percentage = ((localDistanceFilter - 1) / (100 - 1)) * 100;
-                setThumbPosition(percentage);
-              }
-            }}
-            onSlidingComplete={(value: number) => {
-              setIsSliding(false);
-              // Clear the last fetch params to allow a fresh fetch with the new distance
-              lastFetchParamsRef.current = null;
-              // Invalidate the cache to ensure fresh data
-              SellersDataService.invalidateCache();
-              // Show loading state and directly fetch with the new distance
-              setIsLoading(true);
-              console.log(`[NearbyWholesalers] Slider complete - distance set to ${value}km, fetching directly`);
-              fetchNearbyWholesalers(value).finally(() => setIsLoading(false));
-            }}
-            minimumValue={1}
-            maximumValue={100}
-            step={1}
-            style={styles.slider}
-            minimumTrackTintColor="#FF7D00"
-            maximumTrackTintColor="#EAEAEA"
-            thumbTintColor="transparent"
-          />
-          {/* Custom thumb overlay */}
-          <View
-            style={[
-              styles.customThumbOverlay,
-              { left: `${thumbPosition}%`, marginLeft: -20 }
-            ]}
-          >
-            <View style={styles.customThumb}>
-              <Text style={styles.thumbText}>
-                {localDistanceFilter.toFixed(0)}
-              </Text>
-            </View>
-          </View>
-          {/* Popup while sliding */}
-          {isSliding && (
-            <View
-              style={[
-                styles.popupContainer,
-                { left: `${thumbPosition}%`, marginLeft: -30 }
-              ]}
-            >
-              <View style={styles.popup}>
-                <Text style={styles.popupText}>
-                  {localDistanceFilter.toFixed(0)} {t.kmLabel}
-                </Text>
-              </View>
-              <View style={styles.popupArrow} />
-            </View>
-          )}
-        </View>
-        <View style={styles.sliderLabels}>
-          <Text style={styles.sliderScaleLabel}>5</Text>
-          <Text style={styles.sliderScaleLabel}>10</Text>
-          <Text style={styles.sliderScaleLabel}>20</Text>
-          <Text style={styles.sliderScaleLabel}>30</Text>
-          <Text style={styles.sliderScaleLabel}>40</Text>
-          <Text style={styles.sliderScaleLabel}>50</Text>
-          <Text style={styles.sliderScaleLabel}>60</Text>
-          <Text style={styles.sliderScaleLabel}>70</Text>
-          <Text style={styles.sliderScaleLabel}>80</Text>
-          <Text style={styles.sliderScaleLabel}>90</Text>
-          <Text style={styles.sliderMaxLabel}>100 {t.kmLabel}</Text>
-        </View>
-        <View style={styles.quickAccessButtons}>
-          <Button
-            compact
-            mode="outlined"
-            onPress={() => {
-              setLocalDistanceFilter(10);
-              setDistanceFilter(10);
-              lastFetchParamsRef.current = null;
-              SellersDataService.invalidateCache();
-              setIsLoading(true);
-              fetchNearbyWholesalers(10).finally(() => setIsLoading(false));
-            }}
-            style={[styles.quickButton, localDistanceFilter === 10 && styles.activeQuickButton]}
-            labelStyle={styles.quickButtonLabel}
-            contentStyle={styles.quickButtonContent}
-          >
-            10
-          </Button>
-          <Button
-            compact
-            mode="outlined"
-            onPress={() => {
-              setLocalDistanceFilter(25);
-              setDistanceFilter(25);
-              lastFetchParamsRef.current = null;
-              SellersDataService.invalidateCache();
-              setIsLoading(true);
-              fetchNearbyWholesalers(25).finally(() => setIsLoading(false));
-            }}
-            style={[styles.quickButton, localDistanceFilter === 25 && styles.activeQuickButton]}
-            labelStyle={styles.quickButtonLabel}
-            contentStyle={styles.quickButtonContent}
-          >
-            25
-          </Button>
-          <Button
-            compact
-            mode="outlined"
-            onPress={() => {
-              setLocalDistanceFilter(50);
-              setDistanceFilter(50);
-              lastFetchParamsRef.current = null;
-              SellersDataService.invalidateCache();
-              setIsLoading(true);
-              fetchNearbyWholesalers(50).finally(() => setIsLoading(false));
-            }}
-            style={[styles.quickButton, localDistanceFilter === 50 && styles.activeQuickButton]}
-            labelStyle={styles.quickButtonLabel}
-            contentStyle={styles.quickButtonContent}
-          >
-            50
-          </Button>
-          <Button
-            compact
-            mode="outlined"
-            onPress={() => {
-              setLocalDistanceFilter(75);
-              setDistanceFilter(75);
-              lastFetchParamsRef.current = null;
-              SellersDataService.invalidateCache();
-              setIsLoading(true);
-              fetchNearbyWholesalers(75).finally(() => setIsLoading(false));
-            }}
-            style={[styles.quickButton, localDistanceFilter === 75 && styles.activeQuickButton]}
-            labelStyle={styles.quickButtonLabel}
-            contentStyle={styles.quickButtonContent}
-          >
-            75
-          </Button>
-          <Button
-            compact
-            mode="outlined"
-            onPress={() => {
-              setLocalDistanceFilter(100);
-              setDistanceFilter(100);
-              lastFetchParamsRef.current = null;
-              SellersDataService.invalidateCache();
-              setIsLoading(true);
-              fetchNearbyWholesalers(100).finally(() => setIsLoading(false));
-            }}
-            style={[styles.quickButton, localDistanceFilter === 100 && styles.activeQuickButton]}
-            labelStyle={styles.quickButtonLabel}
-            contentStyle={styles.quickButtonContent}
-          >
-            100
-          </Button>
-        </View>
-      </View>
+      {showDistanceControl && (
+        <DistanceControl value={safeDistanceFilter} onChange={handleDistanceChange} />
+      )}
 
       {isLoading && wholesalers.length === 0 ? (
         <View style={styles.loadingContainer}>
-          <ActivityIndicator size="small" color="#FF7D00" />
+          <ActivityIndicator size="small" color={SF.awning} />
           <Text style={styles.loadingText}>{t.loadingText}</Text>
+        </View>
+      ) : loadError && wholesalers.length === 0 ? (
+        <View style={styles.errorContainer}>
+          <Text style={styles.errorMessage}>{loadError}</Text>
+          <Pressable onPress={retryLoad} android_ripple={{ color: SF.cream2 }} style={styles.retryButton} accessibilityRole="button">
+            <Text style={styles.retryText}>{t.retry}</Text>
+          </Pressable>
         </View>
       ) : wholesalers.length === 0 ? (
         <View style={styles.emptyContainer}>
@@ -925,25 +919,23 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
           removeClippedSubviews={true}
           updateCellsBatchingPeriod={50}
           getItemLayout={(data, index) => ({
-            length: 212, // card width (200) + margin (12)
-            offset: 212 * index,
+            length: CARD_WIDTH + CARD_GAP, // card width + the Pressable's marginRight
+            offset: (CARD_WIDTH + CARD_GAP) * index,
             index,
           })}
         />
       )}
 
-      {!isLoading && wholesalers.length > 0 && (
-        <View style={styles.viewAllContainer}>
-          <Button
-            mode="outlined"
-            onPress={() => router.push('/(main)/screens/sellers?type=wholesaler')}
-            style={styles.viewAllButton}
-            textColor="#FF7D00"
-            icon="chevron-right"
-          >
-            {t.viewAll}
-          </Button>
-        </View>
+      {/* With a section head, "See all" lives there; otherwise offer it under the list. */}
+      {!showTitle && !isLoading && wholesalers.length > 0 && (
+        <Pressable
+          onPress={() => router.push('/(main)/screens/sellers?type=wholesaler')}
+          android_ripple={{ color: SF.cream2 }}
+          style={styles.viewAllLink}
+          accessibilityRole="link"
+        >
+          <Text style={styles.viewAllText}>{t.viewAll}</Text>
+        </Pressable>
       )}
     </View>
   );
@@ -951,263 +943,169 @@ export function NearbyWholesalers({ showTitle = false, userId: propUserId }: Nea
 
 const styles = StyleSheet.create({
   section: {
-    marginVertical: 12,
+    marginTop: 14, // + the 48dp section head's padding = ~24dp between sections
   },
   headerContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 12,
+    paddingHorizontal: SPACE.lg,
     marginBottom: 0,
   },
   sectionTitle: {
     fontWeight: '600',
     fontSize: 18,
+    color: SF.cocoa,
   },
-  sliderContainer: {
-    paddingHorizontal: 12,
-    marginTop: 0,
-    marginBottom: 8,
-  },
-  sliderWrapper: {
-    position: 'relative',
-    height: 50,
-    justifyContent: 'center',
-  },
-  slider: {
-    height: 40,
-  },
-  customThumbOverlay: {
-    position: 'absolute',
-    top: 0,
-    width: 40,
-    height: 40,
-    justifyContent: 'center',
-    alignItems: 'center',
-    pointerEvents: 'none',
-  },
-  customThumb: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: '#FF7D00',
-    justifyContent: 'center',
-    alignItems: 'center',
-    borderWidth: 2,
-    borderColor: '#fff',
-    elevation: 3,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
-    shadowRadius: 3,
-  },
-  thumbText: {
-    color: '#fff',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  popupContainer: {
-    position: 'absolute',
-    top: -50,
-    zIndex: 1000,
+  errorContainer: {
+    marginHorizontal: SPACE.lg,
+    padding: SPACE.lg,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.wash,
     alignItems: 'center',
   },
-  popup: {
-    backgroundColor: '#FF7D00',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 8,
-    minWidth: 60,
-    alignItems: 'center',
-    elevation: 5,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.3,
-    shadowRadius: 4,
-  },
-  popupText: {
-    color: '#fff',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  popupArrow: {
-    width: 0,
-    height: 0,
-    borderLeftWidth: 6,
-    borderRightWidth: 6,
-    borderTopWidth: 6,
-    borderLeftColor: 'transparent',
-    borderRightColor: 'transparent',
-    borderTopColor: '#FF7D00',
-    marginTop: -1,
-  },
-  sliderLabels: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginTop: -8,
-    paddingHorizontal: 2,
-  },
-  sliderScaleLabel: {
-    fontSize: 10,
-    color: '#666',
+  errorMessage: {
+    fontSize: 15,
+    lineHeight: 21,
+    color: SF.ink,
     textAlign: 'center',
-    flex: 1,
+    marginBottom: 10,
   },
-  sliderMaxLabel: {
-    fontSize: 10,
-    color: '#666',
-    textAlign: 'right',
-    paddingRight: 4,
-  },
-  quickAccessButtons: {
-    flexDirection: 'row',
+  retryButton: {
+    minHeight: MIN_TOUCH,
+    minWidth: 140,
+    paddingHorizontal: 20,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.awning,
+    alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
-    marginTop: 8,
-    marginBottom: 4,
+    overflow: 'hidden',
   },
-  quickButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    borderColor: '#FF7D00',
-    borderWidth: 1,
-    padding: 0,
-    minWidth: 36,
-  },
-  quickButtonContent: {
-    width: 36,
-    height: 36,
-    padding: 0,
-    margin: 0,
-  },
-  quickButtonLabel: {
-    fontSize: 11,
-    color: '#FF7D00',
-    fontWeight: '600',
-    marginVertical: 0,
-    marginHorizontal: 0,
-    lineHeight: 11,
-  },
-  activeQuickButton: {
-    backgroundColor: '#FF7D00',
+  retryText: {
+    color: SF.paper,
+    fontSize: 16,
+    fontWeight: '700',
   },
   loadingContainer: {
-    height: 150,
+    minHeight: 150,
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: 20,
   },
   loadingText: {
     marginTop: 8,
-    color: '#666',
+    color: SF.ink2,
+    fontSize: 14,
   },
   scrollContent: {
-    paddingHorizontal: 12,
-    paddingBottom: 4,
+    paddingHorizontal: SPACE.lg,
+    paddingTop: 4,
   },
   card: {
-    width: 240,
-    borderRadius: 20,
-    backgroundColor: '#fff',
-    elevation: 3,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.08,
-    shadowRadius: 12,
+    width: CARD_WIDTH,
+    marginRight: CARD_GAP,
+    borderRadius: RADIUS.lg,
+    overflow: 'hidden',
   },
   imageContainer: {
     position: 'relative',
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
+    borderRadius: RADIUS.lg,
     overflow: 'hidden',
-    height: 140,
+    height: 120,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   cardImage: {
     width: '100%',
     height: '100%',
-    backgroundColor: '#F8F9FA',
   },
   distanceBadge: {
     position: 'absolute',
-    top: 10,
-    right: 10,
-    backgroundColor: 'rgba(0,0,0,0.6)',
+    top: 8,
+    right: 8,
+    backgroundColor: SF.cocoa,
     paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
+    paddingVertical: 3,
+    borderRadius: RADIUS.sm,
   },
   distanceText: {
-    color: '#fff',
-    fontSize: 11,
+    color: SF.onCocoa,
+    fontSize: 14,
     fontWeight: '700',
   },
   cardContent: {
-    padding: 14,
+    paddingTop: SPACE.sm,
+    paddingBottom: SPACE.xs,
   },
   shopName: {
     fontSize: 16,
-    fontWeight: '700',
-    color: '#1A1A1A',
-    marginBottom: 4,
-    letterSpacing: -0.3,
+    lineHeight: 21,
+    fontWeight: '600',
+    color: SF.cocoa,
   },
   description: {
-    fontSize: 13,
-    color: '#666',
-    marginBottom: 4,
-    lineHeight: 18,
+    fontSize: 14,
+    lineHeight: 19,
+    color: SF.ink2,
+    marginTop: 2,
   },
   address: {
-    fontSize: 12,
-    color: '#888',
+    fontSize: 14,
+    lineHeight: 19,
+    color: SF.ink2,
     marginTop: 2,
   },
   emptyContainer: {
-    paddingHorizontal: 12,
-    paddingVertical: 16,
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.sm,
   },
   emptyMessage: {
-    padding: 16,
+    padding: SPACE.lg,
     textAlign: 'center',
-    color: '#666',
-    width: 200,
+    color: SF.ink,
+    fontSize: 15,
+    lineHeight: 21,
+    backgroundColor: SF.wash,
+    borderRadius: RADIUS.lg,
+    overflow: 'hidden',
   },
-  viewAllContainer: {
-    paddingHorizontal: 12,
-    paddingVertical: 12,
-    alignItems: 'center',
+  viewAllLink: {
+    minHeight: MIN_TOUCH,
+    justifyContent: 'center',
+    alignSelf: 'flex-start',
+    paddingHorizontal: SPACE.lg,
+    marginTop: SPACE.xs,
   },
-  viewAllButton: {
-    borderColor: '#FF7D00',
-    width: '100%',
+  viewAllText: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: SF.awning,
+    textDecorationLine: 'underline',
   },
   // Defensive check styles
   loginPromptContainer: {
-    height: 100,
+    minHeight: 100,
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: 20,
-    backgroundColor: '#f9f9f9',
-    borderRadius: 8,
-    marginHorizontal: 12,
+    backgroundColor: SF.wash,
+    borderRadius: RADIUS.lg,
+    marginHorizontal: SPACE.lg,
   },
   loginPromptText: {
-    color: '#666',
+    color: SF.ink,
     fontSize: 14,
     textAlign: 'center',
   },
   locationLoadingContainer: {
-    height: 150,
+    minHeight: 150,
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: 20,
   },
   locationLoadingText: {
     marginTop: 8,
-    color: '#666',
+    color: SF.ink2,
     fontSize: 14,
   },
 });

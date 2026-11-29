@@ -1,6 +1,8 @@
 import React from 'react';
 import { View, StyleSheet, TouchableOpacity } from 'react-native';
-import { Text, Button, Icon } from 'react-native-paper';
+import { Text, Icon } from 'react-native-paper';
+import { translateNow } from '../../utils/userFacingError';
+import { MIN_TOUCH, RADIUS, SF, SPACE } from '../../constants/shopfront';
 
 interface Props {
   children: React.ReactNode;
@@ -61,20 +63,20 @@ export class HomeComponentErrorBoundary extends React.Component<Props, State> {
 
   render() {
     if (this.state.hasError) {
-      const { componentName, fallbackMessage } = this.props;
+      const { fallbackMessage } = this.props;
       
       return (
         <View style={styles.errorContainer}>
           <View style={styles.errorContent}>
-            <Icon source="alert-circle-outline" size={32} color="#999" />
+            <Icon source="alert-circle-outline" size={36} color={SF.ink2} />
             <Text style={styles.errorTitle}>
-              {componentName ? `${componentName} unavailable` : 'Section unavailable'}
+              {translateNow('Something went wrong')}
             </Text>
             <Text style={styles.errorMessage}>
-              {fallbackMessage || 'This section failed to load. Please try again.'}
+              {fallbackMessage || translateNow('This section failed to load. Please try again.')}
             </Text>
-            <TouchableOpacity onPress={this.handleRetry} style={styles.retryButton}>
-              <Text style={styles.retryText}>Tap to retry</Text>
+            <TouchableOpacity onPress={this.handleRetry} style={styles.retryButton} accessibilityRole="button">
+              <Text style={styles.retryText}>{translateNow('Retry')}</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -87,12 +89,10 @@ export class HomeComponentErrorBoundary extends React.Component<Props, State> {
 
 const styles = StyleSheet.create({
   errorContainer: {
-    marginVertical: 8,
-    marginHorizontal: 12,
-    backgroundColor: '#f9f9f9',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#eee',
+    marginVertical: SPACE.sm,
+    marginHorizontal: SPACE.lg,
+    backgroundColor: SF.wash,
+    borderRadius: RADIUS.lg,
     overflow: 'hidden',
   },
   errorContent: {
@@ -102,30 +102,34 @@ const styles = StyleSheet.create({
     minHeight: 120,
   },
   errorTitle: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#666',
+    fontSize: 16,
+    fontWeight: '700',
+    color: SF.cocoa,
     marginTop: 8,
     textAlign: 'center',
   },
   errorMessage: {
-    fontSize: 12,
-    color: '#999',
+    fontSize: 14,
+    lineHeight: 20,
+    color: SF.ink,
     marginTop: 4,
     textAlign: 'center',
     paddingHorizontal: 16,
   },
   retryButton: {
     marginTop: 12,
-    paddingVertical: 8,
-    paddingHorizontal: 16,
-    backgroundColor: '#FF7D00',
-    borderRadius: 20,
+    minHeight: MIN_TOUCH,
+    minWidth: 120,
+    paddingHorizontal: 20,
+    justifyContent: 'center',
+    alignItems: 'center',
+    backgroundColor: SF.awning,
+    borderRadius: RADIUS.md,
   },
   retryText: {
-    color: '#fff',
-    fontSize: 12,
-    fontWeight: '600',
+    color: SF.paper,
+    fontSize: 16,
+    fontWeight: '700',
   },
 });
 

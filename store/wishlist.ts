@@ -2,6 +2,9 @@ import { create } from 'zustand';
 import { supabase } from '../services/supabase/supabase';
 import { useAuthStore } from './auth';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { withTimeout } from '../utils/userFacingError';
+
+const WISHLIST_TIMEOUT_MS = 15000;
 
 interface WishlistProduct {
   id: string;
@@ -38,7 +41,7 @@ export const useWishlistStore = create<WishlistStore>((set, get) => ({
     }
 
     try {
-      set({ loading: true });
+      set({ loading: true, error: null });
 
       // Use the profile ID (UUID) from the user object
       const profileId = user.id;
@@ -46,15 +49,19 @@ export const useWishlistStore = create<WishlistStore>((set, get) => ({
       console.log('Loading wishlist for profile ID:', profileId);
 
       // First, get wishlist IDs
-      const { data: wishlistData, error: wishlistError } = await supabase
-        .from('wishlists')
-        .select('product_id')
-        .eq('user_id', profileId);
+      const { data: wishlistData, error: wishlistError } = await withTimeout(
+        supabase
+          .from('wishlists')
+          .select('product_id')
+          .eq('user_id', profileId),
+        WISHLIST_TIMEOUT_MS
+      );
 
       if (wishlistError) {
         console.error('Error loading wishlist IDs:', wishlistError);
-        // Ensure we set an empty array, not null
-        set({ items: [], loading: false });
+        // Keep what is already shown and record the failure so the screen can
+        // offer Retry instead of claiming the wishlist is empty.
+        set({ loading: false, error: wishlistError.message || 'Failed to load wishlist' });
         return;
       }
 
@@ -71,15 +78,17 @@ export const useWishlistStore = create<WishlistStore>((set, get) => ({
       console.log('Product IDs:', productIds);
 
       // Now fetch the actual products
-      const { data: productsData, error: productsError } = await supabase
-        .from('products')
-        .select('*')
-        .in('id', productIds);
+      const { data: productsData, error: productsError } = await withTimeout(
+        supabase
+          .from('products')
+          .select('*')
+          .in('id', productIds),
+        WISHLIST_TIMEOUT_MS
+      );
 
       if (productsError) {
         console.error('Error loading products:', productsError);
-        // Ensure we set an empty array, not null
-        set({ items: [], loading: false });
+        set({ loading: false, error: productsError.message || 'Failed to load wishlist' });
         return;
       }
 
@@ -98,14 +107,17 @@ export const useWishlistStore = create<WishlistStore>((set, get) => ({
 
       if (sellerIds.length > 0) {
         try {
-          const { data: sellers } = await supabase
-            .from('seller_details')
-            .select('user_id, business_name')
-            .in('user_id', sellerIds);
+          const { data: sellers } = await withTimeout(
+            supabase
+              .from('seller_details')
+              .select('user_id, business_name')
+              .in('user_id', sellerIds),
+            WISHLIST_TIMEOUT_MS
+          );
 
           if (sellers) {
             sellers.forEach(s => {
-              sellerMap[s.user_id] = s.business_name || 'Unknown Seller';
+              if (s.business_name) sellerMap[s.user_id] = s.business_name;
             });
           }
         } catch (err) {
@@ -122,14 +134,15 @@ export const useWishlistStore = create<WishlistStore>((set, get) => ({
         min_quantity: product.min_quantity || 1,
         unit: product.unit || 'pc',
         seller_id: product.seller_id,
-        seller_name: sellerMap[product.seller_id] || 'Unknown Seller'
+        // Omitted when unknown so screens don't show an untranslated placeholder.
+        seller_name: sellerMap[product.seller_id] || undefined
       }));
 
       console.log('Transformed wishlist items:', wishlistItems);
       set({ items: wishlistItems, error: null });
     } catch (error) {
       console.error('Error in loadWishlist:', error);
-      set({ items: [], loading: false, error: error instanceof Error ? error.message : 'Failed to load wishlist' });
+      set({ loading: false, error: error instanceof Error ? error.message : 'Failed to load wishlist' });
     } finally {
       set({ loading: false });
     }

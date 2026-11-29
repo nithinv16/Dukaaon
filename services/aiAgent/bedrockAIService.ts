@@ -5,6 +5,9 @@ import { useCartStore } from '../../store/cart';
 import { enhancedContextService, EnhancedUserContext } from './enhancedContextService';
 import { conversationContextManager } from './conversationContextManager';
 import { proxyChat, AiProxyError } from '../ai/aiProxyClient';
+import { placeMultiSellerAIOrder } from '../../services/aiOrderPlacement';
+import ProductSearchServiceDefault from '../productSearchService';
+import { quoteDeliveryFee } from '../delivery/deliveryQuote';
 
 // Image content for vision-enabled messages
 export interface ImageContent {
@@ -1705,7 +1708,7 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
     if (latitude && longitude) {
       try {
         // Import ProductSearchService for location-based search
-        const ProductSearchService = (await import('../productSearchService')).default;
+        const ProductSearchService = ProductSearchServiceDefault;
 
         // Progressive radius search: first 20km, then expand to 50km if no results
         const radiusLevels = [20, 50];
@@ -2659,7 +2662,7 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
       }
 
       // Find farthest seller for delivery fee calculation
-      const farthestSeller = Object.entries(sellerDistances).reduce(
+      let farthestSeller = Object.entries(sellerDistances).reduce(
         (farthest, [sellerId, data]) =>
           data.distance > farthest.distance ? { sellerId, distance: data.distance } : farthest,
         { sellerId: '', distance: 0 }
@@ -2672,14 +2675,27 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
 
       const totalItemCount = cartItems.reduce((count, item) => count + item.quantity, 0);
 
-      const deliveryFeeDetails = useCartStore.getState().calculateDeliveryFee(
-        totalAmount,
-        totalItemCount,
-        Number(userProfile.latitude),
-        Number(userProfile.longitude),
-        sellerDistances[farthestSeller.sellerId].location.latitude,
-        sellerDistances[farthestSeller.sellerId].location.longitude
-      );
+      // The database decides the fee (quote_delivery_fee); the built-in
+      // formula is only used while the database cannot quote.
+      const quote = await quoteDeliveryFee(Object.keys(itemsBySeller), totalAmount, totalItemCount);
+      let deliveryFeeDetails: { fee: number; vehicleType: string; distance: number };
+      if (quote.status === 'ok') {
+        deliveryFeeDetails = { fee: quote.fee, vehicleType: quote.vehicleType, distance: quote.distance };
+        if (itemsBySeller[quote.farthestSellerId]) {
+          farthestSeller = { sellerId: quote.farthestSellerId, distance: quote.distance };
+        }
+      } else if (quote.status === 'unavailable') {
+        deliveryFeeDetails = useCartStore.getState().calculateDeliveryFee(
+          totalAmount,
+          totalItemCount,
+          Number(userProfile.latitude),
+          Number(userProfile.longitude),
+          sellerDistances[farthestSeller.sellerId].location.latitude,
+          sellerDistances[farthestSeller.sellerId].location.longitude
+        );
+      } else {
+        throw new Error('Unable to work out the delivery fee for this order');
+      }
 
       // Generate order number
       const generateOrderNumber = () => {
@@ -2722,7 +2738,7 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
       }
 
       // Use the AI order placement service (matches checkout flow exactly)
-      const { placeMultiSellerAIOrder } = await import('../../services/aiOrderPlacement');
+      // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
 
       const orderResult = await placeMultiSellerAIOrder(userId, ordersBySeller);
 
@@ -2733,11 +2749,18 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
 
       const successfulOrders = orderResult.orders.filter(o => o.success);
 
-      // Clear cart after successful order
-      await supabase
-        .from('cart_items')
-        .delete()
-        .eq('retailer_id', userId);
+      // Remove only the products that were just ordered from the cart. Clearing the
+      // whole cart here deleted unrelated items the retailer had added themselves.
+      const orderedProductIds = Array.from(
+        new Set(cartItems.map((item: any) => item.product_id).filter(Boolean))
+      );
+      if (orderedProductIds.length > 0) {
+        await supabase
+          .from('cart_items')
+          .delete()
+          .eq('retailer_id', userId)
+          .in('product_id', orderedProductIds);
+      }
 
       return {
         message: `Order placed successfully! ${successfulOrders.length} order(s) created.`,

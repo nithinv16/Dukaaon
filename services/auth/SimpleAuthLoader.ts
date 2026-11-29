@@ -332,6 +332,9 @@ class SimpleAuthLoaderClass {
           created_at, 
           updated_at, 
           business_details,
+          latitude,
+          longitude,
+          location_address,
           seller_details:seller_details(*)
         `)
         .eq('id', userId)

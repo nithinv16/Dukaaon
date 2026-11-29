@@ -1,13 +1,21 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { View, Text, ScrollView, StyleSheet, TouchableOpacity, ActivityIndicator, FlatList } from 'react-native';
-import { Card, Button, Chip, Searchbar, Menu, Divider } from 'react-native-paper';
+import { View, Text, ScrollView, StyleSheet, Pressable, ActivityIndicator, FlatList, Image, TextInput } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { supabase } from '../../../../services/supabase/supabase';
-import { useLocationStore } from '../../../../store/location';
+import { useAuthStore } from '../../../../store/auth';
 import { useLanguage } from '../../../../contexts/LanguageContext';
 import { translationService } from '../../../../services/translationService';
 import { useInstantTranslation } from '../../../../hooks/useInstantTranslation';
-import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useLocationStore, MAX_DISTANCE_KM } from '../../../../store/location';
+import { userFacingError, withTimeout } from '../../../../utils/userFacingError';
+import { DistanceControl } from '../../../../components/home/NearbyWholesalers';
+import { SellersDataService } from '../../../../services/data/SellersDataService';
+import { DisplayText } from '../../../../components/shopfront/DisplayText';
+import { Awning } from '../../../../components/shopfront/Awning';
+import { FilterChip } from '../../../../components/products/FilterChip';
+import { MIN_TOUCH, RADIUS, SF, SHADOW, SPACE } from '../../../../constants/shopfront';
 
 // Original texts for translation
 const ORIGINAL_TEXTS = {
@@ -34,7 +42,19 @@ const ORIGINAL_TEXTS = {
   tags: 'Tags',
   address: 'Address',
   close: 'Close',
+  detectingLocation: 'Loading your shop location...',
+  locationNotDetected: 'Location not detected. Please retry.',
+  locationNeededForSellers: 'Your shop location is needed to show sellers near you. You can update it from your profile.',
+  retry: 'Retry',
+  loadFailed: 'Could not load sellers. Please try again.',
+  goBack: 'Go back',
 };
+
+// Hard serviceability cap for this screen: sellers further than this are never
+// listed, regardless of the user's distance filter. A seller with no
+// coordinates cannot be shown to be within range, so it is excluded too.
+// Also capped by the user's one distance setting (store/location.ts, 1-100 km).
+const MAX_SELLER_DISTANCE_KM = MAX_DISTANCE_KM;
 
 interface Seller {
   id: string;
@@ -54,9 +74,22 @@ interface Seller {
 export default function SellersListing() {
   const router = useRouter();
   const params = useLocalSearchParams<{ type?: string }>();
-  const { userLocation } = useLocationStore();
   const { currentLanguage } = useLanguage();
   const { t } = useInstantTranslation(ORIGINAL_TEXTS);
+  const user = useAuthStore((state) => state.user);
+  const insets = useSafeAreaInsets();
+  // The user's chosen distance (same setting as home and search).
+  const distanceFilter = useLocationStore((state) => state.distanceFilter);
+  const setDistanceFilter = useLocationStore((state) => state.setDistanceFilter);
+  const maxDistanceKm = Math.min(MAX_SELLER_DISTANCE_KM, distanceFilter || MAX_SELLER_DISTANCE_KM);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // The retailer's shop location is fixed: captured during KYC and stored on
+  // the profile. That stored location is what governs which sellers are
+  // nearby and where stock is delivered, so it is read from profiles and never
+  // replaced by device GPS. Changing it goes through the profile flow.
+  const [userLocation, setUserLocation] = useState<{ latitude: number; longitude: number } | null>(null);
+  const [locationChecked, setLocationChecked] = useState(false);
 
   const [sellers, setSellers] = useState<Seller[]>([]);
   const [filteredSellers, setFilteredSellers] = useState<Seller[]>([]);
@@ -81,9 +114,60 @@ export default function SellersListing() {
     return 2 * R * Math.asin(Math.sqrt(a));
   };
 
+  // Read the registered shop location from the profile.
+  const fetchRegisteredLocation = useCallback(async () => {
+    if (!user?.id) {
+      setLocationChecked(true);
+      return;
+    }
+
+    try {
+      const { data, error } = await supabase
+        .from('profiles')
+        .select('latitude, longitude')
+        .eq('id', user.id)
+        .single();
+
+      if (!error && data && data.latitude && data.longitude) {
+        setUserLocation({
+          latitude: Number(data.latitude),
+          longitude: Number(data.longitude)
+        });
+      } else {
+        console.log('[SellersListing] No registered location on profile');
+        setUserLocation(null);
+      }
+    } catch (error) {
+      console.error('[SellersListing] Error fetching registered location:', error);
+      setUserLocation(null);
+    } finally {
+      setLocationChecked(true);
+    }
+  }, [user?.id]);
+
+  useEffect(() => {
+    fetchRegisteredLocation();
+  }, [fetchRegisteredLocation]);
+
+  // Retry re-reads the stored location, it does not acquire a new one.
+  const retryLocation = useCallback(async () => {
+    setLocationChecked(false);
+    await fetchRegisteredLocation();
+  }, [fetchRegisteredLocation]);
+
   // Fetch all sellers
   const fetchSellers = useCallback(async () => {
+    // Without a location we cannot honour the distance rule, so show nothing
+    // rather than every seller in the country.
+    if (!userLocation) {
+      setSellers([]);
+      setAvailableTags([]);
+      setIsLoading(false);
+      return;
+    }
+
     setIsLoading(true);
+    setLoadError(null);
     try {
       let query = supabase
         .from('seller_details')
@@ -97,9 +181,7 @@ export default function SellersListing() {
       // Don't filter by status - let RLS handle it, similar to NearbyWholesalers/Manufacturers
       // The RLS policy filters by business_name IS NOT NULL, which effectively shows active sellers
 
-      const { data, error } = await query;
-
-      console.log('Fetched sellers:', data?.length || 0, 'error:', error);
+      const { data, error } = await withTimeout(query, 15000);
 
       if (error) {
         console.error('Query error details:', {
@@ -111,34 +193,39 @@ export default function SellersListing() {
       }
 
       if (error) {
-        console.error('Error fetching sellers:', error);
-        setSellers([]);
-        return;
+        // A failed request is not "no sellers": show an error with Retry.
+        throw error;
       }
 
-      // Calculate distances if user location is available
+      // Calculate distance for every seller. userLocation is guaranteed here
+      // by the guard above.
+      const totalFetched = data?.length || 0;
       let sellersWithDistance = (data || []).map((seller: any) => {
-        let distance = undefined;
-        if (userLocation && seller.latitude && seller.longitude) {
-          distance = haversineDistanceKm(
-            userLocation.latitude,
-            userLocation.longitude,
-            Number(seller.latitude),
-            Number(seller.longitude)
-          );
-        }
+        const distance = seller.latitude && seller.longitude
+          ? haversineDistanceKm(
+              userLocation.latitude,
+              userLocation.longitude,
+              Number(seller.latitude),
+              Number(seller.longitude)
+            )
+          : undefined;
         return { ...seller, distance };
-      });
+      })
+        // Enforce the hard distance cap. Sellers without coordinates cannot be
+        // proven to be in range, so they are excluded rather than shown.
+        .filter((seller: Seller) =>
+          seller.distance !== undefined && seller.distance <= maxDistanceKm
+        );
 
-      // Sort by distance if available, otherwise by name
-      sellersWithDistance.sort((a, b) => {
-        if (a.distance !== undefined && b.distance !== undefined) {
-          return a.distance - b.distance;
-        }
-        if (a.distance !== undefined) return -1;
-        if (b.distance !== undefined) return 1;
-        return (a.business_name || '').localeCompare(b.business_name || '');
-      });
+      if (sellersWithDistance.length !== totalFetched) {
+        console.log(
+          `[SellersListing] Excluded ${totalFetched - sellersWithDistance.length} seller(s) ` +
+          `beyond ${maxDistanceKm}km or without coordinates`
+        );
+      }
+
+      // Nearest first
+      sellersWithDistance.sort((a, b) => (a.distance ?? 0) - (b.distance ?? 0));
 
       setSellers(sellersWithDistance);
 
@@ -153,10 +240,11 @@ export default function SellersListing() {
     } catch (error) {
       console.error('Error fetching sellers:', error);
       setSellers([]);
+      setLoadError(userFacingError(error, ORIGINAL_TEXTS.loadFailed));
     } finally {
       setIsLoading(false);
     }
-  }, [selectedType, userLocation]);
+  }, [selectedType, userLocation, maxDistanceKm]);
 
   // Apply filters
   useEffect(() => {
@@ -217,693 +305,700 @@ export default function SellersListing() {
     setSelectedSeller(seller);
   };
 
-  if (isLoading) {
+  const goBack = () => (router.canGoBack() ? router.back() : router.replace('/(main)/home'));
+
+  const typeLabel = (seller: Seller) => (seller.seller_type === 'wholesaler' ? t.wholesaler : t.manufacturer);
+  const distanceLabel = (seller: Seller) =>
+    seller.distance !== undefined ? `${seller.distance.toFixed(1)} ${t.kmAway}` : null;
+
+  // Saffron header ending in the awning (browsing screen): title and search.
+  const header = (
+    <View style={[styles.header, { paddingTop: insets.top + 4 }]}>
+      <View style={styles.headerTopRow}>
+        <Pressable
+          onPress={goBack}
+          style={styles.backButton}
+          android_ripple={{ color: SF.cream2, borderless: true }}
+          accessibilityRole="button"
+          accessibilityLabel={t.goBack}
+        >
+          <MaterialCommunityIcons name="arrow-left" size={26} color={SF.cocoa} />
+        </Pressable>
+        <View style={styles.headerTitleBlock}>
+          <DisplayText style={styles.screenTitle} numberOfLines={1}>{t.exploreSellers}</DisplayText>
+          {!!userLocation && !isLoading && (
+            <Text style={styles.headerSubtitle} numberOfLines={1}>
+              {filteredSellers.length} {filteredSellers.length !== 1 ? t.results : t.result}
+            </Text>
+          )}
+        </View>
+      </View>
+      {!!userLocation && (
+        <View style={styles.searchField}>
+          <MaterialCommunityIcons name="magnify" size={24} color={SF.ink2} style={styles.searchIcon} />
+          <TextInput
+            placeholder={t.searchPlaceholder}
+            placeholderTextColor={SF.ink2}
+            onChangeText={setSearchQuery}
+            value={searchQuery}
+            style={styles.searchInput}
+            returnKeyType="search"
+            accessibilityLabel={t.searchPlaceholder}
+          />
+        </View>
+      )}
+      <View style={styles.awning} pointerEvents="none">
+        <Awning />
+      </View>
+    </View>
+  );
+
+  // Still reading the registered location from the profile.
+  if (!userLocation && !locationChecked) {
     return (
-      <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color="#FF7D00" />
-        <Text style={styles.loadingText}>{t.loadingSellers}</Text>
+      <View style={styles.container}>
+        {header}
+        <View style={styles.loadingContainer}>
+          <ActivityIndicator size="large" color={SF.awning} />
+          <Text style={styles.loadingText}>{t.detectingLocation}</Text>
+        </View>
       </View>
     );
   }
 
-  return (
-    <View style={styles.container}>
-      {/* Header with filters */}
-      <View style={styles.header}>
-        <View style={styles.headerTopRow}>
-          <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
-            <Ionicons name="arrow-back" size={24} color="#1A1A1A" />
-          </TouchableOpacity>
-          <Text style={styles.screenTitle}>{t.exploreSellers}</Text>
-        </View>
-        <Searchbar
-          placeholder={t.searchPlaceholder}
-          placeholderTextColor="#999"
-          onChangeText={setSearchQuery}
-          value={searchQuery}
-          style={styles.searchbar}
-          inputStyle={styles.searchInput}
-          iconColor="#FF7D00"
-          elevation={0}
-        />
-
-        {/* Filters ScrollView */}
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={styles.filterScroll}
-          contentContainerStyle={styles.filterContent}
-        >
-          {/* Type Filters */}
-          <TouchableOpacity
-            style={[styles.filterChip, selectedType === 'all' && styles.filterChipSelected]}
-            onPress={() => setSelectedType('all')}
-          >
-            <Text style={[styles.filterText, selectedType === 'all' && styles.filterTextSelected]}>{t.all}</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.filterChip, selectedType === 'wholesaler' && styles.filterChipSelected]}
-            onPress={() => setSelectedType('wholesaler')}
-          >
-            <Text style={[styles.filterText, selectedType === 'wholesaler' && styles.filterTextSelected]}>{t.wholesalers}</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.filterChip, selectedType === 'manufacturer' && styles.filterChipSelected]}
-            onPress={() => setSelectedType('manufacturer')}
-          >
-            <Text style={[styles.filterText, selectedType === 'manufacturer' && styles.filterTextSelected]}>{t.manufacturers}</Text>
-          </TouchableOpacity>
-
-          {/* Separator */}
-          {availableTags.length > 0 && <View style={styles.filterSeparator} />}
-
-          {/* Tag Filters */}
-          {availableTags.map((tag) => (
-            <TouchableOpacity
-              key={tag}
-              style={[styles.filterChip, selectedTags.includes(tag) && styles.filterChipSelected]}
-              onPress={() => toggleTag(tag)}
-            >
-              <Text style={[styles.filterText, selectedTags.includes(tag) && styles.filterTextSelected]}>#{tag}</Text>
-            </TouchableOpacity>
-          ))}
-        </ScrollView>
-
-        {/* Results count */}
-        <View style={styles.resultsContainer}>
-          <Text style={styles.resultsCount}>
-            {filteredSellers.length} {filteredSellers.length !== 1 ? t.results : t.result}
-          </Text>
+  // No registered shop location. Sellers are distance gated against it, so we
+  // show a clear message and a retry instead of listing everything.
+  if (!userLocation) {
+    return (
+      <View style={styles.container}>
+        {header}
+        <View style={styles.loadingContainer}>
+          <View style={styles.messageWell}>
+            <MaterialCommunityIcons name="map-marker-outline" size={32} color={SF.awning} />
+          </View>
+          <Text style={styles.locationErrorTitle}>{t.locationNotDetected}</Text>
+          <Text style={styles.locationErrorSubtext}>{t.locationNeededForSellers}</Text>
+          <PrimaryButton label={t.retry} onPress={retryLocation} />
         </View>
       </View>
+    );
+  }
 
-      {/* Sellers list */}
+  if (isLoading) {
+    return (
+      <View style={styles.container}>
+        {header}
+        <View style={styles.loadingContainer}>
+          <ActivityIndicator size="large" color={SF.awning} />
+          <Text style={styles.loadingText}>{t.loadingSellers}</Text>
+        </View>
+      </View>
+    );
+  }
+
+  const listHeader = (
+    <View style={styles.listHeader}>
+      {/* The one distance setting (shared with home and search) */}
+      <View style={styles.distanceWrap}>
+        <DistanceControl
+          value={distanceFilter}
+          onChange={(km) => {
+            SellersDataService.invalidateCache();
+            setDistanceFilter(km);
+          }}
+        />
+      </View>
+
+      {/* Type and tag filters */}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filterContent}
+      >
+        <FilterChip label={t.all} active={selectedType === 'all'} onPress={() => setSelectedType('all')} />
+        <FilterChip label={t.wholesalers} active={selectedType === 'wholesaler'} onPress={() => setSelectedType('wholesaler')} />
+        <FilterChip label={t.manufacturers} active={selectedType === 'manufacturer'} onPress={() => setSelectedType('manufacturer')} />
+
+        {/* Separator */}
+        {availableTags.length > 0 && <View style={styles.filterSeparator} />}
+
+        {availableTags.map((tag) => (
+          <FilterChip
+            key={tag}
+            label={`#${tag}`}
+            active={selectedTags.includes(tag)}
+            onPress={() => toggleTag(tag)}
+          />
+        ))}
+      </ScrollView>
+      <View style={styles.sectionSeparator} />
+    </View>
+  );
+
+  return (
+    <View style={styles.container}>
+      {header}
+
+      {/* Sellers list: white rows with hairlines */}
       <FlatList
         data={filteredSellers}
         keyExtractor={(item) => item.id}
+        ListHeaderComponent={listHeader}
         renderItem={({ item }) => (
-          <View style={styles.sellerCardWrapper}>
-            <TouchableOpacity
-              style={styles.sellerCard}
-              onPress={() => handleViewDetails(item)}
-              activeOpacity={0.9}
-            >
-              <View style={styles.cardContent}>
-                <View style={styles.sellerHeader}>
-                  <View style={styles.imageContainer}>
-                    {item.image_url ? (
-                      <Card.Cover source={{ uri: item.image_url }} style={styles.sellerImage} />
-                    ) : (
-                      <View style={styles.placeholderImage}>
-                        <Text style={styles.placeholderText}>{item.business_name?.substring(0, 1) || 'B'}</Text>
-                      </View>
-                    )}
-                    {item.distance !== undefined && (
-                      <View style={styles.distanceBadge}>
-                        <Ionicons name="location-sharp" size={10} color="#fff" />
-                        <Text style={styles.distanceText}>{item.distance.toFixed(1)} km</Text>
-                      </View>
-                    )}
-                  </View>
-
-                  <View style={styles.sellerInfo}>
-                    <View style={styles.titleRow}>
-                      <Text style={styles.businessName} numberOfLines={1}>{item.business_name || 'Business'}</Text>
-                      {item.seller_type === 'wholesaler' ? (
-                        <View style={[styles.typeBadge, styles.badgeWholesaler]}>
-                          <Text style={styles.typeBadgeText}>{t.wholesaler}</Text>
-                        </View>
-                      ) : (
-                        <View style={[styles.typeBadge, styles.badgeManufacturer]}>
-                          <Text style={styles.typeBadgeText}>{t.manufacturer}</Text>
-                        </View>
-                      )}
-                    </View>
-
-                    {item.owner_name && (
-                      <Text style={styles.ownerName} numberOfLines={1}>{item.owner_name}</Text>
-                    )}
-
-                    <Text style={styles.address} numberOfLines={1}>
-                      {formatAddress(item.address)}
-                    </Text>
-
-                    {item.tags && item.tags.length > 0 && (
-                      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.tagsRow}>
-                        {item.tags.slice(0, 3).map((tag, index) => (
-                          <Text key={index} style={styles.miniTag}>#{tag}</Text>
-                        ))}
-                      </ScrollView>
-                    )}
-                  </View>
-                </View>
-
-                {item.description && (
-                  <Text style={styles.description} numberOfLines={2}>
-                    {item.description}
-                  </Text>
-                )}
-
-                <Divider style={styles.cardDivider} />
-
-                <View style={styles.actions}>
-                  <Button
-                    mode="text"
-                    onPress={() => handleViewDetails(item)}
-                    style={styles.actionButtonSecondary}
-                    labelStyle={styles.actionLabelSecondary}
-                  >
-                    {t.details}
-                  </Button>
-                  <Button
-                    mode="contained"
-                    onPress={() => handleViewProducts(item.user_id)}
-                    style={styles.actionButtonPrimary}
-                    labelStyle={styles.actionLabelPrimary}
-                    icon="arrow-right"
-                    contentStyle={{ flexDirection: 'row-reverse' }}
-                  >
-                    {t.viewProducts}
-                  </Button>
-                </View>
-              </View>
-            </TouchableOpacity>
-          </View>
+          <SellerRow
+            seller={item}
+            typeLabel={typeLabel(item)}
+            distanceLabel={distanceLabel(item)}
+            address={formatAddress(item.address)}
+            detailsLabel={t.details}
+            viewProductsLabel={t.viewProducts}
+            onPress={() => handleViewProducts(item.user_id)}
+            onDetails={() => handleViewDetails(item)}
+          />
         )}
         ListEmptyComponent={
-          <View style={styles.emptyContainer}>
-            <Text style={styles.emptyText}>{t.noSellersFound}</Text>
-            <Text style={styles.emptySubtext}>{t.tryAdjustingFilters}</Text>
-          </View>
+          loadError ? (
+            <View style={styles.emptyContainer}>
+              <MaterialCommunityIcons name="wifi-off" size={40} color={SF.ink2} />
+              <Text style={styles.emptyText}>{loadError}</Text>
+              <PrimaryButton label={t.retry} onPress={fetchSellers} />
+            </View>
+          ) : (
+            <View style={styles.emptyContainer}>
+              <View style={styles.messageWell}>
+                <MaterialCommunityIcons name="store-outline" size={32} color={SF.awning} />
+              </View>
+              <Text style={styles.emptyText}>{t.noSellersFound}</Text>
+              <Text style={styles.emptySubtext}>{t.tryAdjustingFilters}</Text>
+            </View>
+          )
         }
         contentContainerStyle={styles.listContent}
         style={styles.list}
+        keyboardShouldPersistTaps="handled"
       />
 
-      {/* Seller details modal */}
+      {/* Seller details */}
       {selectedSeller && (
         <View style={styles.modalOverlay}>
-          <Card style={styles.detailsModal}>
-            <Card.Content>
-              <View style={styles.modalHeader}>
-                <Text style={styles.modalTitle}>{selectedSeller.business_name}</Text>
-                <TouchableOpacity onPress={() => setSelectedSeller(null)}>
-                  <Ionicons name="close" size={24} color="#666" />
-                </TouchableOpacity>
-              </View>
-
-              <ScrollView
-                style={styles.modalContent}
-                contentContainerStyle={styles.modalContentContainer}
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => setSelectedSeller(null)}
+            accessibilityRole="button"
+            accessibilityLabel={t.close}
+          />
+          <View style={styles.detailsModal}>
+            <View style={styles.modalHeader}>
+              <DisplayText style={styles.modalTitle} numberOfLines={2}>{selectedSeller.business_name}</DisplayText>
+              <Pressable
+                onPress={() => setSelectedSeller(null)}
+                style={styles.closeButton}
+                android_ripple={{ color: SF.cream2, borderless: true }}
+                accessibilityRole="button"
+                accessibilityLabel={t.close}
               >
-                {selectedSeller.image_url && (
-                  <Card.Cover source={{ uri: selectedSeller.image_url }} style={styles.modalImage} />
-                )}
+                <MaterialCommunityIcons name="close" size={24} color={SF.cocoa} />
+              </Pressable>
+            </View>
 
-                {selectedSeller.owner_name && (
-                  <View style={styles.detailRow}>
-                    <Text style={styles.detailLabel}>{t.owner}:</Text>
-                    <Text style={styles.detailValue}>{selectedSeller.owner_name}</Text>
-                  </View>
-                )}
+            <ScrollView
+              style={styles.modalContent}
+              contentContainerStyle={styles.modalContentContainer}
+            >
+              {selectedSeller.image_url && (
+                <Image source={{ uri: selectedSeller.image_url }} style={styles.modalImage} resizeMode="cover" />
+              )}
 
+              {selectedSeller.owner_name && (
+                <DetailRow label={t.owner} value={selectedSeller.owner_name} />
+              )}
+
+              <DetailRow label={t.type} value={typeLabel(selectedSeller)} />
+
+              {selectedSeller.distance !== undefined && (
+                <DetailRow label={t.distance} value={`${selectedSeller.distance.toFixed(1)} ${t.kmAway}`} />
+              )}
+
+              {selectedSeller.description && (
+                <DetailRow label={t.description} value={selectedSeller.description} />
+              )}
+
+              {selectedSeller.tags && selectedSeller.tags.length > 0 && (
                 <View style={styles.detailRow}>
-                  <Text style={styles.detailLabel}>{t.type}:</Text>
-                  <Text style={styles.detailValue}>
-                    {selectedSeller.seller_type === 'wholesaler' ? t.wholesaler : t.manufacturer}
-                  </Text>
+                  <Text style={styles.detailLabel}>{t.tags}</Text>
+                  <View style={styles.modalTags}>
+                    {selectedSeller.tags.map((tag, index) => (
+                      <View key={index} style={styles.tagChip}>
+                        <Text style={styles.tagChipText}>{tag}</Text>
+                      </View>
+                    ))}
+                  </View>
                 </View>
+              )}
 
-                {selectedSeller.distance !== undefined && (
-                  <View style={styles.detailRow}>
-                    <Text style={styles.detailLabel}>{t.distance}:</Text>
-                    <Text style={styles.detailValue}>{selectedSeller.distance.toFixed(1)} {t.kmAway}</Text>
-                  </View>
-                )}
+              <DetailRow label={t.address} value={formatAddress(selectedSeller.address)} />
+            </ScrollView>
 
-                {selectedSeller.description && (
-                  <View style={styles.detailRow}>
-                    <Text style={styles.detailLabel}>{t.description}:</Text>
-                    <Text style={styles.detailValue}>{selectedSeller.description}</Text>
-                  </View>
-                )}
-
-                {selectedSeller.tags && selectedSeller.tags.length > 0 && (
-                  <View style={styles.detailRow}>
-                    <Text style={styles.detailLabel}>{t.tags}:</Text>
-                    <View style={styles.modalTags}>
-                      {selectedSeller.tags.map((tag, index) => (
-                        <Chip key={index} mode="outlined" style={styles.tagChip}>
-                          {tag}
-                        </Chip>
-                      ))}
-                    </View>
-                  </View>
-                )}
-
-                <View style={styles.detailRow}>
-                  <Text style={styles.detailLabel}>{t.address}:</Text>
-                  <Text style={styles.detailValue}>{formatAddress(selectedSeller.address)}</Text>
-                </View>
-              </ScrollView>
-
-              <View style={styles.modalActions}>
-                <Button
-                  mode="contained"
-                  onPress={() => {
-                    setSelectedSeller(null);
-                    handleViewProducts(selectedSeller.user_id);
-                  }}
-                  style={styles.modalButton}
-                  buttonColor="#FF7D00"
-                >
-                  {t.viewProducts}
-                </Button>
-                <Button
-                  mode="outlined"
-                  onPress={() => setSelectedSeller(null)}
-                  style={styles.modalButton}
-                  textColor="#FF7D00"
-                >
-                  {t.close}
-                </Button>
-              </View>
-            </Card.Content>
-          </Card>
+            <View style={styles.modalActions}>
+              <PrimaryButton
+                label={t.viewProducts}
+                onPress={() => {
+                  setSelectedSeller(null);
+                  handleViewProducts(selectedSeller.user_id);
+                }}
+                style={styles.modalButton}
+              />
+              <SecondaryButton label={t.close} onPress={() => setSelectedSeller(null)} style={styles.modalButton} />
+            </View>
+          </View>
         </View>
       )}
     </View>
   );
 }
 
+/** One seller: 56dp cream well (shop photo, else store icon), name, distance, type. */
+function SellerRow({
+  seller,
+  typeLabel,
+  distanceLabel,
+  address,
+  detailsLabel,
+  viewProductsLabel,
+  onPress,
+  onDetails,
+}: {
+  seller: Seller;
+  typeLabel: string;
+  distanceLabel: string | null;
+  address: string;
+  detailsLabel: string;
+  viewProductsLabel: string;
+  onPress: () => void;
+  onDetails: () => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  const photo = seller.image_url && /^https?:\/\//.test(seller.image_url) && !failed ? seller.image_url : null;
+  const name = seller.business_name || 'Business';
+  const meta = [distanceLabel, typeLabel].filter(Boolean).join(' · ');
+  return (
+    <View style={styles.row}>
+      <Pressable
+        style={styles.rowMain}
+        android_ripple={{ color: SF.cream2 }}
+        onPress={onPress}
+        accessibilityRole="button"
+        accessibilityLabel={`${name}, ${meta}`}
+        accessibilityHint={viewProductsLabel}
+      >
+        <View style={styles.rowWell}>
+          {photo ? (
+            <Image source={{ uri: photo }} style={styles.rowPhoto} resizeMode="cover" onError={() => setFailed(true)} />
+          ) : (
+            <MaterialCommunityIcons name="store-outline" size={28} color={SF.awning} />
+          )}
+        </View>
+        <View style={styles.rowText}>
+          <Text style={styles.rowTitle} numberOfLines={2}>{name}</Text>
+          {!!meta && <Text style={styles.rowMeta} numberOfLines={1}>{meta}</Text>}
+          {!!seller.owner_name && <Text style={styles.rowMeta} numberOfLines={1}>{seller.owner_name}</Text>}
+          <Text style={styles.rowMeta} numberOfLines={1}>{address}</Text>
+          {seller.tags && seller.tags.length > 0 && (
+            <Text style={styles.rowTags} numberOfLines={1}>
+              {seller.tags.slice(0, 3).map(tag => `#${tag}`).join('  ')}
+            </Text>
+          )}
+        </View>
+      </Pressable>
+      <Pressable
+        style={styles.infoButton}
+        android_ripple={{ color: SF.cream2, borderless: true }}
+        onPress={onDetails}
+        accessibilityRole="button"
+        accessibilityLabel={`${detailsLabel}, ${name}`}
+      >
+        <MaterialCommunityIcons name="information-outline" size={24} color={SF.awning} />
+      </Pressable>
+    </View>
+  );
+}
+
+function DetailRow({ label, value }: { label: string; value: string }) {
+  return (
+    <View style={styles.detailRow}>
+      <Text style={styles.detailLabel}>{label}</Text>
+      <Text style={styles.detailValue}>{value}</Text>
+    </View>
+  );
+}
+
+function PrimaryButton({ label, onPress, style }: { label: string; onPress: () => void; style?: any }) {
+  return (
+    <Pressable
+      onPress={onPress}
+      android_ripple={{ color: 'rgba(255,255,255,0.25)' }}
+      style={[styles.primaryButton, style]}
+      accessibilityRole="button"
+    >
+      <DisplayText style={styles.primaryButtonText}>{label}</DisplayText>
+    </Pressable>
+  );
+}
+
+function SecondaryButton({ label, onPress, style }: { label: string; onPress: () => void; style?: any }) {
+  return (
+    <Pressable
+      onPress={onPress}
+      android_ripple={{ color: SF.cream2 }}
+      style={[styles.secondaryButton, style]}
+      accessibilityRole="button"
+    >
+      <Text style={styles.secondaryButtonText}>{label}</Text>
+    </Pressable>
+  );
+}
+
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#F8F9FA',
+    backgroundColor: SF.paper,
   },
   loadingContainer: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
+    paddingHorizontal: 32,
+    paddingBottom: 120,
   },
   loadingText: {
-    marginTop: 16,
-    color: '#666',
-    fontWeight: '500',
+    marginTop: SPACE.lg,
+    fontSize: 16,
+    color: SF.ink,
   },
-  // Header Styles
+  messageWell: {
+    width: 64,
+    height: 64,
+    borderRadius: RADIUS.xl,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  locationErrorTitle: {
+    marginTop: SPACE.lg,
+    fontSize: 17,
+    lineHeight: 23,
+    fontWeight: '600',
+    color: SF.cocoa,
+    textAlign: 'center',
+  },
+  locationErrorSubtext: {
+    marginTop: SPACE.sm,
+    fontSize: 14,
+    lineHeight: 19,
+    color: SF.ink2,
+    textAlign: 'center',
+  },
+  // Header
   header: {
-    backgroundColor: '#fff',
-    paddingHorizontal: 16,
-    paddingTop: 16,
-    paddingBottom: 12,
-    borderBottomLeftRadius: 24,
-    borderBottomRightRadius: 24,
-    shadowColor: '#FF7D00', // Subtle orange glow
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.08,
-    shadowRadius: 12,
-    elevation: 4,
-    marginBottom: 4,
-    zIndex: 10,
+    backgroundColor: SF.saffron,
+    paddingLeft: 4,
+    paddingRight: SPACE.lg,
+    paddingBottom: 14,
+    zIndex: 2,
   },
   headerTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 16,
-    marginTop: 8,
+    gap: 4,
   },
   backButton: {
-    marginRight: 12,
-    padding: 4,
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  headerTitleBlock: {
+    flex: 1,
   },
   screenTitle: {
-    fontSize: 24,
-    fontWeight: '800',
-    color: '#1A1A1A',
-    letterSpacing: -0.5,
+    fontSize: 21,
+    lineHeight: 26,
+    color: SF.cocoa,
   },
-  searchbar: {
-    backgroundColor: '#FAFAFA',
-    elevation: 0,
-    borderRadius: 16,
-    marginBottom: 16,
-    height: 48,
-    borderWidth: 1,
-    borderColor: '#EEEEEE',
+  headerSubtitle: {
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: '500',
+    color: SF.cocoa,
+  },
+  searchField: {
+    marginTop: 10,
+    marginLeft: 12,
+    minHeight: 54,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.paper,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    ...SHADOW.raised,
+  },
+  searchIcon: {
+    marginRight: 8,
   },
   searchInput: {
-    minHeight: 0,
-    fontSize: 15,
+    flex: 1,
+    minHeight: 48,
+    fontSize: 16,
+    paddingVertical: 8,
+    paddingHorizontal: 0,
+    color: SF.cocoa,
   },
-  filterScroll: {
-    marginBottom: 12,
+  awning: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: -13,
+  },
+  // Filters
+  listHeader: {
+    paddingTop: 13 + SPACE.sm,
+  },
+  distanceWrap: {
+    paddingHorizontal: SPACE.lg,
   },
   filterContent: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingRight: 16,
+    gap: SPACE.sm,
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.sm,
   },
   filterSeparator: {
     width: 1,
-    height: 20,
-    backgroundColor: '#eee',
-    marginHorizontal: 8,
+    height: 24,
+    backgroundColor: SF.line,
+    marginHorizontal: SPACE.xs,
   },
-  filterChip: {
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderRadius: 20,
-    backgroundColor: '#fff',
-    marginRight: 8,
-    borderWidth: 1,
-    borderColor: '#E0E0E0',
+  sectionSeparator: {
+    height: 6,
+    backgroundColor: SF.wash,
+    marginTop: SPACE.sm,
   },
-  filterChipSelected: {
-    backgroundColor: '#FF7D00', // Brand Orange
-    borderColor: '#FF7D00',
-    elevation: 2,
-    shadowColor: '#FF7D00',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.2,
-    shadowRadius: 4,
-  },
-  filterText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: '#757575',
-  },
-  filterTextSelected: {
-    color: '#fff',
-    fontWeight: '700',
-  },
-  resultsContainer: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginTop: 4,
-  },
-  resultsCount: {
-    fontSize: 12,
-    color: '#9E9E9E',
-    fontWeight: '600',
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-
-  // List Styles
   list: {
     flex: 1,
   },
   listContent: {
-    padding: 16,
-    paddingTop: 20,
-    paddingBottom: 100,
+    // Clears the floating nav and the cart bar.
+    paddingBottom: 190,
+    flexGrow: 1,
   },
-
-  // Card Styles
-  sellerCardWrapper: {
-    marginBottom: 20,
-  },
-  sellerCard: {
-    backgroundColor: '#fff',
-    borderRadius: 24,
-    elevation: 4,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.05,
-    shadowRadius: 16,
-    borderWidth: 1,
-    borderColor: '#F0F0F0',
-    overflow: 'hidden',
-  },
-  cardContent: {
-    padding: 16,
-  },
-  sellerHeader: {
+  // Seller rows
+  row: {
     flexDirection: 'row',
-    marginBottom: 16,
-  },
-  imageContainer: {
-    position: 'relative',
-    marginRight: 16,
-  },
-  sellerImage: {
-    width: 88,
-    height: 88,
-    borderRadius: 16,
-    backgroundColor: '#F5F5F5',
-  },
-  placeholderImage: {
-    width: 88,
-    height: 88,
-    borderRadius: 16,
-    backgroundColor: '#FFF3E0',
-    justifyContent: 'center',
     alignItems: 'center',
+    borderBottomWidth: 1,
+    borderBottomColor: SF.line,
+    backgroundColor: SF.paper,
   },
-  placeholderText: {
-    fontSize: 32,
-    fontWeight: '700',
-    color: '#FF7D00',
-  },
-  distanceBadge: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
-    backgroundColor: 'rgba(26, 26, 26, 0.8)', // Darker semitransparent
-    borderBottomLeftRadius: 16,
-    borderBottomRightRadius: 16,
-    paddingVertical: 4,
-    flexDirection: 'row',
-    justifyContent: 'center',
-    alignItems: 'center',
-    gap: 3,
-  },
-  distanceText: {
-    color: '#fff',
-    fontSize: 10,
-    fontWeight: '700',
-  },
-  sellerInfo: {
+  rowMain: {
     flex: 1,
-    justifyContent: 'center',
-  },
-  titleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 4,
-    flexWrap: 'wrap',
+    minHeight: 72,
+    paddingLeft: SPACE.lg,
+    paddingRight: SPACE.xs,
+    paddingVertical: SPACE.md,
   },
-  businessName: {
-    fontSize: 18,
-    fontWeight: '800',
-    color: '#1A1A1A',
-    flex: 1,
-    marginRight: 8,
-    letterSpacing: -0.3,
-  },
-  typeBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 6,
-    borderWidth: 1,
-  },
-  badgeWholesaler: {
-    backgroundColor: '#FFF8E1', // Very light orange
-    borderColor: '#FFD54F',
-  },
-  badgeManufacturer: {
-    backgroundColor: '#F3E5F5', // Very light purple
-    borderColor: '#CE93D8',
-  },
-  typeBadgeText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: '#333',
-    textTransform: 'uppercase',
-  },
-  ownerName: {
-    fontSize: 13,
-    color: '#666',
-    marginBottom: 4,
-    fontWeight: '500',
-  },
-  address: {
-    fontSize: 12,
-    color: '#999',
-    marginBottom: 8,
-  },
-  tagsRow: {
-    flexDirection: 'row',
-    marginTop: 4,
-  },
-  miniTag: {
-    fontSize: 11,
-    color: '#FF7D00',
-    marginRight: 8,
-    backgroundColor: '#fff',
-    borderWidth: 1,
-    borderColor: '#FFE0B2',
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 12,
+  rowWell: {
+    width: 56,
+    height: 56,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
     overflow: 'hidden',
+    marginRight: SPACE.md,
+  },
+  rowPhoto: {
+    width: 56,
+    height: 56,
+  },
+  rowText: {
+    flex: 1,
+    minWidth: 0,
+  },
+  rowTitle: {
+    fontSize: 16,
+    lineHeight: 22,
     fontWeight: '600',
+    color: SF.cocoa,
   },
-  description: {
+  rowMeta: {
     fontSize: 14,
-    color: '#555',
-    lineHeight: 20,
-    marginBottom: 16,
-    paddingHorizontal: 4,
+    lineHeight: 19,
+    color: SF.ink2,
+    marginTop: 2,
   },
-  cardDivider: {
-    backgroundColor: '#F5F5F5',
-    marginBottom: 16,
-    height: 1,
+  rowTags: {
+    fontSize: 13.5,
+    lineHeight: 18,
+    fontWeight: '600',
+    color: SF.awning,
+    marginTop: 2,
   },
-  actions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  actionButtonSecondary: {
-    borderRadius: 14,
-    minWidth: 90,
-    borderColor: '#E0E0E0',
-    borderWidth: 1,
-  },
-  actionLabelSecondary: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#757575',
-  },
-  actionButtonPrimary: {
-    borderRadius: 14,
-    backgroundColor: '#FF7D00', // Brand Orange
-    flex: 1,
-    elevation: 2,
-    shadowColor: '#FF7D00',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-  },
-  actionLabelPrimary: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: '#fff',
-    paddingHorizontal: 4,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-
-  // Empty & Modal Styles preserved and updated
-  emptyContainer: {
-    padding: 60,
+  infoButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    marginRight: SPACE.sm,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  // Empty
+  emptyContainer: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 32,
+    paddingVertical: 40,
   },
   emptyText: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: '#333',
-    marginBottom: 8,
-  },
-  emptySubtext: {
-    fontSize: 14,
-    color: '#999',
+    marginTop: SPACE.md,
+    fontSize: 17,
+    lineHeight: 23,
+    fontWeight: '600',
+    color: SF.cocoa,
     textAlign: 'center',
   },
+  emptySubtext: {
+    marginTop: SPACE.xs,
+    fontSize: 14,
+    lineHeight: 19,
+    color: SF.ink2,
+    textAlign: 'center',
+  },
+  // Buttons
+  primaryButton: {
+    marginTop: SPACE.xl,
+    minHeight: 52,
+    minWidth: 160,
+    paddingHorizontal: SPACE.xl,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.awning,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  primaryButtonText: {
+    fontSize: 17,
+    lineHeight: 22,
+    color: SF.paper,
+  },
+  secondaryButton: {
+    minHeight: 52,
+    paddingHorizontal: SPACE.xl,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.paper,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  secondaryButtonText: {
+    fontSize: 16,
+    lineHeight: 21,
+    fontWeight: '600',
+    color: SF.cocoa,
+  },
+  // Details sheet
   modalOverlay: {
-    position: 'absolute',
-    top: 0, left: 0, right: 0, bottom: 0,
-    backgroundColor: 'rgba(0,0,0,0.7)', // Darker overlay
-    justifyContent: 'flex-end',
-    zIndex: 1000,
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(46,33,29,0.45)',
+    justifyContent: 'center',
+    padding: SPACE.lg,
+    zIndex: 10,
   },
   detailsModal: {
-    backgroundColor: '#fff',
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-    maxHeight: '90%',
-    width: '100%',
+    backgroundColor: SF.paper,
+    borderRadius: RADIUS.xl,
+    maxHeight: '85%',
+    overflow: 'hidden',
   },
   modalHeader: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 0,
-    padding: 24,
-    paddingBottom: 16,
+    paddingLeft: SPACE.lg,
+    paddingRight: SPACE.xs,
+    paddingVertical: SPACE.xs,
     borderBottomWidth: 1,
-    borderBottomColor: '#f0f0f0',
+    borderBottomColor: SF.line,
   },
   modalTitle: {
-    fontSize: 22,
-    fontWeight: '800',
-    color: '#1A1A1A',
     flex: 1,
-    letterSpacing: -0.5,
+    fontSize: 20,
+    lineHeight: 26,
+    color: SF.cocoa,
+  },
+  closeButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   modalContent: {
-    maxHeight: 500,
+    flexGrow: 0,
   },
   modalContentContainer: {
-    padding: 24,
-    paddingTop: 8,
+    padding: SPACE.lg,
   },
   modalImage: {
-    height: 220,
-    marginBottom: 24,
-    borderRadius: 16,
-    marginTop: 16,
+    width: '100%',
+    height: 160,
+    borderRadius: RADIUS.lg,
+    marginBottom: SPACE.md,
+    backgroundColor: SF.cream,
   },
   detailRow: {
-    marginBottom: 16,
-    backgroundColor: '#FAFAFA',
-    padding: 16,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#f5f5f5',
+    paddingVertical: SPACE.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: SF.line,
   },
   detailLabel: {
-    fontSize: 12,
-    fontWeight: '800',
-    color: '#9E9E9E',
-    marginBottom: 6,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
+    fontSize: 14,
+    lineHeight: 19,
+    color: SF.ink2,
   },
   detailValue: {
-    fontSize: 15,
-    color: '#1A1A1A',
+    fontSize: 16,
     lineHeight: 22,
-    fontWeight: '500',
+    color: SF.ink,
+    marginTop: 2,
   },
   modalTags: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
-    marginTop: 8,
-  },
-  modalActions: {
-    flexDirection: 'row',
-    gap: 16,
-    padding: 24,
-    paddingTop: 16,
-    borderTopWidth: 1,
-    borderTopColor: '#f0f0f0',
-  },
-  modalButton: {
-    flex: 1,
-    borderRadius: 14,
+    gap: SPACE.sm,
+    marginTop: SPACE.xs,
   },
   tagChip: {
-    backgroundColor: '#fff',
-    borderColor: '#E0E0E0',
+    paddingHorizontal: SPACE.md,
+    minHeight: 32,
+    justifyContent: 'center',
+    borderRadius: RADIUS.pill,
+    backgroundColor: SF.cream,
+  },
+  tagChipText: {
+    fontSize: 14,
+    color: SF.ink,
+  },
+  modalActions: {
+    padding: SPACE.lg,
+    gap: SPACE.sm,
+    borderTopWidth: 1,
+    borderTopColor: SF.line,
+  },
+  modalButton: {
+    marginTop: 0,
+    alignSelf: 'stretch',
   },
 });

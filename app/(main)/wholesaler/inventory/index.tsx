@@ -10,6 +10,7 @@ import { useLanguage } from '../../../../contexts/LanguageContext';
 import { translationService } from '../../../../services/translationService';
 import { LinearGradient } from 'expo-linear-gradient';
 import { SystemStatusBar } from '../../../../components/SystemStatusBar';
+import { userFacingError, translateNow } from '../../../../utils/userFacingError';
 
 interface Product {
   id: string;
@@ -18,9 +19,16 @@ interface Product {
   stock_available: number;
   min_quantity: number;
   unit: string;
-  status: 'active' | 'inactive';
+  status: string;
   image_url: string;
 }
+
+// Products hidden with "Delete" on the Products screen (see products/index.tsx).
+const HIDDEN_STATUS = 'discontinued';
+// "Low stock" compares two columns (stock_available <= min_quantity), which a
+// PostgREST filter cannot express, so the matching ids are collected first and
+// the list then pages through those ids. Batch size for that id scan:
+const LOW_STOCK_SCAN_BATCH = 1000;
 
 type FilterStatus = 'all' | 'low' | 'out';
 
@@ -109,7 +117,7 @@ export default function InventoryManagement() {
   const { currentLanguage } = useLanguage();
 
   const [products, setProducts] = useState<Product[]>([]);
-  const [loading, setLoading] = useState(false); // Start false - will be true only when actually fetching
+  const [loading, setLoading] = useState(true); // Start true so the empty state doesn't flash before the first load finishes.
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
@@ -125,6 +133,8 @@ export default function InventoryManagement() {
 
   const pageRef = useRef(0);
   const isLoadingRef = useRef(false);
+  // Ids of low-stock products in name order, for the current search.
+  const lowStockIdsRef = useRef<string[] | null>(null);
 
   const [translations, setTranslations] = useState({
     inventory: 'Inventory',
@@ -232,29 +242,69 @@ export default function InventoryManagement() {
 
     try {
       const offset = pageRef.current * PAGE_SIZE;
-      let query = supabase
-        .from('products')
-        .select('id, name, category, stock_available, min_quantity, unit, status, image_url', { count: 'exact' })
-        .eq('seller_id', user?.id)
-        .order('name')
-        .range(offset, offset + PAGE_SIZE - 1);
+      const columns = 'id, name, category, stock_available, min_quantity, unit, status, image_url';
+      const applySearch = <T extends { or: (filters: string) => T }>(q: T): T =>
+        debouncedSearch ? q.or(`name.ilike.%${debouncedSearch}%,category.ilike.%${debouncedSearch}%`) : q;
 
-      if (debouncedSearch) {
-        query = query.or(`name.ilike.%${debouncedSearch}%,category.ilike.%${debouncedSearch}%`);
-      }
+      let filteredData: Product[] = [];
+      let more = false;
 
       if (filterStatus === 'low') {
-        query = query.gt('stock_available', 0);
-      } else if (filterStatus === 'out') {
-        query = query.eq('stock_available', 0);
-      }
-
-      const { data, error, count } = await query;
-      if (error) throw error;
-
-      let filteredData = data || [];
-      if (filterStatus === 'low') {
-        filteredData = filteredData.filter(p => p.stock_available <= p.min_quantity);
+        if (isInitial || !lowStockIdsRef.current) {
+          const ids: string[] = [];
+          for (let from = 0; ; from += LOW_STOCK_SCAN_BATCH) {
+            const { data: batch, error: scanError } = await applySearch(
+              supabase
+                .from('products')
+                .select('id, stock_available, min_quantity')
+                .eq('seller_id', user?.id)
+                .neq('status', HIDDEN_STATUS)
+                .gt('stock_available', 0)
+            )
+              .order('name')
+              .order('id')
+              .range(from, from + LOW_STOCK_SCAN_BATCH - 1);
+            if (scanError) throw scanError;
+            for (const row of batch || []) {
+              if (Number(row.stock_available) <= Number(row.min_quantity ?? 0)) ids.push(row.id);
+            }
+            if (!batch || batch.length < LOW_STOCK_SCAN_BATCH) break;
+          }
+          lowStockIdsRef.current = ids;
+        }
+        const allIds = lowStockIdsRef.current || [];
+        const pageIds = allIds.slice(offset, offset + PAGE_SIZE);
+        if (pageIds.length > 0) {
+          const { data, error } = await supabase
+            .from('products')
+            .select(columns)
+            .eq('seller_id', user?.id)
+            .in('id', pageIds);
+          if (error) throw error;
+          // Keep the scan's name order.
+          const position = new Map(pageIds.map((pid, i) => [pid, i]));
+          filteredData = ((data || []) as Product[]).sort(
+            (a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0)
+          );
+        }
+        more = offset + PAGE_SIZE < allIds.length;
+      } else {
+        let query = applySearch(
+          supabase
+            .from('products')
+            .select(columns, { count: 'exact' })
+            .eq('seller_id', user?.id)
+            .neq('status', HIDDEN_STATUS)
+        );
+        if (filterStatus === 'out') {
+          query = query.eq('stock_available', 0);
+        }
+        const { data, error } = await query
+          .order('name')
+          .range(offset, offset + PAGE_SIZE - 1);
+        if (error) throw error;
+        filteredData = (data || []) as Product[];
+        more = filteredData.length === PAGE_SIZE;
       }
 
       if (isInitial) {
@@ -267,7 +317,7 @@ export default function InventoryManagement() {
         });
       }
 
-      setHasMore(filteredData.length === PAGE_SIZE);
+      setHasMore(more);
       pageRef.current += 1;
     } catch (error) {
       console.error('Error fetching inventory:', error);
@@ -294,22 +344,42 @@ export default function InventoryManagement() {
   }, [loadingMore, hasMore, loading, fetchInventory]);
 
   const updateStock = async () => {
-    if (!selectedProduct || !stockAdjustment) return;
-    const newQuantity = Number(selectedProduct.stock_available) + Number(stockAdjustment);
-    if (newQuantity < 0) return;
+    if (!selectedProduct) return;
+    // Whole numbers only, optionally signed: "+10" adds, "-5" removes. Anything
+    // else used to be saved as NaN, which the database stored as an empty stock.
+    const entry = stockAdjustment.trim();
+    if (!/^[+-]?\d+$/.test(entry)) {
+      Alert.alert('', translateNow('Enter a whole number, for example +10 or -5.'));
+      return;
+    }
+    const newQuantity = (Number(selectedProduct.stock_available) || 0) + parseInt(entry, 10);
+    if (!Number.isFinite(newQuantity)) {
+      Alert.alert('', translateNow('Enter a whole number, for example +10 or -5.'));
+      return;
+    }
+    if (newQuantity < 0) {
+      Alert.alert('', translateNow('Stock cannot go below zero.'));
+      return;
+    }
 
     try {
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from('products')
         .update({
           stock_available: newQuantity,
           updated_at: new Date().toISOString(),
         })
-        .eq('id', selectedProduct.id);
+        .eq('id', selectedProduct.id)
+        .eq('seller_id', user?.id)
+        .select('id');
 
       if (error) throw error;
+      if (!data || data.length === 0) {
+        Alert.alert('', userFacingError(null, 'Could not update stock. Please try again.'));
+        return;
+      }
 
-      setProducts(products.map(product =>
+      setProducts(prev => prev.map(product =>
         product.id === selectedProduct.id
           ? { ...product, stock_available: newQuantity }
           : product
@@ -318,7 +388,8 @@ export default function InventoryManagement() {
       setSelectedProduct(null);
       setStockAdjustment('');
     } catch (error) {
-      console.error('Error updating stock:', error);
+      console.warn('Error updating stock:', error);
+      Alert.alert('', userFacingError(error, 'Could not update stock. Please try again.'));
     }
   };
 
@@ -502,7 +573,8 @@ export default function InventoryManagement() {
             placeholder={translations.enterQuantity}
             value={stockAdjustment}
             onChangeText={setStockAdjustment}
-            keyboardType="number-pad"
+            // number-pad has no minus key on Android; the hint asks for + or -.
+            keyboardType="numeric"
             style={[styles.stockInput, { backgroundColor: '#F8F9FA' }]}
             elevation={0}
           />

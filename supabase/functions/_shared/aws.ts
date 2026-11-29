@@ -100,7 +100,19 @@ export async function bedrockInvoke<T>(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await client.fetch(
+    // aws4fetch derives the SigV4 service name from the hostname by default,
+    // yielding "bedrock-runtime". But AWS expects the credential scope to use
+    // service name "bedrock" for the Bedrock Runtime API. We create a
+    // per-request client with the correct service override.
+    const bedrockClient = new AwsClient({
+      accessKeyId,
+      secretAccessKey,
+      sessionToken,
+      region: AWS_REGION,
+      service: "bedrock",
+    });
+
+    const response = await bedrockClient.fetch(
       `https://bedrock-runtime.${AWS_REGION}.amazonaws.com/model/${encodeURIComponent(modelId)}/invoke`,
       {
         method: "POST",

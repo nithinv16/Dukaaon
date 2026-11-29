@@ -1,21 +1,35 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { View, StyleSheet, ScrollView, Image, Alert, Pressable, ActivityIndicator, RefreshControl, BackHandler, TouchableOpacity, Dimensions } from 'react-native';
-import { Text, TextInput, Button, Card, IconButton, SegmentedButtons, Menu, Portal, Snackbar, Surface } from 'react-native-paper';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { View, Text, StyleSheet, ScrollView, Image, Alert, Pressable, ActivityIndicator, RefreshControl, BackHandler, Dimensions } from 'react-native';
+import { Portal, Snackbar } from 'react-native-paper';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
 import { useRouter } from 'expo-router';
+import { useFocusEffect } from '@react-navigation/native';
 import { supabase } from '../../../services/supabase/supabase';
 import { useAuthStore } from '../../../store/auth';
 import { decode } from 'base64-arraybuffer';
 import { SharedProduct } from '../../../types/stock';
 import * as Location from 'expo-location';
+import { requestLocationWithFallbacks } from '../../../utils/location';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLanguage } from '../../../contexts/LanguageContext';
 import { translationService } from '../../../services/translationService';
 import { translateArrayFields } from '../../../utils/translationUtils';
 import { useEdgeToEdge, getSafeAreaStyles } from '../../../utils/android15EdgeToEdge';
 import { GooglePlacesAutocomplete } from '../../../components/common/GooglePlacesAutocomplete';
-import { LinearGradient } from 'expo-linear-gradient';
+import { SystemStatusBar } from '../../../components/SystemStatusBar';
+import { RADIUS, SF, SPACE, TYPE } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import { tapHaptic } from '../../../utils/haptics';
+import {
+  FormField,
+  NAV_CLEARANCE,
+  PrimaryButton,
+  ROW_RIPPLE,
+  SecondaryButton,
+  ShopHeader,
+} from '../../../components/settings/AccountUI';
 
 import {
   calculateDeliveryDistance,
@@ -38,21 +52,7 @@ interface ProductForm {
   description: string;
 }
 
-// Premium Color Palette
-const COLORS = {
-  primary: '#FF7D00', // Vibrant Orange
-  primaryLight: '#FFF3E0', // Soft Orange for backgrounds
-  secondary: '#1A1A1A', // Almost Black for text/headers
-  text: '#333333',
-  textLight: '#888888',
-  white: '#FFFFFF',
-  background: '#F8F9FA', // Cool White/Grey for overall background
-  cardBg: '#FFFFFF',
-  error: '#FF3B30',
-  success: '#34C759',
-  border: '#E5E7EB',
-  inputBg: '#F9FAFB',
-};
+// Colours come from constants/shopfront (SF).
 
 export default function StockSharing() {
   const router = useRouter();
@@ -184,7 +184,27 @@ export default function StockSharing() {
     manualAddressRequired: 'Manual address is required',
     smartAddressRequired: 'Smart address (location search) is required',
     contactSellerMessage: 'Would you like to contact the seller about "[PRODUCT_NAME]"?',
-    contact: 'Contact'
+    contact: 'Contact',
+    addressDetails: 'Address Details',
+    smartAddressSearch: 'Smart Address Search',
+    smartAddressPlaceholder: 'Search address or paste Google Maps link',
+    manualAddressPlaceholder: 'Type the complete address manually (for delivery partner reference)',
+    distanceLabel: 'Distance',
+    addressNote: 'Both smart search and manual address are required. Smart address is used for distance calculation and delivery fee, while manual address serves as backup reference for delivery partners.',
+    deliveryOptions: 'Delivery Options',
+    vehicleType: 'Vehicle Type',
+    twoWheeler: '2-Wheeler',
+    threeWheeler: '3-Wheeler',
+    fourWheeler: '4-Wheeler',
+    paymentMethod: 'Payment Method',
+    cashOnDelivery: 'Cash on Delivery',
+    prepaid: 'Prepaid',
+    deliveryInstructionsOptional: 'Delivery Instructions (Optional)',
+    productDetails: 'Product Details',
+    failedToSelectImage: 'Failed to select image',
+    failedToShareProduct: 'Could not share the product. Please try again.',
+    failedToDeleteProduct: 'Failed to delete product',
+    noDescription: 'No description available'
   };
 
   const [translations, setTranslations] = useState(originalTexts);
@@ -200,17 +220,15 @@ export default function StockSharing() {
           return;
         }
 
-        // Translate each text individually using translateText method (like login and home screens)
-        const translationPromises = Object.entries(originalTexts).map(async ([key, value]) => {
-          console.log(`[StockSharing] Translating "${key}": "${value}" to ${currentLanguage}`);
-          const translated = await translationService.translateText(value, currentLanguage);
-          console.log(`[StockSharing] Translation result for "${key}":`, translated);
-          return [key, translated.translatedText];
-        });
-
-        const translatedEntries = await Promise.all(translationPromises);
-        const newTranslations = Object.fromEntries(translatedEntries);
-        console.log('[StockSharing] All translations loaded:', newTranslations);
+        // One batched request for all strings (bundled/cached ones are not sent).
+        const keys = Object.keys(originalTexts) as (keyof typeof originalTexts)[];
+        const results = await translationService.translateBatch(
+          keys.map((key) => originalTexts[key]),
+          currentLanguage
+        );
+        const newTranslations = Object.fromEntries(
+          keys.map((key, i) => [key, results[i]?.translatedText || originalTexts[key]])
+        ) as typeof originalTexts;
         setTranslations(newTranslations);
       } catch (error) {
         console.error('[StockSharing] Error loading translations:', error);
@@ -334,17 +352,19 @@ export default function StockSharing() {
     fetchSharedProducts();
   }, []);
 
-  // Handle back button navigation on main stock screen
-  useEffect(() => {
-    const backHandler = BackHandler.addEventListener('hardwareBackPress', () => {
-      // Navigate to home screen when back button is pressed on stock screen
-      router.push('/(main)/home');
-      // Return true to prevent default back button behavior
-      return true;
-    });
-
-    return () => backHandler.remove();
-  }, [router]);
+  // Back on the Stock tab: normal pop (tabs sit on top of Home), or Home when
+  // opened with nothing underneath. Only while this screen is focused, so it
+  // never hijacks Back on a screen opened on top of Stock.
+  useFocusEffect(
+    useCallback(() => {
+      const backHandler = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (router.canGoBack()) return false;
+        router.replace('/(main)/home');
+        return true;
+      });
+      return () => backHandler.remove();
+    }, [router])
+  );
 
   const fetchUserLocation = async () => {
     try {
@@ -365,17 +385,13 @@ export default function StockSharing() {
       }
 
       // Fallback to device location if profile location not available
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') {
-        Alert.alert(translations.permissionDenied, translations.locationPermissionRequired);
-        return;
+      const coords = await requestLocationWithFallbacks({ maximumAge: 60000 });
+      if (coords) {
+        setUserLocation({
+          latitude: coords.latitude,
+          longitude: coords.longitude
+        });
       }
-
-      const location = await Location.getCurrentPositionAsync({});
-      setUserLocation({
-        latitude: location.coords.latitude,
-        longitude: location.coords.longitude
-      });
     } catch (error) {
       console.error('Error getting location:', error);
     }
@@ -571,7 +587,7 @@ export default function StockSharing() {
       }
     } catch (error) {
       console.error('Error selecting image:', error);
-      setSnackbarMessage('Failed to select image');
+      setSnackbarMessage(t('failedToSelectImage'));
       setSnackbarVisible(true);
     }
   };
@@ -603,7 +619,7 @@ export default function StockSharing() {
   const handleShareProduct = async () => {
     try {
       if (!form.name || !form.category || !form.units || !form.price) {
-        setSnackbarMessage('Please fill all required fields');
+        setSnackbarMessage(t('allFieldsRequired'));
         setSnackbarVisible(true);
         return;
       }
@@ -697,14 +713,14 @@ export default function StockSharing() {
       // Switch to the shared tab to see the updated product
       setShowingSharedTab(true);
 
-      setSnackbarMessage(editingProductId ? 'Product updated successfully' : 'Product shared successfully');
+      setSnackbarMessage(editingProductId ? t('productUpdatedSuccess') : t('productSharedSuccess'));
       setSnackbarVisible(true);
 
       // Refresh the shared products list
       fetchSharedProducts();
     } catch (error) {
       console.error('Error sharing product:', error);
-      setSnackbarMessage('Failed to share product: ' + (error.message || 'Unknown error'));
+      setSnackbarMessage(t('failedToShareProduct'));
       setSnackbarVisible(true);
     } finally {
       setLoading(false);
@@ -747,11 +763,11 @@ export default function StockSharing() {
       // Refresh the list after deletion
       fetchSharedProducts();
 
-      setSnackbarMessage('Product deleted successfully');
+      setSnackbarMessage(t('productDeletedSuccess'));
       setSnackbarVisible(true);
     } catch (error) {
       console.error('Error deleting product:', error);
-      setSnackbarMessage('Failed to delete product');
+      setSnackbarMessage(t('failedToDeleteProduct'));
       setSnackbarVisible(true);
     }
   };
@@ -1148,46 +1164,46 @@ export default function StockSharing() {
 
     return (
       <View style={styles.formContainer}>
-        <Text variant="titleMedium" style={styles.formTitle}>{t('shareYourExcessStock')}</Text>
+        <DisplayText style={styles.formTitle}>{t('shareYourExcessStock')}</DisplayText>
 
         {!showFormContent ? (
           <View style={styles.buttonOnlyContainer}>
-            <Button
-              mode="contained"
+            <PrimaryButton
+              label={t('startSharing')}
+              icon="plus"
               onPress={() => setShowFormContent(true)}
               style={styles.startSharingButton}
-              icon="plus"
-            >
-              {t('startSharing')}
-            </Button>
+            />
           </View>
         ) : (
           <>
-            <Pressable onPress={handleSelectImage} style={styles.imageUpload}>
+            <Pressable
+              onPress={handleSelectImage}
+              style={styles.imageUpload}
+              android_ripple={ROW_RIPPLE}
+              accessibilityRole="button"
+              accessibilityLabel={t('tapToAddImage')}
+            >
               {form.image ? (
                 <Image source={{ uri: form.image.uri }} style={styles.previewImage} />
               ) : (
                 <View style={styles.imagePlaceholder}>
-                  <IconButton icon="camera" size={40} />
-                  <Text>{t('tapToAddImage')}</Text>
+                  <MaterialCommunityIcons name="camera-plus-outline" size={36} color={SF.awning} />
+                  <Text style={styles.imagePlaceholderText}>{t('tapToAddImage')}</Text>
                 </View>
               )}
             </Pressable>
 
-            <TextInput
+            <FormField
               label={t('productName')}
               value={form.name}
               onChangeText={(text) => setForm({ ...form, name: text })}
-              style={styles.input}
-              mode="outlined"
             />
 
-            <TextInput
+            <FormField
               label={t('brandOptional')}
               value={form.brand}
               onChangeText={(text) => setForm({ ...form, brand: text })}
-              style={styles.input}
-              mode="outlined"
             />
 
             {/* Category Selection */}
@@ -1196,32 +1212,40 @@ export default function StockSharing() {
               horizontal
               showsHorizontalScrollIndicator={false}
               style={styles.categoryScroll}
+              contentContainerStyle={styles.chipRow}
             >
-              {categories.map((category) => (
-                <Pressable
-                  key={category.value}
-                  style={[
-                    styles.categoryChip,
-                    form.category === category.value && styles.selectedCategoryChip
-                  ]}
-                  onPress={() => {
-                    setForm({
-                      ...form,
-                      category: category.value,
-                      subCategory: '' // Reset subcategory when category changes
-                    });
-                  }}
-                >
-                  <Text
+              {categories.map((category) => {
+                const selected = form.category === category.value;
+                return (
+                  <Pressable
+                    key={category.value}
                     style={[
-                      styles.categoryChipText,
-                      form.category === category.value && styles.selectedCategoryChipText
+                      styles.categoryChip,
+                      selected && styles.selectedCategoryChip
                     ]}
+                    android_ripple={ROW_RIPPLE}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected, checked: selected }}
+                    onPress={() => {
+                      tapHaptic();
+                      setForm({
+                        ...form,
+                        category: category.value,
+                        subCategory: '' // Reset subcategory when category changes
+                      });
+                    }}
                   >
-                    {category.label}
-                  </Text>
-                </Pressable>
-              ))}
+                    <Text
+                      style={[
+                        styles.categoryChipText,
+                        selected && styles.selectedCategoryChipText
+                      ]}
+                    >
+                      {category.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
             </ScrollView>
 
             {/* Subcategory Selection - only show if a category is selected */}
@@ -1232,70 +1256,74 @@ export default function StockSharing() {
                   horizontal
                   showsHorizontalScrollIndicator={false}
                   style={styles.categoryScroll}
+                  contentContainerStyle={styles.chipRow}
                 >
-                  {subcategories.map((subcat) => (
-                    <Pressable
-                      key={subcat.value}
-                      style={[
-                        styles.categoryChip,
-                        form.subCategory === subcat.value && styles.selectedCategoryChip
-                      ]}
-                      onPress={() => setForm({ ...form, subCategory: subcat.value })}
-                    >
-                      <Text
+                  {subcategories.map((subcat) => {
+                    const selected = form.subCategory === subcat.value;
+                    return (
+                      <Pressable
+                        key={subcat.value}
                         style={[
-                          styles.categoryChipText,
-                          form.subCategory === subcat.value && styles.selectedCategoryChipText
+                          styles.categoryChip,
+                          selected && styles.selectedCategoryChip
                         ]}
+                        android_ripple={ROW_RIPPLE}
+                        accessibilityRole="radio"
+                        accessibilityState={{ selected, checked: selected }}
+                        onPress={() => {
+                          tapHaptic();
+                          setForm({ ...form, subCategory: subcat.value });
+                        }}
                       >
-                        {subcat.label}
-                      </Text>
-                    </Pressable>
-                  ))}
+                        <Text
+                          style={[
+                            styles.categoryChipText,
+                            selected && styles.selectedCategoryChipText
+                          ]}
+                        >
+                          {subcat.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
                 </ScrollView>
               </>
             )}
 
             <View style={styles.row}>
-              <TextInput
+              <FormField
                 label={t('unitsAvailable')}
                 value={form.units}
                 onChangeText={(text) => setForm({ ...form, units: text })}
-                style={[styles.input, styles.halfInput]}
-                mode="outlined"
+                containerStyle={styles.halfInput}
                 keyboardType="numeric"
               />
 
-              <TextInput
+              <FormField
                 label={t('pricePerUnit')}
                 value={form.price}
                 onChangeText={(text) => setForm({ ...form, price: text })}
-                style={[styles.input, styles.halfInput]}
-                mode="outlined"
+                containerStyle={styles.halfInput}
                 keyboardType="numeric"
-                left={<TextInput.Affix text="₹" />}
+                icon="currency-inr"
               />
             </View>
 
-            <TextInput
+            <FormField
               label={t('descriptionOptional')}
               value={form.description}
               onChangeText={(text) => setForm({ ...form, description: text })}
-              style={styles.input}
-              mode="outlined"
               multiline
               numberOfLines={3}
             />
 
-            <Button
-              mode="contained"
+            <PrimaryButton
+              label={editingProductId ? t('updateProduct') : t('shareProduct')}
               onPress={handleShareProduct}
               style={styles.submitButton}
               loading={loading}
               disabled={loading}
-            >
-              {editingProductId ? t('updateProduct') : t('shareProduct')}
-            </Button>
+            />
           </>
         )}
       </View>
@@ -1306,7 +1334,7 @@ export default function StockSharing() {
     if (loading && !refreshing) {
       return (
         <View style={styles.loaderContainer}>
-          <ActivityIndicator size="large" color="#2196F3" />
+          <ActivityIndicator size="large" color={SF.awning} />
           <Text style={styles.loaderText}>{t('loadingYourSharedProducts')}</Text>
         </View>
       );
@@ -1318,66 +1346,71 @@ export default function StockSharing() {
           <Text style={styles.noProductsText}>
             {t('noSharedProductsYet')}
           </Text>
-          <Button
-            mode="contained"
+          <PrimaryButton
+            label={t('shareYourFirstProduct')}
             onPress={() => {
               setShowingSharedTab(false);
               setActiveTab('share');
             }}
             style={styles.addButton}
-          >
-            {t('shareYourFirstProduct')}
-          </Button>
+          />
         </View>
       );
     }
 
     return (
       <View style={styles.productsContainer}>
-        <Text variant="titleMedium" style={styles.sectionTitle}>
+        <DisplayText style={styles.sectionTitle}>
           {t('yourSharedProducts')}
-        </Text>
+        </DisplayText>
 
-        {(translatedSharedProducts.length > 0 ? translatedSharedProducts : sharedProducts).map((product) => (
-          <Card key={product?.id || Math.random()} style={styles.productCard}>
-            {product?.image_url && (
-              <Card.Cover source={{ uri: product.image_url }} style={styles.productCardImage} />
-            )}
-            <Card.Content>
-              <View style={styles.productHeader}>
-                <Text variant="titleLarge">{String(product?.name || 'Product Name')}</Text>
-                <Text variant="titleLarge">₹{String(product?.price || '0')}</Text>
+        {(translatedSharedProducts.length > 0 ? translatedSharedProducts : sharedProducts).map((product, index) => (
+          <View key={product?.id || Math.random()} style={[styles.productCard, index > 0 && styles.productDivider]}>
+            <View style={styles.productRow}>
+              <View style={styles.productThumbWell}>
+                {product?.image_url ? (
+                  <Image source={{ uri: product.image_url }} style={styles.productCardImage} />
+                ) : (
+                  <MaterialCommunityIcons name="package-variant" size={30} color={SF.awning} />
+                )}
               </View>
+              <View style={styles.productInfo}>
+                <View style={styles.productHeader}>
+                  <Text style={styles.productName}>{String(product?.name || 'Product Name')}</Text>
+                  <DisplayText style={styles.productPrice}>₹{String(product?.price || '0')}</DisplayText>
+                </View>
 
-              <Text variant="bodyMedium">{t('brand')}: {String(product?.brand || t('notSpecified'))}</Text>
-              <Text variant="bodyMedium">{t('category')}: {String(product?.category || t('notSpecified'))}</Text>
-              <Text variant="bodyMedium">{t('availableUnits')}: {String(product?.units || '0')}</Text>
+                <Text style={styles.productMeta}>{t('brand')}: {String(product?.brand || t('notSpecified'))}</Text>
+                <Text style={styles.productMeta}>{t('category')}: {String(product?.category || t('notSpecified'))}</Text>
+                <Text style={styles.productMeta}>{t('availableUnits')}: {String(product?.units || '0')}</Text>
 
-              {product?.description && (
-                <Text variant="bodySmall" style={styles.description}>
-                  {String(product?.description || 'No description available')}
-                </Text>
-              )}
-            </Card.Content>
+                {product?.description && (
+                  <Text style={styles.description}>
+                    {String(product?.description || t('noDescription'))}
+                  </Text>
+                )}
+              </View>
+            </View>
 
-            <Card.Actions>
-              <Button
-                mode="outlined"
+            <View style={styles.productActions}>
+              <SecondaryButton
+                label={t('edit')}
+                icon="pencil-outline"
                 onPress={() => handleEditProduct(product)}
-                icon="pencil"
-              >
-                {t('edit')}
-              </Button>
-              <Button
-                mode="outlined"
+                style={styles.productActionButton}
+              />
+              <Pressable
                 onPress={() => handleDeleteProduct(product?.id || '')}
-                icon="delete"
-                textColor="#ff4444"
+                style={[styles.productActionButton, styles.deleteButton]}
+                android_ripple={ROW_RIPPLE}
+                accessibilityRole="button"
+                accessibilityLabel={t('delete')}
               >
-                {t('delete')}
-              </Button>
-            </Card.Actions>
-          </Card>
+                <MaterialCommunityIcons name="delete-outline" size={22} color={SF.danger} />
+                <Text style={styles.deleteText}>{t('delete')}</Text>
+              </Pressable>
+            </View>
+          </View>
         ))}
       </View>
     );
@@ -1385,63 +1418,94 @@ export default function StockSharing() {
 
   const renderNearbyProducts = () => (
     <View style={styles.productsContainer}>
-      <Text variant="titleMedium" style={styles.sectionTitle}>{t('nearbyAvailableStock')}</Text>
+      <DisplayText style={styles.sectionTitle}>{t('nearbyAvailableStock')}</DisplayText>
 
       {!userLocation ? (
         <Text style={styles.noProductsText}>{t('locationAccessRequired')}</Text>
       ) : loading && nearbyProducts.length === 0 ? (
-        <ActivityIndicator style={styles.loader} />
+        <ActivityIndicator style={styles.loader} color={SF.awning} />
       ) : nearbyProducts.length === 0 ? (
         <Text style={styles.noProductsText}>{t('noNearbyStockAvailable')}</Text>
       ) : (
         <ScrollView
           refreshControl={
-            <RefreshControl refreshing={refreshing} onRefresh={handleRefresh} />
+            <RefreshControl refreshing={refreshing} onRefresh={handleRefresh} colors={[SF.awning]} />
           }
         >
-          {(translatedNearbyProducts.length > 0 ? translatedNearbyProducts : nearbyProducts).map((product) => (
-            <Card key={product?.id || Math.random()} style={styles.productCard}>
-              {product?.image_url && (
-                <Card.Cover source={{ uri: product.image_url }} style={styles.productCardImage} />
-              )}
-              <Card.Content>
-                <Text variant="titleMedium">{String(product?.name || 'Product Name')}</Text>
-                <Text variant="bodyMedium">{t('units')}: {String(product?.units || '0')}</Text>
-                <Text variant="bodyMedium">{t('price')}: ₹{String(product?.price || '0')}</Text>
-                {product?.brand && <Text variant="bodySmall">{t('brand')}: {String(product.brand || 'Unknown Brand')}</Text>}
-                {product?.category && <Text variant="bodySmall">{t('category')}: {String(product.category || 'Unknown Category')}</Text>}
-                {product?.distance !== null && (
-                  <Text variant="bodySmall">{t('distance')}: {String((() => {
-                    const distanceValue = typeof product?.distance === 'number'
-                      ? product.distance
-                      : typeof product?.distance === 'string'
-                        ? parseFloat(product.distance)
-                        : typeof product?.distance === 'object' && product?.distance !== null
-                          ? (product.distance?.distance || product.distance?.value || 0)
-                          : 0;
-                    return (distanceValue || 0).toFixed(1);
-                  })() || '0.0')} {t('kmAway')}</Text>
-                )}
-                {product.profiles?.business_details?.shopName && (
-                  <Text variant="bodySmall">{t('seller')}: {String(product.profiles.business_details.shopName || 'Unknown Seller')}</Text>
-                )}
-                {product?.description && (
-                  <Text variant="bodySmall" style={styles.description}>{String(product.description || 'No description available')}</Text>
-                )}
-              </Card.Content>
-              <Card.Actions>
-                <Button
-                  mode="contained"
-                  onPress={() => handleContactSeller(product)}
-                  style={styles.buyButton}
-                >
-                  {t('contactSeller')}
-                </Button>
-              </Card.Actions>
-            </Card>
+          {(translatedNearbyProducts.length > 0 ? translatedNearbyProducts : nearbyProducts).map((product, index) => (
+            <View key={product?.id || Math.random()} style={[styles.productCard, index > 0 && styles.productDivider]}>
+              <View style={styles.productRow}>
+                <View style={styles.productThumbWell}>
+                  {product?.image_url ? (
+                    <Image source={{ uri: product.image_url }} style={styles.productCardImage} />
+                  ) : (
+                    <MaterialCommunityIcons name="package-variant" size={30} color={SF.awning} />
+                  )}
+                </View>
+                <View style={styles.productInfo}>
+                  <Text style={styles.productName}>{String(product?.name || 'Product Name')}</Text>
+                  <DisplayText style={styles.productPrice}>₹{String(product?.price || '0')}</DisplayText>
+                  <Text style={styles.productMeta}>{t('units')}: {String(product?.units || '0')}</Text>
+                  {product?.brand && <Text style={styles.productMeta}>{t('brand')}: {String(product.brand || 'Unknown Brand')}</Text>}
+                  {product?.category && <Text style={styles.productMeta}>{t('category')}: {String(product.category || 'Unknown Category')}</Text>}
+                  {product?.distance !== null && (
+                    <Text style={styles.productMeta}>{t('distance')}: {String((() => {
+                      const distanceValue = typeof product?.distance === 'number'
+                        ? product.distance
+                        : typeof product?.distance === 'string'
+                          ? parseFloat(product.distance)
+                          : typeof product?.distance === 'object' && product?.distance !== null
+                            ? (product.distance?.distance || product.distance?.value || 0)
+                            : 0;
+                      return (distanceValue || 0).toFixed(1);
+                    })() || '0.0')} {t('kmAway')}</Text>
+                  )}
+                  {product.profiles?.business_details?.shopName && (
+                    <Text style={styles.productMeta}>{t('seller')}: {String(product.profiles.business_details.shopName || 'Unknown Seller')}</Text>
+                  )}
+                  {product?.description && (
+                    <Text style={styles.description}>{String(product.description || t('noDescription'))}</Text>
+                  )}
+                </View>
+              </View>
+              <PrimaryButton
+                label={t('contactSeller')}
+                icon="phone-outline"
+                onPress={() => handleContactSeller(product)}
+                style={styles.buyButton}
+              />
+            </View>
           ))}
         </ScrollView>
       )}
+    </View>
+  );
+
+  // Choice chips used in place of SegmentedButtons.
+  const renderChoices = <V extends string>(
+    value: V,
+    options: { value: V; label: string }[],
+    onChange: (value: V) => void
+  ) => (
+    <View style={styles.choiceRow} accessibilityRole="radiogroup">
+      {options.map((option) => {
+        const selected = value === option.value;
+        return (
+          <Pressable
+            key={option.value}
+            onPress={() => {
+              tapHaptic();
+              onChange(option.value);
+            }}
+            style={[styles.choice, selected && styles.choiceSelected]}
+            android_ripple={ROW_RIPPLE}
+            accessibilityRole="radio"
+            accessibilityState={{ selected, checked: selected }}
+          >
+            <Text style={[styles.choiceText, selected && styles.choiceTextSelected]}>{option.label}</Text>
+          </Pressable>
+        );
+      })}
     </View>
   );
 
@@ -1462,50 +1526,48 @@ export default function StockSharing() {
     const total = subtotal + deliveryFee;
 
     return (
-      <ScrollView style={styles.container}>
-        <Text style={styles.sectionTitle}>{t('deliverToCustomers')}</Text>
-        <Card style={styles.formCard}>
-          <Card.Content>
-            <Text style={styles.formSectionTitle}>{t('customerDetails')}</Text>
+      <View style={styles.container}>
+        <DisplayText style={styles.sectionTitle}>{t('deliverToCustomers')}</DisplayText>
+        <View style={styles.formCard}>
+          <DisplayText style={styles.formSectionTitle}>{t('customerDetails')}</DisplayText>
 
-            <TextInput
-              label={t('customerName')}
-              value={deliveryForm.customerName}
-              onChangeText={(value) => setDeliveryForm({ ...deliveryForm, customerName: value })}
-              style={styles.input}
-              mode="outlined"
-            />
+          <FormField
+            label={t('customerName')}
+            value={deliveryForm.customerName}
+            onChangeText={(value) => setDeliveryForm({ ...deliveryForm, customerName: value })}
+          />
 
-            <TextInput
-              label={t('phone')}
-              value={deliveryForm.customerPhone}
-              onChangeText={(value) => setDeliveryForm({ ...deliveryForm, customerPhone: value })}
-              style={styles.input}
-              mode="outlined"
-              keyboardType="phone-pad"
-            />
+          <FormField
+            label={t('phone')}
+            value={deliveryForm.customerPhone}
+            onChangeText={(value) => setDeliveryForm({ ...deliveryForm, customerPhone: value })}
+            keyboardType="phone-pad"
+          />
 
-            <Text style={styles.formSectionTitle}>Address Details</Text>
+          <View style={styles.formBand} />
+          <DisplayText style={styles.formSectionTitle}>{t('addressDetails')}</DisplayText>
 
-            <Text style={styles.fieldLabel}>Smart Address Search *</Text>
-            <GooglePlacesAutocomplete
-              placeholder="Search address or paste Google Maps link"
-              initialValue={deliveryForm.smartAddress}
-              onPlaceSelected={handleSmartAddressSelection}
-              onAddressChange={(address) => {
-                setDeliveryForm(prev => ({
-                  ...prev,
-                  smartAddress: address,
-                  customerAddress: address
-                }));
-              }}
-              onGoogleMapsUrlDetected={handleGoogleMapsUrlDetection}
-              style={styles.input}
-              mode="outlined"
-            />
-            {deliveryForm.distance > 0 && (
+          <Text style={styles.fieldLabel}>{t('smartAddressSearch')} *</Text>
+          <GooglePlacesAutocomplete
+            placeholder={t('smartAddressPlaceholder')}
+            initialValue={deliveryForm.smartAddress}
+            onPlaceSelected={handleSmartAddressSelection}
+            onAddressChange={(address) => {
+              setDeliveryForm(prev => ({
+                ...prev,
+                smartAddress: address,
+                customerAddress: address
+              }));
+            }}
+            onGoogleMapsUrlDetected={handleGoogleMapsUrlDetection}
+            style={styles.input}
+            mode="outlined"
+          />
+          {deliveryForm.distance > 0 && (
+            <View style={styles.distanceRow}>
+              <MaterialCommunityIcons name="map-marker-distance" size={18} color={SF.awning} />
               <Text style={styles.distanceText}>
-                📍 Distance: {(() => {
+                {t('distanceLabel')}: {(() => {
                   const distanceValue = typeof deliveryForm.distance === 'number'
                     ? deliveryForm.distance
                     : typeof deliveryForm.distance === 'string'
@@ -1516,186 +1578,182 @@ export default function StockSharing() {
                   return (distanceValue || 0).toFixed(2);
                 })()} km
               </Text>
-            )}
-
-            <Text style={styles.fieldLabel}>Manual Address Entry *</Text>
-            <TextInput
-              label={t('manualAddress')}
-              placeholder="Type the complete address manually (for delivery partner reference)"
-              value={deliveryForm.manualAddress}
-              onChangeText={handleManualAddressChange}
-              style={styles.input}
-              mode="outlined"
-              multiline
-              numberOfLines={3}
-            />
-            <Text style={styles.manualAddressNote}>
-              ℹ️ Note: Both smart search and manual address are required. Smart address is used for distance calculation and delivery fee, while manual address serves as backup reference for delivery partners.
-            </Text>
-
-            <Text style={styles.formSectionTitle}>Delivery Options</Text>
-
-            <Text style={styles.fieldLabel}>Vehicle Type</Text>
-            <SegmentedButtons
-              value={deliveryForm.vehicleType}
-              onValueChange={(value) => setDeliveryForm({ ...deliveryForm, vehicleType: value as '2wheeler' | '3wheeler' | '4wheeler' })}
-              buttons={[
-                { value: '2wheeler', label: '2-Wheeler' },
-                { value: '3wheeler', label: '3-Wheeler' },
-                { value: '4wheeler', label: '4-Wheeler' },
-              ]}
-              style={styles.vehicleSegmentedButtons}
-            />
-
-            <Text style={styles.fieldLabel}>Payment Method</Text>
-            <SegmentedButtons
-              value={deliveryForm.paymentMethod}
-              onValueChange={(value) => setDeliveryForm({ ...deliveryForm, paymentMethod: value as 'cod' | 'prepaid' })}
-              buttons={[
-                { value: 'cod', label: 'Cash on Delivery' },
-                { value: 'prepaid', label: 'Prepaid' },
-              ]}
-              style={styles.paymentSegmentedButtons}
-            />
-
-            <TextInput
-              label={`Delivery Instructions (Optional)`}
-              value={deliveryForm.deliveryInstructions}
-              onChangeText={(value) => setDeliveryForm({ ...deliveryForm, deliveryInstructions: value })}
-              style={styles.input}
-              mode="outlined"
-              multiline
-              numberOfLines={2}
-            />
-
-            <Text style={styles.formSectionTitle}>Product Details</Text>
-
-            <TextInput
-              label={t('name')}
-              value={deliveryForm.productName}
-              onChangeText={(value) => setDeliveryForm({ ...deliveryForm, productName: value })}
-              style={styles.input}
-              mode="outlined"
-            />
-
-            <TextInput
-              label={t('quantity')}
-              value={deliveryForm.quantity}
-              onChangeText={(value) => setDeliveryForm({ ...deliveryForm, quantity: value })}
-              style={styles.input}
-              mode="outlined"
-              keyboardType="numeric"
-            />
-
-            <TextInput
-              label={t('price')}
-              value={deliveryForm.pricePerUnit}
-              onChangeText={(value) => setDeliveryForm({ ...deliveryForm, pricePerUnit: value })}
-              style={styles.input}
-              mode="outlined"
-              keyboardType="numeric"
-            />
-
-            <View style={styles.deliveryFeeContainer}>
-              <Text style={styles.deliveryFeeLabel}>Subtotal: ₹{String((subtotal || 0).toFixed(2))}</Text>
-              <Text style={styles.deliveryFeeLabel}>
-                Delivery Fee ({String(deliveryForm.vehicleType || 'bike')}): ₹{String((deliveryFee || 0).toFixed(2))}
-              </Text>
-              {deliveryForm.paymentMethod === 'prepaid' && (
-                <Text style={styles.prepaidNote}>
-                  Note: For prepaid orders, payment should be made in advance
-                </Text>
-              )}
-              <Text style={styles.totalAmount}>
-                Total Amount: ₹{String((total || 0).toFixed(2))}
-              </Text>
             </View>
+          )}
 
-            <Button
-              mode="contained"
-              onPress={handleBookDelivery}
-              style={styles.bookButton}
-              loading={loading}
-              disabled={loading}
-            >
-              {String(loading ? 'Booking...' : 'Book Delivery')}
-            </Button>
-          </Card.Content>
-        </Card>
-      </ScrollView>
+          <FormField
+            label={`${t('manualAddress')} *`}
+            accessibilityLabel={t('manualAddress')}
+            placeholder={t('manualAddressPlaceholder')}
+            value={deliveryForm.manualAddress}
+            onChangeText={handleManualAddressChange}
+            multiline
+            numberOfLines={3}
+            containerStyle={styles.manualAddressField}
+          />
+          <View style={styles.noteRow}>
+            <MaterialCommunityIcons name="information-outline" size={18} color={SF.ink2} />
+            <Text style={styles.manualAddressNote}>
+              {t('addressNote')}
+            </Text>
+          </View>
+
+          <View style={styles.formBand} />
+          <DisplayText style={styles.formSectionTitle}>{t('deliveryOptions')}</DisplayText>
+
+          <Text style={styles.fieldLabel}>{t('vehicleType')}</Text>
+          {renderChoices(
+            deliveryForm.vehicleType,
+            [
+              { value: '2wheeler', label: t('twoWheeler') },
+              { value: '3wheeler', label: t('threeWheeler') },
+              { value: '4wheeler', label: t('fourWheeler') },
+            ],
+            (value) => setDeliveryForm({ ...deliveryForm, vehicleType: value as '2wheeler' | '3wheeler' | '4wheeler' })
+          )}
+
+          <Text style={styles.fieldLabel}>{t('paymentMethod')}</Text>
+          {renderChoices(
+            deliveryForm.paymentMethod,
+            [
+              { value: 'cod', label: t('cashOnDelivery') },
+              { value: 'prepaid', label: t('prepaid') },
+            ],
+            (value) => setDeliveryForm({ ...deliveryForm, paymentMethod: value as 'cod' | 'prepaid' })
+          )}
+
+          <FormField
+            label={t('deliveryInstructionsOptional')}
+            value={deliveryForm.deliveryInstructions}
+            onChangeText={(value) => setDeliveryForm({ ...deliveryForm, deliveryInstructions: value })}
+            multiline
+            numberOfLines={2}
+            containerStyle={styles.instructionsField}
+          />
+
+          <View style={styles.formBand} />
+          <DisplayText style={styles.formSectionTitle}>{t('productDetails')}</DisplayText>
+
+          <FormField
+            label={t('name')}
+            value={deliveryForm.productName}
+            onChangeText={(value) => setDeliveryForm({ ...deliveryForm, productName: value })}
+          />
+
+          <FormField
+            label={t('quantity')}
+            value={deliveryForm.quantity}
+            onChangeText={(value) => setDeliveryForm({ ...deliveryForm, quantity: value })}
+            keyboardType="numeric"
+          />
+
+          <FormField
+            label={t('price')}
+            value={deliveryForm.pricePerUnit}
+            onChangeText={(value) => setDeliveryForm({ ...deliveryForm, pricePerUnit: value })}
+            keyboardType="numeric"
+            icon="currency-inr"
+          />
+
+          <View style={styles.deliveryFeeContainer}>
+            <Text style={styles.deliveryFeeLabel}>Subtotal: ₹{String((subtotal || 0).toFixed(2))}</Text>
+            <Text style={styles.deliveryFeeLabel}>
+              Delivery Fee ({String(deliveryForm.vehicleType || 'bike')}): ₹{String((deliveryFee || 0).toFixed(2))}
+            </Text>
+            {deliveryForm.paymentMethod === 'prepaid' && (
+              <Text style={styles.prepaidNote}>
+                Note: For prepaid orders, payment should be made in advance
+              </Text>
+            )}
+            <DisplayText style={styles.totalAmount}>
+              Total Amount: ₹{String((total || 0).toFixed(2))}
+            </DisplayText>
+          </View>
+
+          <PrimaryButton
+            label={String(loading ? 'Booking...' : 'Book Delivery')}
+            onPress={handleBookDelivery}
+            style={styles.bookButton}
+            loading={loading}
+            disabled={loading}
+          />
+        </View>
+      </View>
     );
   };
 
+  const deliveryActive = activeTab === 'delivery';
+
   return (
-    <LinearGradient
-      colors={[COLORS.primaryLight, '#FFFFFF', COLORS.background]}
-      locations={[0, 0.3, 1]}
-      style={styles.mainContainer}
-    >
-      <View style={[styles.safeArea, { paddingTop: 24 }]}>
+    <View style={styles.mainContainer}>
+      <SystemStatusBar style="dark" />
+      <View style={styles.safeArea}>
         <View style={styles.container}>
-          {/* Header with title */}
-          <View style={styles.header}>
-            <Text variant="headlineSmall" style={styles.headerTitle}>{t('stockSharing')}</Text>
-          </View>
+          {/* Shopfront header: saffron with the awning (this tab draws under the status bar). */}
+          <ShopHeader title={t('stockSharing')} topInset={insets.top} />
 
           {/* Tab buttons */}
           <View style={styles.tabsContainer}>
             {/* Prominent Delivery Button */}
             <View style={styles.deliveryButtonContainer}>
-              <TouchableOpacity
+              <Pressable
                 style={[
                   styles.prominentDeliveryButton,
-                  activeTab === 'delivery' && styles.prominentDeliveryButtonActive
+                  deliveryActive && styles.prominentDeliveryButtonActive
                 ]}
+                android_ripple={ROW_RIPPLE}
+                accessibilityRole="button"
+                accessibilityState={{ selected: deliveryActive }}
                 onPress={() => {
+                  tapHaptic();
                   setActiveTab('delivery');
                   setShowingSharedTab(false);
                 }}
               >
                 <View style={styles.deliveryButtonContent}>
                   <View style={styles.deliveryIconContainer}>
-                    <Text style={styles.storeIcon}>🏪</Text>
-                    <View style={styles.roadLine} />
-                    <Text style={styles.bikeIcon}>🚴‍♀️</Text>
-                    <View style={styles.roadLine} />
-                    <Text style={styles.homeIcon}>🏠</Text>
+                    <MaterialCommunityIcons name="truck-delivery-outline" size={26} color={deliveryActive ? SF.paper : SF.awning} />
                   </View>
                   <Text style={[
                     styles.prominentDeliveryButtonText,
-                    activeTab === 'delivery' && styles.prominentDeliveryButtonTextActive
+                    deliveryActive && styles.prominentDeliveryButtonTextActive
                   ]}>
                     {t('deliverToCustomers')}
                   </Text>
+                  <MaterialCommunityIcons name="chevron-right" size={24} color={SF.ink2} />
                 </View>
-              </TouchableOpacity>
+              </Pressable>
             </View>
 
-            <SegmentedButtons
-              value={activeTab === 'delivery' ? '' : activeTab || ''}
-              onValueChange={(value) => {
-                setActiveTab(value as any);
-                setShowingSharedTab(false);
-              }}
-              buttons={[
+            {renderChoices(
+              (activeTab === 'delivery' ? '' : activeTab || '') as string,
+              [
                 { value: 'share', label: t('shareStock') },
                 { value: 'nearby', label: t('nearbyStock') },
-              ]}
-              style={styles.segmentedButtons}
-            />
+              ],
+              (value) => {
+                setActiveTab(value as any);
+                setShowingSharedTab(false);
+              }
+            )}
 
             {/* My Shared tab - only show when not in delivery mode and a tab is selected */}
             {activeTab !== 'delivery' && activeTab !== null && (
               <Pressable
                 onPress={() => {
+                  tapHaptic();
                   setShowingSharedTab(!showingSharedTab);
                   if (!showingSharedTab) {
                     fetchSharedProducts();
                   }
                 }}
-                style={[styles.sharedTab, showingSharedTab && { backgroundColor: COLORS.primaryLight, borderColor: COLORS.primary }]}
+                style={[styles.sharedTab, showingSharedTab && styles.sharedTabActive]}
+                android_ripple={ROW_RIPPLE}
+                accessibilityRole="button"
+                accessibilityState={{ selected: showingSharedTab }}
               >
-                <Text style={{ textAlign: 'center', padding: 10, color: showingSharedTab ? COLORS.primary : COLORS.secondary, fontWeight: '600' }}>
+                <MaterialCommunityIcons name="package-variant-closed" size={20} color={showingSharedTab ? SF.awning : SF.cocoa} />
+                <Text style={[styles.sharedTabText, showingSharedTab && styles.sharedTabTextActive]}>
                   {t('mySharedProducts')} ({String(sharedProducts.length || '0')})
                 </Text>
               </Pressable>
@@ -1709,7 +1767,7 @@ export default function StockSharing() {
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={true}
             refreshControl={
-              <RefreshControl refreshing={refreshing} onRefresh={handleRefresh} />
+              <RefreshControl refreshing={refreshing} onRefresh={handleRefresh} colors={[SF.awning]} />
             }
           >
             {activeTab === null ? (
@@ -1739,431 +1797,444 @@ export default function StockSharing() {
               duration={3000}
               style={styles.snackbar}
             >
-              {snackbarMessage}
+              <Text style={styles.snackbarText}>{snackbarMessage}</Text>
             </Snackbar>
           </Portal>
         </View>
       </View>
-    </LinearGradient>
+    </View>
   );
 }
 
-// Then update the styles to use these colors
-// [DEPRECATED] Old styles - replaced by 'styles' at the bottom of the file
-
 const styles = StyleSheet.create({
-  safeAreaContainer: {
-    flex: 1,
-    backgroundColor: COLORS.background,
-  },
-  container: {
-    flex: 1,
-    backgroundColor: 'transparent',
-  },
   mainContainer: {
     flex: 1,
+    backgroundColor: SF.paper,
   },
   safeArea: {
     flex: 1,
   },
-  header: {
-    paddingHorizontal: 20,
-    paddingVertical: 16,
-    backgroundColor: 'transparent',
+  container: {
+    flex: 1,
+  },
+  tabsContainer: {
+    // The awning hangs 13dp over this area.
+    paddingTop: 13 + SPACE.md,
+    paddingHorizontal: SPACE.lg,
+    paddingBottom: SPACE.md,
+    gap: SPACE.sm,
+    borderBottomWidth: 6,
+    borderBottomColor: SF.wash,
+  },
+  deliveryButtonContainer: {},
+  prominentDeliveryButton: {
+    minHeight: 64,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.cream,
+    paddingHorizontal: SPACE.md,
+    paddingVertical: SPACE.sm,
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: SF.cream,
+    overflow: 'hidden',
+  },
+  prominentDeliveryButtonActive: {
+    borderColor: SF.awning,
+  },
+  deliveryButtonContent: {
     flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACE.md,
+  },
+  deliveryIconContainer: {
+    width: 44,
+    height: 44,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.paper,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  headerTitle: {
-    fontSize: 22,
-    fontWeight: '700',
-    color: COLORS.secondary,
-    letterSpacing: -0.5,
+  prominentDeliveryButtonText: {
+    ...TYPE.bodyStrong,
+    fontSize: 17,
+    color: SF.cocoa,
+    flex: 1,
   },
-  tabsContainer: {
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    backgroundColor: 'transparent',
-  },
-  segmentedButtons: {
-    marginBottom: 16,
-  },
-  vehicleSegmentedButtons: {
-    marginBottom: 16,
-  },
-  paymentSegmentedButtons: {
-    marginBottom: 16,
-  },
-  distanceText: {
-    fontSize: 14,
-    color: COLORS.textLight,
-    marginBottom: 16,
-    fontWeight: '500',
-    backgroundColor: '#EDF2F7',
-    padding: 8,
-    borderRadius: 8,
-    overflow: 'hidden',
-  },
-  fieldLabel: {
-    fontSize: 15,
-    fontWeight: '600',
-    marginBottom: 8,
-    marginTop: 12,
-    color: COLORS.secondary,
-  },
-  manualAddressNote: {
-    fontSize: 12,
-    color: COLORS.textLight,
-    fontStyle: 'italic',
-    marginBottom: 12,
-    marginTop: 4,
-  },
-  prepaidNote: {
-    fontSize: 12,
-    color: COLORS.textLight,
-    fontStyle: 'italic',
-    marginBottom: 4,
-  },
-  formCard: {
-    margin: 16,
-    backgroundColor: COLORS.cardBg,
-    borderRadius: 16,
-    elevation: 4,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.08,
-    shadowRadius: 12,
-    borderWidth: 0,
-  },
-  formSectionTitle: {
-    fontSize: 18,
-    fontWeight: '700',
-    marginBottom: 16,
-    marginTop: 8,
-    color: COLORS.secondary,
-    letterSpacing: -0.5,
-  },
-  deliveryFeeContainer: {
-    backgroundColor: COLORS.inputBg,
-    padding: 16,
-    borderRadius: 12,
-    marginVertical: 16,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-  },
-  deliveryFeeLabel: {
-    fontSize: 14,
-    color: COLORS.textLight,
-    marginBottom: 4,
-  },
-  totalAmount: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: COLORS.primary,
-    marginTop: 8,
-  },
-  bookButton: {
-    marginTop: 16,
-    borderRadius: 12,
-    backgroundColor: COLORS.primary,
-    elevation: 2,
+  prominentDeliveryButtonTextActive: {
+    color: SF.awning,
   },
   sharedTab: {
-    marginTop: 12,
-    borderRadius: 12,
-    borderColor: COLORS.primary,
-    borderWidth: 1,
+    minHeight: 48,
+    borderRadius: RADIUS.md,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    backgroundColor: SF.paper,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: SPACE.sm,
+    paddingHorizontal: SPACE.md,
+    overflow: 'hidden',
   },
-  bottomPadding: {
-    height: 80,
+  sharedTabActive: {
+    backgroundColor: SF.cream,
+    borderColor: SF.awning,
+    borderWidth: 2,
+  },
+  sharedTabText: {
+    ...TYPE.label,
+    color: SF.cocoa,
+    textAlign: 'center',
+  },
+  sharedTabTextActive: {
+    color: SF.awning,
+  },
+  choiceRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: SPACE.sm,
+    marginBottom: SPACE.xs,
+  },
+  choice: {
+    flexGrow: 1,
+    flexBasis: '30%',
+    minHeight: 48,
+    borderRadius: RADIUS.md,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    backgroundColor: SF.paper,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: SPACE.sm,
+    paddingVertical: 6,
+    overflow: 'hidden',
+  },
+  choiceSelected: {
+    backgroundColor: SF.cream,
+    borderColor: SF.awning,
+    borderWidth: 2,
+  },
+  choiceText: {
+    ...TYPE.label,
+    color: SF.cocoa,
+    textAlign: 'center',
+  },
+  choiceTextSelected: {
+    color: SF.awning,
+    fontWeight: '700',
   },
   scrollContainer: {
     flex: 1,
-    backgroundColor: 'transparent',
   },
   scrollContent: {
-    padding: 16,
-    paddingBottom: 100,
+    paddingTop: SPACE.lg,
   },
+  bottomPadding: {
+    // Clear the floating bottom nav and cart bar.
+    height: NAV_CLEARANCE,
+  },
+  emptyStateContainer: {
+    padding: SPACE.xl,
+    alignItems: 'center',
+  },
+  emptyStateText: {
+    ...TYPE.body,
+    color: SF.ink2,
+    textAlign: 'center',
+  },
+  // Share form
   formContainer: {
-    padding: 20,
-    backgroundColor: COLORS.cardBg,
-    borderRadius: 20,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.08,
-    shadowRadius: 12,
-    elevation: 4,
-    marginBottom: 20,
+    paddingHorizontal: SPACE.lg,
   },
   formTitle: {
-    marginBottom: 20,
-    color: COLORS.secondary,
     fontSize: 20,
-    fontWeight: '700',
+    lineHeight: 26,
+    color: SF.cocoa,
+    marginBottom: SPACE.md,
   },
-  imageContainer: {
-    alignItems: 'center',
-    marginBottom: 24,
-    width: '100%',
+  buttonOnlyContainer: {
+    paddingVertical: SPACE.sm,
   },
-  productImage: {
-    width: '100%',
-    height: 220,
-    borderRadius: 16,
-    backgroundColor: COLORS.inputBg,
-  },
-  imagePlaceholder: {
-    width: '100%',
-    height: 220,
-    borderRadius: 16,
-    backgroundColor: COLORS.inputBg,
-    justifyContent: 'center',
-    alignItems: 'center',
-    borderWidth: 2,
-    borderColor: '#E0E0E0',
-    borderStyle: 'dashed',
-  },
-  input: {
-    marginBottom: 16,
-    backgroundColor: COLORS.inputBg,
-    fontSize: 15,
-  },
-  row: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-  },
-  halfInput: {
-    width: '48%',
-  },
-  label: {
-    fontSize: 15,
-    marginBottom: 10,
-    fontWeight: '600',
-    color: COLORS.secondary,
-  },
-  submitButton: {
-    marginTop: 24,
-    marginBottom: 16,
-    borderRadius: 12,
-    backgroundColor: COLORS.primary,
-    paddingVertical: 6,
-    elevation: 3,
-    shadowColor: COLORS.primary,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-  },
-  productsContainer: {
-    paddingBottom: 20,
-  },
-  sectionTitle: {
-    marginBottom: 16,
-    color: COLORS.secondary,
-    fontSize: 20,
-    fontWeight: '700',
-    letterSpacing: -0.5,
-    marginLeft: 4,
-  },
-  productCard: {
-    marginBottom: 20,
-    elevation: 3,
-    backgroundColor: COLORS.cardBg,
-    borderRadius: 16,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.08,
-    shadowRadius: 12,
-    borderWidth: 0,
-    overflow: 'hidden',
-  },
-  productCardImage: {
-    height: 180,
-    borderTopLeftRadius: 16,
-    borderTopRightRadius: 16,
-  },
-  productHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  description: {
-    marginTop: 8,
-    color: COLORS.textLight,
-    lineHeight: 20,
-  },
-  loader: {
-    marginTop: 32,
-  },
-  noProductsText: {
-    textAlign: 'center',
-    marginTop: 32,
-    color: COLORS.textLight,
-    fontSize: 16,
-  },
-  buyButton: {
-    borderRadius: 12,
-    backgroundColor: COLORS.primary,
-    width: '100%',
-    marginTop: 12,
-  },
-  snackbar: {
-    backgroundColor: COLORS.secondary,
-    marginBottom: 16,
-    borderRadius: 8,
+  startSharingButton: {
+    alignSelf: 'stretch',
   },
   imageUpload: {
+    minHeight: 160,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.cream,
+    marginBottom: SPACE.lg,
+    overflow: 'hidden',
     alignItems: 'center',
-    marginBottom: 16,
+    justifyContent: 'center',
   },
   previewImage: {
     width: '100%',
     height: 200,
-    borderRadius: 16,
+    resizeMode: 'cover',
   },
-  loaderContainer: {
-    flex: 1,
-    justifyContent: 'center',
+  imagePlaceholder: {
     alignItems: 'center',
-    padding: 20,
+    justifyContent: 'center',
+    padding: SPACE.lg,
+  },
+  imagePlaceholderText: {
+    ...TYPE.label,
+    color: SF.cocoa,
+    marginTop: SPACE.sm,
+    textAlign: 'center',
+  },
+  input: {
+    marginBottom: SPACE.md,
+    backgroundColor: SF.paper,
+  },
+  label: {
+    ...TYPE.label,
+    color: SF.cocoa,
+    marginBottom: 6,
+  },
+  categoryScroll: {
+    marginBottom: SPACE.lg,
+    flexGrow: 0,
+  },
+  chipRow: {
+    gap: SPACE.sm,
+  },
+  categoryChip: {
+    minHeight: 44,
+    paddingHorizontal: 14,
+    borderRadius: RADIUS.md,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    backgroundColor: SF.paper,
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  selectedCategoryChip: {
+    backgroundColor: SF.cream,
+    borderColor: SF.awning,
+    borderWidth: 2,
+  },
+  categoryChipText: {
+    ...TYPE.label,
+    color: SF.cocoa,
+  },
+  selectedCategoryChipText: {
+    color: SF.awning,
+    fontWeight: '700',
+  },
+  row: {
+    flexDirection: 'row',
+    gap: SPACE.md,
+  },
+  halfInput: {
+    flex: 1,
+  },
+  submitButton: {
+    marginTop: SPACE.sm,
+  },
+  // Product lists
+  loaderContainer: {
+    padding: SPACE.xl,
+    alignItems: 'center',
   },
   loaderText: {
-    marginTop: 16,
-    color: COLORS.textLight,
-    fontSize: 16,
+    ...TYPE.body,
+    color: SF.ink2,
+    marginTop: SPACE.md,
+  },
+  loader: {
+    marginVertical: SPACE.xl,
   },
   emptyContainer: {
-    flex: 1,
-    justifyContent: 'center',
+    padding: SPACE.xl,
     alignItems: 'center',
-    padding: 40,
+  },
+  noProductsText: {
+    ...TYPE.body,
+    color: SF.ink2,
+    textAlign: 'center',
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.md,
   },
   addButton: {
-    marginTop: 24,
-    borderRadius: 12,
-    backgroundColor: COLORS.primary,
-    paddingHorizontal: 20,
+    marginTop: SPACE.md,
+    alignSelf: 'stretch',
   },
-  deliveryButtonContainer: {
-    marginBottom: 16,
-    paddingHorizontal: 0,
+  productsContainer: {
+    // Full width: rows carry their own side padding.
   },
-  prominentDeliveryButton: {
-    backgroundColor: '#FFFFFF',
-    paddingVertical: 16,
-    paddingHorizontal: 20,
-    borderRadius: 16,
-    marginBottom: 12,
-    elevation: 3,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.08,
-    shadowRadius: 8,
-    borderWidth: 1,
-    borderColor: 'transparent',
+  sectionTitle: {
+    fontSize: 20,
+    lineHeight: 26,
+    color: SF.cocoa,
+    paddingHorizontal: SPACE.lg,
+    marginBottom: SPACE.sm,
   },
-  prominentDeliveryButtonActive: {
-    backgroundColor: '#FFFFFF',
-    borderColor: COLORS.primary,
-    borderWidth: 2,
-    elevation: 4,
-    shadowColor: COLORS.primary,
-    shadowOpacity: 0.15,
+  productCard: {
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.md,
+    backgroundColor: SF.paper,
   },
-  prominentDeliveryButtonText: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: COLORS.secondary,
-    textAlign: 'center',
-    marginTop: 8,
+  productDivider: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: SF.line,
   },
-  prominentDeliveryButtonTextActive: {
-    color: COLORS.primary,
+  productRow: {
+    flexDirection: 'row',
+    gap: SPACE.md,
   },
-  deliveryButtonContent: {
+  productThumbWell: {
+    width: 80,
+    height: 80,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.cream,
     alignItems: 'center',
     justifyContent: 'center',
+    overflow: 'hidden',
   },
-  deliveryIconContainer: {
+  productCardImage: {
+    width: '100%',
+    height: '100%',
+  },
+  productInfo: {
+    flex: 1,
+  },
+  productHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
+    gap: SPACE.sm,
+  },
+  productName: {
+    ...TYPE.bodyStrong,
+    color: SF.cocoa,
+    flexShrink: 1,
+  },
+  productPrice: {
+    fontSize: 20,
+    lineHeight: 25,
+    color: SF.cocoa,
+  },
+  productMeta: {
+    ...TYPE.meta,
+    color: SF.ink2,
+  },
+  description: {
+    ...TYPE.meta,
+    color: SF.ink,
+    marginTop: 4,
+  },
+  productActions: {
+    flexDirection: 'row',
+    gap: SPACE.sm,
+    marginTop: SPACE.md,
+  },
+  productActionButton: {
+    flex: 1,
+  },
+  deleteButton: {
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    backgroundColor: SF.paper,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 6,
+    gap: SPACE.sm,
+    overflow: 'hidden',
   },
-  storeIcon: {
-    fontSize: 24,
-  },
-  bikeIcon: {
-    fontSize: 24,
-    transform: [{ scaleX: -1 }],
-  },
-  roadLine: {
-    width: 24,
-    height: 2,
-    backgroundColor: '#cbd5e1',
-    marginHorizontal: 6,
-    borderRadius: 1,
-  },
-  homeIcon: {
-    fontSize: 24,
-  },
-  categoryScroll: {
-    marginBottom: 20,
-  },
-  categoryChip: {
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 25,
-    backgroundColor: '#F3F4F6',
-    marginRight: 10,
-    borderWidth: 1,
-    borderColor: 'transparent',
-  },
-  selectedCategoryChip: {
-    backgroundColor: COLORS.primary,
-    elevation: 4,
-    shadowColor: COLORS.primary,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-  },
-  categoryChipText: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: COLORS.text,
-  },
-  selectedCategoryChipText: {
-    color: 'white',
-    fontWeight: '700',
-  },
-  buttonOnlyContainer: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 40,
-    paddingHorizontal: 20,
-  },
-  startSharingButton: {
-    paddingVertical: 12,
-    paddingHorizontal: 24,
-    borderRadius: 12,
-    backgroundColor: COLORS.primary,
-    elevation: 4,
-  },
-  emptyStateContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingVertical: 80,
-    paddingHorizontal: 20,
-  },
-  emptyStateText: {
+  deleteText: {
+    ...TYPE.label,
     fontSize: 16,
-    color: COLORS.textLight,
-    textAlign: 'center',
-    fontWeight: '500',
+    color: SF.danger,
+  },
+  buyButton: {
+    marginTop: SPACE.md,
+  },
+  // Delivery booking
+  formCard: {
+    paddingHorizontal: SPACE.lg,
+  },
+  formBand: {
+    height: 6,
+    backgroundColor: SF.wash,
+    marginHorizontal: -SPACE.lg,
+    marginTop: SPACE.sm,
+    marginBottom: SPACE.lg,
+  },
+  formSectionTitle: {
+    fontSize: 18,
+    lineHeight: 24,
+    color: SF.cocoa,
+    marginBottom: SPACE.md,
+  },
+  fieldLabel: {
+    ...TYPE.label,
+    color: SF.cocoa,
+    marginBottom: 6,
+    marginTop: SPACE.xs,
+  },
+  distanceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginBottom: SPACE.md,
+  },
+  distanceText: {
+    ...TYPE.label,
+    color: SF.awning,
+  },
+  manualAddressField: {
+    marginTop: SPACE.sm,
+    marginBottom: SPACE.sm,
+  },
+  noteRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 6,
+    marginBottom: SPACE.md,
+  },
+  manualAddressNote: {
+    ...TYPE.meta,
+    color: SF.ink2,
+    flex: 1,
+  },
+  instructionsField: {
+    marginTop: SPACE.md,
+  },
+  deliveryFeeContainer: {
+    backgroundColor: SF.wash,
+    borderRadius: RADIUS.md,
+    padding: SPACE.md,
+    marginTop: SPACE.xs,
+    marginBottom: SPACE.lg,
+    gap: 4,
+  },
+  deliveryFeeLabel: {
+    ...TYPE.body,
+    color: SF.ink,
+  },
+  prepaidNote: {
+    ...TYPE.meta,
+    color: SF.awning,
+  },
+  totalAmount: {
+    fontSize: 22,
+    lineHeight: 28,
+    color: SF.cocoa,
+    marginTop: 4,
+  },
+  bookButton: {
+    marginBottom: SPACE.sm,
+  },
+  snackbar: {
+    backgroundColor: SF.cocoa,
+    borderRadius: RADIUS.md,
+    marginBottom: NAV_CLEARANCE - 60,
+  },
+  snackbarText: {
+    ...TYPE.body,
+    color: SF.onCocoa,
   },
 });
-
-
-

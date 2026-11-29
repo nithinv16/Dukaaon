@@ -1,124 +1,193 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { View, StyleSheet, FlatList, RefreshControl, Platform, TouchableOpacity, Pressable } from 'react-native';
-import { Text, Button, Portal, Modal, Surface, ActivityIndicator } from 'react-native-paper';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { View, StyleSheet, FlatList, RefreshControl, Pressable, Text, ActivityIndicator } from 'react-native';
 import { useRouter } from 'expo-router';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { MaterialIcons, Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useFocusEffect } from '@react-navigation/native';
+// (main)/_layout already pads this route by the safe-area insets (it is not
+// one of its full-screen paths), so the screen adds no inset of its own.
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { supabase } from '../../../services/supabase/supabase';
 import { useAuthStore } from '../../../store/auth';
 import { Order } from '../../../types/orders';
 import { useLanguage } from '../../../contexts/LanguageContext';
-import { translationService } from '../../../services/translationService';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
 import { SystemStatusBar } from '../../../components/SystemStatusBar';
+import { userFacingError, withTimeout } from '../../../utils/userFacingError';
+import { warningHaptic } from '../../../utils/haptics';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../../constants/shopfront';
+import { orderAgain } from '../../../components/orders/reorder';
+import { CancelOrderDialog, canCancelOrder } from '../../../components/orders/CancelOrderDialog';
+import { OrderStatusBadge, PaymentBadge } from '../../../components/orders/OrderBadges';
+import { formatOrderDate, formatRupees, orderPayableTotal } from '../../../components/orders/orderFormat';
+import { PendingPaymentBanner } from '../../../components/payment/PendingPaymentBanner';
+// Hides unpaid online payments older than 15 minutes (shared with the home tracker).
+import { filterVisibleOrders } from '../../../components/navigation/ActiveOrderTracker';
 
-// Premium Theme Constants
-const COLORS = {
-  primary: '#FF7D00',
-  secondary: '#1A1A1A',
-  background: '#F8F9FA',
-  surface: '#FFFFFF',
-  text: '#1A1A1A',
-  textLight: '#8E8E93',
-  border: '#F0F0F0',
-  success: '#2E7D32',        // Darker green for better contrast
-  danger: '#C62828',          // Darker red for better contrast
-  warning: '#E65100',         // Deep orange (matches primary tone)
-  info: '#1565C0',            // Darker blue for better contrast
-  successBg: '#E8F5E9',       // Light green
-  dangerBg: '#FFEBEE',        // Light red
-  warningBg: '#FFF3E0',       // Light orange (matches primary)
-  infoBg: '#E3F2FD',          // Light blue
-  pendingBg: '#FFF3E0',       // Light orange for pending
-  pendingText: '#E65100',     // Deep orange for pending text
+// Space under the list so the last row clears the floating bottom nav.
+const NAV_CLEARANCE = 120;
+
+const PAGE_SIZE = 30;
+const LIST_TIMEOUT_MS = 15000;
+
+const ORDER_SELECT = `
+  *,
+  master_orders!fk_orders_master_order_id(
+    id,
+    order_number,
+    delivery_batches(
+      batch_number
+    )
+  )
+`;
+
+const TEXTS = {
+  myOrders: 'My orders',
+  noOrders: 'No orders yet',
+  noOrdersSub: 'Orders you place will show here.',
+  startShopping: 'Start shopping',
+  orderLabel: 'Order',
+  total: 'Total',
+  cancelOrder: 'Cancel order',
+  orderAgain: 'Order again',
+  adding: 'Adding…',
+  moreItems: '+ {count} more items',
+  loadMore: 'Show more orders',
+  loadMoreError: 'Could not load more orders.',
+  tryAgain: 'Try again',
+  errorTitle: 'Something went wrong',
+  goBack: 'Go back',
 };
 
 export default function Orders() {
   const router = useRouter();
-  const user = useAuthStore(state => state.user);
-  const insets = useSafeAreaInsets();
+  const userId = useAuthStore(state => state.user?.id);
   const { currentLanguage } = useLanguage();
+  const { t } = useInstantTranslation(TEXTS);
+
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
-  const [cancelModalVisible, setCancelModalVisible] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [cancelTarget, setCancelTarget] = useState<Order | null>(null);
+  const [reorderingId, setReorderingId] = useState<string | null>(null);
 
-  // Original texts for translation
-  const originalTexts = {
-    myOrders: 'My Orders',
-    noOrders: 'No orders found',
-    noOrdersSub: 'Looks like you haven\'t placed any orders yet.',
-    startShopping: 'Start Shopping',
-    orderNumber: 'Order #',
-    totalAmount: 'Total Amount',
-    status: 'Status',
-    items: 'Items',
-    reorder: 'Reorder',
-    cancel: 'Cancel',
-    pending: 'Pending',
-    placed: 'Placed',
-    confirmed: 'Confirmed',
-    shipped: 'Shipped',
-    delivered: 'Delivered',
-    cancelled: 'Cancelled',
-    completed: 'Completed',
-    total: 'Total',
-    cancelOrderTitle: 'Cancel Order',
-    cancelOrderMessage: 'Are you sure you want to cancel this order?',
-    keepOrder: 'No, Keep Order',
-    confirmCancel: 'Yes, Cancel Order',
-    outOfStock: 'Out of Stock'
-  };
+  const nextOffsetRef = useRef(0);
+  const loadingMoreRef = useRef(false);
 
-  // State for translations
-  const [translations, setTranslations] = useState(originalTexts);
+  const fetchPage = useCallback(async (offset: number) => {
+    const { data, error } = await withTimeout(
+      supabase
+        .from('orders')
+        .select(ORDER_SELECT)
+        .eq('user_id', userId as string)
+        .order('created_at', { ascending: false })
+        .range(offset, offset + PAGE_SIZE - 1),
+      LIST_TIMEOUT_MS
+    );
+    if (error) throw error;
+    return (data || []) as any[];
+  }, [userId]);
 
-  // Load translations when language changes
-  useEffect(() => {
-    const loadTranslations = async () => {
-      try {
-        if (!currentLanguage || currentLanguage === 'en') {
-          setTranslations(originalTexts);
-          return;
-        }
+  const loadFirstPage = useCallback(async () => {
+    if (!userId) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
+    try {
+      setLoadError(null);
+      const rows = await fetchPage(0);
+      nextOffsetRef.current = rows.length;
+      setHasMore(rows.length === PAGE_SIZE);
+      setLoadMoreError(null);
+      setOrders(filterVisibleOrders(rows) as Order[]);
+    } catch (error) {
+      console.error('Error fetching orders:', error);
+      setLoadError(userFacingError(error, 'Could not load your orders. Please try again.'));
+      warningHaptic();
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, [userId, fetchPage]);
 
-        const translationPromises = Object.entries(originalTexts).map(async ([key, value]) => {
-          const translated = await translationService.translateText(value, currentLanguage);
-          return [key, translated.translatedText];
-        });
+  const loadMore = useCallback(async () => {
+    if (!userId || !hasMore || loadingMoreRef.current || loading || refreshing) return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const rows = await fetchPage(nextOffsetRef.current);
+      nextOffsetRef.current += rows.length;
+      setHasMore(rows.length === PAGE_SIZE);
+      const visible = filterVisibleOrders(rows) as Order[];
+      setOrders(prev => {
+        const seen = new Set(prev.map(o => o.id));
+        return [...prev, ...visible.filter(o => !seen.has(o.id))];
+      });
+    } catch (error) {
+      console.error('Error fetching more orders:', error);
+      setLoadMoreError(userFacingError(error, TEXTS.loadMoreError));
+      warningHaptic();
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
+  }, [userId, hasMore, loading, refreshing, fetchPage]);
 
-        const translatedEntries = await Promise.all(translationPromises);
-        const newTranslations = Object.fromEntries(translatedEntries);
-        setTranslations(newTranslations as any);
-      } catch (error) {
-        console.error('Error loading translations:', error);
-        setTranslations(originalTexts);
+  // Coming back from an order (edited, cancelled, paid) must not show old
+  // totals or statuses. Realtime updates don't always arrive, so reload the
+  // first page quietly whenever the list is focused again.
+  const focusedOnceRef = useRef(false);
+  useFocusEffect(
+    useCallback(() => {
+      if (!focusedOnceRef.current) {
+        focusedOnceRef.current = true; // the first load is done by the effect below
+        return;
       }
-    };
-
-    loadTranslations();
-  }, [currentLanguage]);
-
-  // Translation function
-  const t = (key: keyof typeof originalTexts) => {
-    return translations[key] || originalTexts[key] || key;
-  };
-
+      loadFirstPage();
+    }, [loadFirstPage])
+  );
   useEffect(() => {
-    fetchOrders();
+    if (!userId) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    loadFirstPage();
 
     const subscription = supabase
-      .channel('orders-list-updates')
+      .channel(`orders-list-updates-${userId}`)
       .on(
         'postgres_changes',
         {
           event: 'UPDATE',
           schema: 'public',
           table: 'orders',
+          filter: `user_id=eq.${userId}`,
         },
         (payload) => {
-          console.log('Order updated in list:', payload);
-          fetchOrders();
+          // Merge the changed row in place so loaded pages are kept.
+          const updated = payload.new as Partial<Order> & { id?: string };
+          if (!updated?.id) return;
+          setOrders(prev =>
+            prev.map(o => (o.id === updated.id ? { ...o, ...updated, master_orders: o.master_orders } as Order : o))
+          );
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'orders',
+          filter: `user_id=eq.${userId}`,
+        },
+        () => {
+          loadFirstPage();
         }
       )
       .subscribe();
@@ -126,437 +195,297 @@ export default function Orders() {
     return () => {
       subscription.unsubscribe();
     };
-  }, []);
+  }, [userId, loadFirstPage]);
 
-  const fetchOrders = useCallback(async () => {
+  const handleRefresh = useCallback(() => {
+    setRefreshing(true);
+    loadFirstPage();
+  }, [loadFirstPage]);
+
+  const handleOrderAgain = useCallback(async (order: Order) => {
+    if (reorderingId) return;
+    setReorderingId(order.id);
     try {
-      if (!user?.id) return;
-
-      // Filter out pending orders older than 5 minutes (abandoned/failed payments)
-      // This prevents showing orders that were never completed
-      const { data: allOrders, error: fetchError } = await supabase
-        .from('orders')
-        .select(`
-          *,
-          master_orders!fk_orders_master_order_id(
-            id,
-            order_number,
-            delivery_batches(
-              batch_number
-            )
-          )
-        `)
-        .eq('user_id', user.id)
-        .order('created_at', { ascending: false });
-
-      if (fetchError) throw fetchError;
-
-      // Filter out pending orders older than 5 minutes (except COD/cash orders)
-      const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
-      const filteredOrders = (allOrders || []).filter(order => {
-        const status = order.status?.toLowerCase()?.trim();
-        const paymentMethod = order.payment_method?.toLowerCase()?.trim();
-
-        // Orders with 'placed' status are confirmed orders - always show them
-        if (status === 'placed') {
-          return true;
-        }
-
-        // Always show COD/cash/online orders (including null/undefined which defaults to COD)
-        if (!paymentMethod || paymentMethod === 'cod' || paymentMethod === 'cash' || paymentMethod === 'online') {
-          return true;
-        }
-
-        // Show non-pending payment orders (completed payments)
-        if (order.payment_status !== 'pending') {
-          return true;
-        }
-
-        // Show pending online payment orders created within last 5 minutes
-        const orderDate = new Date(order.created_at);
-        if (orderDate > fiveMinutesAgo) {
-          return true;
-        }
-
-        // Filter out old pending online payment orders (abandoned/failed payments)
-        return false;
-      });
-
-      setOrders(filteredOrders);
-    } catch (error) {
-      console.error('Error fetching orders:', error);
+      await orderAgain(order.items as any[], router);
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      setReorderingId(null);
     }
-  }, [user?.id]);
+  }, [reorderingId, router]);
 
-  const generateOrderNumber = useCallback(() => {
-    const timestamp = Date.now().toString();
-    const random = Math.floor(Math.random() * 1000).toString().padStart(3, '0');
-    return `ORD${timestamp}${random}`;
-  }, []);
-
-  const handleReorder = useCallback(async (order: Order) => {
-    try {
-      const { data, error } = await supabase
-        .from('orders')
-        .insert({
-          user_id: user?.id,
-          order_number: generateOrderNumber(),
-          items: order.items,
-          total_amount: order.total_amount,
-          delivery_fee: order.delivery_fee || 0,
-          status: 'pending',
-          payment_status: 'pending',
-          delivery_address: order.delivery_address,
-        })
-        .select()
-        .single();
-
-      if (error) throw error;
-
-      router.push(`/(main)/orders/${data.id}`);
-    } catch (error) {
-      console.error('Error reordering:', error);
-    }
-  }, [user?.id, router, generateOrderNumber]);
-
-  const handleCancelOrder = useCallback(async () => {
-    if (!selectedOrder) return;
-
-    try {
-      // Update order status
-      const { error } = await supabase
-        .from('orders')
-        .update({
-          status: 'cancelled',
-          cancellation_reason: 'Cancelled by user'
-        })
-        .eq('id', selectedOrder.id);
-
-      if (error) throw error;
-
-      // Send WhatsApp notification to seller
-      try {
-        // Get seller details
-        const { data: orderWithSeller } = await supabase
-          .from('orders')
-          .select(`
-            *,
-            seller:profiles!orders_seller_id_fkey(
-              id,
-              phone_number,
-              business_details
-            )
-          `)
-          .eq('id', selectedOrder.id)
-          .single();
-
-        if (orderWithSeller?.seller?.phone_number) {
-          // The notify-order-whatsapp edge function resolves the seller, order
-          // number, buyer name and payment status from the order itself. This
-          // previously passed the seller's phone number and all five template
-          // variables from the device, which would have let a modified client send
-          // this template to any number.
-          const { authkeyWhatsAppService } = await import(
-            '../../../services/whatsapp/AuthkeyWhatsAppService'
-          );
-
-          const result = await authkeyWhatsAppService.notifyOrderCancelledByRetailer(
-            selectedOrder.id
-          );
-
-          if (result.sent > 0) {
-            console.log('[Orders] WhatsApp notification sent to seller about cancellation');
-          } else {
-            console.warn('[Orders] Failed to send WhatsApp cancellation notification');
-          }
-        }
-      } catch (whatsappError) {
-        // Don't fail the cancellation if WhatsApp fails
-        console.warn('[Orders] Unexpected error sending WhatsApp:', whatsappError);
-      }
-
-      fetchOrders();
-      setCancelModalVisible(false);
-      setSelectedOrder(null);
-    } catch (error) {
-      console.error('Error cancelling order:', error);
-    }
-  }, [selectedOrder, fetchOrders, user]);
-
-  const getStatusColor = (status: string) => {
-    switch (status?.toLowerCase()) {
-      // Completed states - Green
-      case 'delivered':
-      case 'completed':
-        return { bg: '#E8F5E9', text: '#2E7D32' };
-
-      // Error states - Red
-      case 'cancelled':
-      case 'failed':
-      case 'rejected':
-        return { bg: '#FFEBEE', text: '#C62828' };
-
-      // In transit / Shipping states - Blue
-      case 'shipped':
-      case 'in_transit':
-      case 'out_for_delivery':
-        return { bg: '#E3F2FD', text: '#1565C0' };
-
-      // Processing states - Purple/Indigo
-      case 'processing':
-      case 'picked_up':
-        return { bg: '#EDE7F6', text: '#5E35B1' };
-
-      // Confirmed/Accepted states - Teal
-      case 'confirmed':
-      case 'accepted':
-        return { bg: '#E0F2F1', text: '#00796B' };
-
-      // Pending state - Orange (matches app theme)
-      case 'pending':
-      default:
-        return { bg: '#FFF3E0', text: '#E65100' };
-    }
-  };
-
-  // Status Badge Component
-  const StatusBadge = ({ status }: { status: string }) => {
-    const colors = getStatusColor(status);
-    const displayStatus = status === 'confirmed' ? 'placed' : status;
-    return (
-      <View style={[styles.statusBadge, { backgroundColor: colors.bg }]}>
-        <Text style={[styles.statusText, { color: colors.text }]}>
-          {t(displayStatus as any)}
-        </Text>
-      </View>
-    );
-  };
+  const handleCancelled = useCallback(() => {
+    const cancelledId = cancelTarget?.id;
+    setCancelTarget(null);
+    if (!cancelledId) return;
+    setOrders(prev => prev.map(o => (o.id === cancelledId ? { ...o, status: 'cancelled' } : o)));
+  }, [cancelTarget]);
 
   const renderOrderCard = useCallback(({ item: order }: { item: Order }) => {
-    const date = new Date(order.created_at).toLocaleDateString('en-US', {
-      month: 'short', day: 'numeric', year: 'numeric'
-    });
-
-    // Calculate total items
-    const itemCount = order.items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
-    const itemText = itemCount === 1 ? 'item' : 'items';
-
-    // Calculate display total (ensure delivery fee is handled)
-    const subtotal = order.items.reduce((sum, item) => sum + ((Number(item.quantity) || 0) * (Number(item.price) || 0)), 0);
-
-    // Handle delivery_fee - check if it's null, undefined, or a valid number
-    let deliveryFee = 0;
-    if (order.delivery_fee !== null && order.delivery_fee !== undefined) {
-      deliveryFee = Number(order.delivery_fee);
-      if (isNaN(deliveryFee)) {
-        deliveryFee = 0;
-      }
-    }
-
-    const finalTotal = subtotal + deliveryFee;
-
-    // Debug logging for troubleshooting
-    if (deliveryFee === 0 && order.delivery_fee !== null && order.delivery_fee !== undefined) {
-      console.log('Orders Screen - Delivery fee issue:', {
-        orderId: order.id,
-        delivery_fee: order.delivery_fee,
-        deliveryFee,
-        subtotal,
-        finalTotal
-      });
-    }
-
-    const isPending = order.status === 'pending';
+    const items = Array.isArray(order.items) ? order.items : [];
+    const date = formatOrderDate(order.created_at, currentLanguage);
+    const total = orderPayableTotal(order);
+    const isReordering = reorderingId === order.id;
+    const orderNumber = `${t.orderLabel} #${order.order_number}`;
+    const sellerName = sellerNameOf(order);
+    const itemSummary = items.length > 0
+      ? items.slice(0, 2).map((item) => item.name).filter(Boolean).join(', ') +
+        (items.length > 2 ? ` ${t.moreItems.replace('{count}', String(items.length - 2))}` : '')
+      : '';
+    const mainLine = sellerName || itemSummary || orderNumber;
 
     return (
-      <Pressable
-        style={({ pressed }) => [
-          styles.orderCard,
-          pressed && styles.orderCardPressed
-        ]}
-        onPress={() => router.push(`/(main)/orders/${order.id}`)}
-      >
-        {/* Header: Order #, Date, Status */}
-        <View style={styles.cardHeader}>
-          <View style={styles.headerLeft}>
-            <Text style={styles.orderNumber}>{t('orderNumber')} {order.order_number}</Text>
-            <Text style={styles.orderDate}>{date}</Text>
-            {/* Payment Status Banner */}
-            {order.payment_method && (
-              (order.payment_method === 'cod' || order.payment_method === 'cash') ||
-              order.payment_status === 'completed'
-            ) && (
-                <View style={[
-                  styles.paymentBanner,
-                  order.payment_method === 'cod' || order.payment_method === 'cash'
-                    ? styles.codBanner
-                    : styles.paidBanner
-                ]}>
-                  <Text style={[
-                    styles.paymentBannerText,
-                    order.payment_method === 'cod' || order.payment_method === 'cash'
-                      ? { color: COLORS.warning }
-                      : { color: COLORS.success }
-                  ]}>
-                    {order.payment_method === 'cod' || order.payment_method === 'cash' ? 'COD' : 'Paid'}
-                  </Text>
-                </View>
-              )}
+      <View style={styles.row}>
+        <Pressable
+          style={styles.rowMain}
+          onPress={() => router.push(`/(main)/orders/${order.id}`)}
+          android_ripple={{ color: SF.cream2 }}
+          accessibilityRole="button"
+          accessibilityLabel={[mainLine, orderNumber, date, formatRupees(total)].filter(Boolean).join(', ')}
+        >
+          <View style={styles.topLine}>
+            <Text style={styles.metaText} numberOfLines={1}>
+              {[date, orderNumber].filter(Boolean).join(' · ')}
+            </Text>
+            <MaterialCommunityIcons name="chevron-right" size={24} color={SF.ink2} />
           </View>
-          <StatusBadge status={order.status} />
-        </View>
-
-        {/* Divider */}
-        <View style={styles.divider} />
-
-        {/* Items Preview (First 2 items) */}
-        <View style={styles.itemsContainer}>
-          {order.items.slice(0, 2).map((item, index) => (
-            <View key={index} style={styles.itemRow}>
-              <View style={styles.itemDot} />
-              <Text style={styles.itemName} numberOfLines={1}>
-                {item.quantity}x  {item.name}
-              </Text>
-            </View>
-          ))}
-          {order.items.length > 2 && (
-            <Text style={styles.moreItemsText}>
-              + {order.items.length - 2} more items
+          <View style={styles.mainLine}>
+            <Text style={styles.mainText} numberOfLines={2}>
+              {mainLine}
+            </Text>
+            <DisplayText style={styles.totalPrice}>{formatRupees(total)}</DisplayText>
+          </View>
+          {!!sellerName && !!itemSummary && (
+            <Text style={styles.metaText} numberOfLines={1}>
+              {itemSummary}
             </Text>
           )}
-        </View>
-
-        {/* Footer: Price & Actions */}
-        <View style={styles.cardFooter}>
-          <View>
-            <Text style={styles.totalLabel}>{t('totalAmount')}</Text>
-            <Text style={styles.totalPrice}>₹{finalTotal.toFixed(2)}</Text>
+          <View style={styles.badgeRow}>
+            <OrderStatusBadge order={order} />
+            <PaymentBadge order={order} />
           </View>
+        </Pressable>
 
-          <View style={styles.actionsContainer}>
-            {isPending && (
-              <TouchableOpacity
-                style={styles.cancelButton}
-                onPress={() => {
-                  setSelectedOrder(order);
-                  setCancelModalVisible(true);
-                }}
-              >
-                <Text style={styles.cancelButtonText}>{t('cancel')}</Text>
-              </TouchableOpacity>
+        {/* Actions */}
+        <View style={styles.actionsContainer}>
+          <Pressable
+            style={[styles.reorderButton, !!reorderingId && !isReordering && styles.buttonDisabled]}
+            onPress={() => handleOrderAgain(order)}
+            disabled={!!reorderingId}
+            android_ripple={{ color: SF.cream2 }}
+            hitSlop={{ top: 2, bottom: 2 }}
+            accessibilityRole="button"
+            accessibilityLabel={isReordering ? t.adding : t.orderAgain}
+            accessibilityState={{ disabled: !!reorderingId, busy: isReordering }}
+          >
+            {isReordering ? (
+              <ActivityIndicator size="small" color={SF.awning} style={styles.buttonIcon} />
+            ) : (
+              <MaterialCommunityIcons name="replay" size={20} color={SF.cocoa} style={styles.buttonIcon} />
             )}
-            <TouchableOpacity
-              style={styles.reorderButton}
-              onPress={() => handleReorder(order)}
+            <Text style={styles.reorderButtonText}>{isReordering ? t.adding : t.orderAgain}</Text>
+          </Pressable>
+          {canCancelOrder(order) && (
+            <Pressable
+              style={styles.cancelButton}
+              onPress={() => setCancelTarget(order)}
+              android_ripple={{ color: SF.cream2 }}
+              hitSlop={{ top: 2, bottom: 2 }}
+              accessibilityRole="button"
             >
-              <MaterialIcons name="refresh" size={16} color="#FFF" style={{ marginRight: 4 }} />
-              <Text style={styles.reorderButtonText}>{t('reorder')}</Text>
-            </TouchableOpacity>
-          </View>
+              <Text style={styles.cancelButtonText}>{t.cancelOrder}</Text>
+            </Pressable>
+          )}
         </View>
-      </Pressable>
+      </View>
     );
-  }, [router, handleReorder, t]);
+  }, [router, handleOrderAgain, t, currentLanguage, reorderingId]);
+
+  const renderFooter = () => {
+    if (orders.length === 0) return null;
+    if (loadingMore) {
+      return (
+        <View style={styles.footer}>
+          <ActivityIndicator size="small" color={SF.awning} />
+        </View>
+      );
+    }
+    if (loadMoreError) {
+      return (
+        <View style={styles.footer}>
+          <Text style={styles.footerError}>{loadMoreError}</Text>
+          <SecondaryButton label={t.tryAgain} onPress={loadMore} />
+        </View>
+      );
+    }
+    if (hasMore) {
+      return (
+        <View style={styles.footer}>
+          <SecondaryButton label={t.loadMore} onPress={loadMore} />
+        </View>
+      );
+    }
+    return null;
+  };
+
+  const renderContent = () => {
+    if (loading) {
+      return (
+        <View style={styles.centerContainer}>
+          <ActivityIndicator size="large" color={SF.awning} />
+        </View>
+      );
+    }
+
+    if (loadError && orders.length === 0) {
+      return (
+        <View style={styles.centerContainer}>
+          <StateMessage
+            icon="cloud-off-outline"
+            title={t.errorTitle}
+            body={loadError}
+            actionLabel={t.tryAgain}
+            onAction={() => {
+              setLoading(true);
+              loadFirstPage();
+            }}
+          />
+        </View>
+      );
+    }
+
+    return (
+      <FlatList
+        data={orders}
+        renderItem={renderOrderCard}
+        keyExtractor={item => item.id}
+        contentContainerStyle={styles.listContent}
+        showsVerticalScrollIndicator={false}
+        onEndReached={loadMore}
+        onEndReachedThreshold={0.4}
+        ListHeaderComponent={
+          loadError ? (
+            <View style={styles.inlineError}>
+              <Text style={styles.inlineErrorText}>{loadError}</Text>
+              <Pressable
+                onPress={handleRefresh}
+                style={styles.textButton}
+                android_ripple={{ color: SF.cream2 }}
+                accessibilityRole="button"
+              >
+                <Text style={styles.textButtonLabel}>{t.tryAgain}</Text>
+              </Pressable>
+            </View>
+          ) : null
+        }
+        ListFooterComponent={renderFooter}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
+            colors={[SF.awning]}
+            tintColor={SF.awning}
+          />
+        }
+        ListEmptyComponent={
+          <View style={styles.emptyContainer}>
+            <StateMessage
+              icon="shopping-outline"
+              title={t.noOrders}
+              body={t.noOrdersSub}
+              actionLabel={t.startShopping}
+              onAction={() => router.push('/(main)/home')}
+            />
+          </View>
+        }
+      />
+    );
+  };
 
   return (
     <View style={styles.mainContainer}>
       <SystemStatusBar style="dark" />
 
       {/* Header */}
-      <View style={[styles.header, { paddingTop: insets.top }]}>
-        <TouchableOpacity
+      <View style={styles.header}>
+        <Pressable
           style={styles.backButton}
           onPress={() => router.back()}
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          android_ripple={{ color: SF.cream2, borderless: true }}
+          accessibilityRole="button"
+          accessibilityLabel={t.goBack}
         >
-          <MaterialIcons name="arrow-back" size={24} color={COLORS.text} />
-        </TouchableOpacity>
-        <Text style={styles.headerTitle}>{t('myOrders')}</Text>
-        <View style={styles.placeholderIcon} />
+          <MaterialCommunityIcons name="arrow-left" size={26} color={SF.cocoa} />
+        </Pressable>
+        <DisplayText style={styles.headerTitle} accessibilityRole="header" numberOfLines={1}>
+          {t.myOrders}
+        </DisplayText>
       </View>
 
-      {/* Content */}
-      {loading ? (
-        <View style={styles.centerContainer}>
-          <ActivityIndicator size="large" color={COLORS.primary} />
-        </View>
-      ) : (
-        <FlatList
-          data={orders}
-          renderItem={renderOrderCard}
-          keyExtractor={item => item.id}
-          contentContainerStyle={styles.listContent}
-          showsVerticalScrollIndicator={false}
-          refreshControl={
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={() => {
-                setRefreshing(true);
-                fetchOrders();
-              }}
-              colors={[COLORS.primary]}
-              tintColor={COLORS.primary}
-            />
-          }
-          ListEmptyComponent={
-            <View style={styles.emptyContainer}>
-              <View style={styles.emptyIconContainer}>
-                <Ionicons name="bag-handle-outline" size={64} color={COLORS.textLight} />
-              </View>
-              <Text style={styles.emptyTitle}>{t('noOrders')}</Text>
-              <Text style={styles.emptySub}>{t('noOrdersSub')}</Text>
-              <Button
-                mode="contained"
-                onPress={() => router.push('/(main)/screens/categories')}
-                style={styles.shopButton}
-                labelStyle={styles.shopButtonText}
-              >
-                {t('startShopping')}
-              </Button>
-            </View>
-          }
-        />
-      )}
+      {/* Online payment not yet confirmed: lets the user re-check instead of paying twice. */}
+      <PendingPaymentBanner />
 
-      {/* Cancel Modal */}
-      <Portal>
-        <Modal
-          visible={cancelModalVisible}
-          onDismiss={() => setCancelModalVisible(false)}
-          contentContainerStyle={styles.modalContainer}
-        >
-          <View style={styles.modalContent}>
-            <View style={styles.warningIconContainer}>
-              <MaterialIcons name="warning" size={32} color={COLORS.danger} />
-            </View>
-            <Text style={styles.modalTitle}>{t('cancelOrderTitle')}</Text>
-            <Text style={styles.modalMessage}>{t('cancelOrderMessage')}</Text>
+      {renderContent()}
 
-            <View style={styles.modalActions}>
-              <Button
-                mode="outlined"
-                onPress={() => setCancelModalVisible(false)}
-                style={styles.modalButtonSecondary}
-                textColor={COLORS.secondary}
-                theme={{ colors: { outline: COLORS.border } }}
-              >
-                {t('keepOrder')}
-              </Button>
-              <Button
-                mode="contained"
-                onPress={handleCancelOrder}
-                style={styles.modalButtonPrimary}
-                buttonColor={COLORS.danger}
-              >
-                {t('confirmCancel')}
-              </Button>
-            </View>
-          </View>
-        </Modal>
-      </Portal>
+      <CancelOrderDialog
+        order={cancelTarget}
+        visible={!!cancelTarget}
+        onDismiss={() => setCancelTarget(null)}
+        onCancelled={handleCancelled}
+      />
+    </View>
+  );
+}
+
+/** Seller name when the row carries one (the list query does not join profiles). */
+function sellerNameOf(order: Order): string {
+  const row = order as any;
+  const name = row?.seller?.name ?? row?.seller_name ?? row?.business_name;
+  return typeof name === 'string' && name.trim() && name !== 'Unknown Seller' ? name.trim() : '';
+}
+
+function SecondaryButton({ label, onPress }: { label: string; onPress: () => void }) {
+  return (
+    <Pressable
+      onPress={onPress}
+      style={styles.secondaryButton}
+      android_ripple={{ color: SF.cream2 }}
+      accessibilityRole="button"
+    >
+      <Text style={styles.secondaryButtonLabel}>{label}</Text>
+    </Pressable>
+  );
+}
+
+/** Centred empty / error state: cream icon well, title, body, primary button. */
+function StateMessage({
+  icon,
+  title,
+  body,
+  actionLabel,
+  onAction,
+}: {
+  icon: React.ComponentProps<typeof MaterialCommunityIcons>['name'];
+  title: string;
+  body: string;
+  actionLabel: string;
+  onAction: () => void;
+}) {
+  return (
+    <View style={styles.state}>
+      <View style={styles.stateIcon}>
+        <MaterialCommunityIcons name={icon} size={34} color={SF.awning} />
+      </View>
+      <DisplayText style={styles.stateTitle} accessibilityRole="header">
+        {title}
+      </DisplayText>
+      <Text style={styles.stateBody}>{body}</Text>
+      <Pressable
+        onPress={onAction}
+        style={styles.primaryButton}
+        android_ripple={{ color: SF.cream2 }}
+        accessibilityRole="button"
+      >
+        <DisplayText style={styles.primaryButtonLabel}>{actionLabel}</DisplayText>
+      </Pressable>
     </View>
   );
 }
@@ -564,285 +493,234 @@ export default function Orders() {
 const styles = StyleSheet.create({
   mainContainer: {
     flex: 1,
-    backgroundColor: COLORS.background,
+    backgroundColor: SF.paper,
   },
   centerContainer: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
+    padding: SPACE.xl,
   },
-  // Header Styles
+
+  // Task header: white, 48dp back button, display title.
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingBottom: 8,
-    backgroundColor: COLORS.surface,
+    minHeight: 60,
+    paddingLeft: SPACE.xs,
+    paddingRight: SPACE.lg,
+    backgroundColor: SF.paper,
     borderBottomWidth: 1,
-    borderBottomColor: COLORS.border,
+    borderBottomColor: SF.line,
     zIndex: 10,
   },
   headerTitle: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: COLORS.text,
-    letterSpacing: 0.5,
+    flex: 1,
+    fontSize: 21,
+    lineHeight: 28,
+    color: SF.cocoa,
+    marginLeft: SPACE.xs,
   },
   backButton: {
-    padding: 8,
-    marginLeft: -8,
-  },
-  placeholderIcon: {
-    width: 40,
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
 
-  // List Styles
   listContent: {
-    padding: 16,
-    paddingBottom: 40,
+    paddingBottom: NAV_CLEARANCE,
+    flexGrow: 1,
   },
 
-  // Order Card Styles
-  orderCard: {
-    backgroundColor: COLORS.surface,
-    borderRadius: 16,
-    marginBottom: 16,
-    padding: 16,
-    elevation: 2,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.05,
-    shadowRadius: 8,
-    borderWidth: 1,
-    borderColor: '#FFF', // Subtle highlight
+  // Order rows: hairline-separated, no cards.
+  row: {
+    borderBottomWidth: 1,
+    borderBottomColor: SF.line,
+    paddingBottom: SPACE.md,
   },
-  orderCardPressed: {
-    transform: [{ scale: 0.995 }],
-    backgroundColor: '#FAFAFA',
+  rowMain: {
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.md,
   },
-  cardHeader: {
+  topLine: {
     flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'space-between',
+    marginRight: -SPACE.xs,
+  },
+  metaText: {
+    ...TYPE.meta,
+    flexShrink: 1,
+    color: SF.ink2,
+  },
+  mainLine: {
+    flexDirection: 'row',
     alignItems: 'flex-start',
-    marginBottom: 12,
-  },
-  headerLeft: {
-    flex: 1,
-  },
-  orderNumber: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: COLORS.text,
-    marginBottom: 4,
-  },
-  orderDate: {
-    fontSize: 12,
-    color: COLORS.textLight,
-  },
-  statusBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 20,
-    marginLeft: 8,
-  },
-  statusText: {
-    fontSize: 11,
-    fontWeight: '700',
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  paymentBanner: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 10,
-    marginTop: 4,
-    alignSelf: 'flex-start',
-  },
-  codBanner: {
-    backgroundColor: '#FFF3E0',
-  },
-  paidBanner: {
-    backgroundColor: '#E8F5E9',
-  },
-  paymentBannerText: {
-    fontSize: 10,
-    fontWeight: '700',
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  divider: {
-    height: 1,
-    backgroundColor: COLORS.border,
-    marginBottom: 12,
-  },
-  itemsContainer: {
-    marginBottom: 16,
-  },
-  itemRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 6,
-  },
-  itemDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: COLORS.primary, // Orange accent
-    marginRight: 8,
-    opacity: 0.7,
-  },
-  itemName: {
-    fontSize: 14,
-    color: '#444',
-    flex: 1,
-  },
-  moreItemsText: {
-    fontSize: 12,
-    color: COLORS.textLight,
-    marginLeft: 14, // align with text
     marginTop: 2,
-    fontStyle: 'italic',
-  },
-  cardFooter: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginTop: 4,
-  },
-  totalLabel: {
-    fontSize: 11,
-    color: COLORS.textLight,
-    textTransform: 'uppercase',
-    fontWeight: '600',
-    letterSpacing: 0.5,
     marginBottom: 2,
   },
+  mainText: {
+    ...TYPE.bodyStrong,
+    flex: 1,
+    color: SF.cocoa,
+    marginRight: SPACE.md,
+  },
   totalPrice: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: COLORS.primary,
+    ...TYPE.price,
+    color: SF.cocoa,
+  },
+  badgeRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: SPACE.sm,
+    marginTop: SPACE.sm,
   },
   actionsContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    flexWrap: 'wrap',
+    gap: SPACE.sm,
+    paddingHorizontal: SPACE.lg,
+    marginTop: SPACE.md,
   },
+  // Secondary button, 44dp visual (hitSlop brings it to 48).
   reorderButton: {
     flexDirection: 'row',
-    backgroundColor: COLORS.primary,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderRadius: 8,
+    minHeight: 44,
+    paddingHorizontal: SPACE.lg,
+    borderRadius: RADIUS.md,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    backgroundColor: SF.paper,
     alignItems: 'center',
-    elevation: 2,
-    shadowColor: COLORS.primary,
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.2,
-    shadowRadius: 4,
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  buttonIcon: {
+    marginRight: 6,
+  },
+  buttonDisabled: {
+    opacity: 0.6,
   },
   reorderButtonText: {
-    color: '#FFF',
-    fontWeight: '600',
-    fontSize: 13,
+    ...TYPE.label,
+    color: SF.cocoa,
   },
   cancelButton: {
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    minHeight: 44,
+    paddingHorizontal: SPACE.md,
+    borderRadius: RADIUS.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
   },
   cancelButtonText: {
-    color: COLORS.textLight,
-    fontSize: 13,
-    fontWeight: '500',
+    ...TYPE.label,
+    color: SF.danger,
   },
 
-  // Empty State
-  emptyContainer: {
-    padding: 32,
+  // Footer / errors
+  footer: {
+    paddingVertical: SPACE.lg,
+    paddingHorizontal: SPACE.lg,
     alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 40,
+    gap: SPACE.sm,
   },
-  emptyIconContainer: {
-    width: 120,
-    height: 120,
-    borderRadius: 60,
-    backgroundColor: '#F5F5F5',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: 24,
-  },
-  emptyTitle: {
-    fontSize: 20,
-    fontWeight: '700',
-    color: COLORS.text,
-    marginBottom: 8,
-  },
-  emptySub: {
-    fontSize: 14,
-    color: COLORS.textLight,
-    textAlign: 'center',
-    marginBottom: 32,
-    lineHeight: 20,
-  },
-  shopButton: {
-    borderRadius: 25,
-    paddingVertical: 4,
-    paddingHorizontal: 16,
-    backgroundColor: COLORS.primary,
-  },
-  shopButtonText: {
-    fontSize: 14,
-    fontWeight: '700',
-    letterSpacing: 0.5,
-  },
-
-  // Modal Styles
-  modalContainer: {
-    margin: 20,
-    justifyContent: 'center',
-  },
-  modalContent: {
-    backgroundColor: '#FFF',
-    borderRadius: 24,
-    padding: 24,
-    alignItems: 'center',
-    elevation: 5,
-  },
-  warningIconContainer: {
-    width: 64,
-    height: 64,
-    borderRadius: 32,
-    backgroundColor: COLORS.dangerBg,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: 16,
-  },
-  modalTitle: {
-    fontSize: 20,
-    fontWeight: '700',
-    color: COLORS.text,
-    marginBottom: 8,
+  footerError: {
+    ...TYPE.meta,
+    color: SF.danger,
     textAlign: 'center',
   },
-  modalMessage: {
-    fontSize: 15,
-    color: COLORS.textLight,
-    textAlign: 'center',
-    marginBottom: 24,
-    lineHeight: 22,
+  secondaryButton: {
+    minHeight: 52,
+    alignSelf: 'stretch',
+    paddingHorizontal: SPACE.lg,
+    borderRadius: RADIUS.lg,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    backgroundColor: SF.paper,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
   },
-  modalActions: {
+  secondaryButtonLabel: {
+    ...TYPE.label,
+    fontSize: 16,
+    color: SF.cocoa,
+  },
+  inlineError: {
     flexDirection: 'row',
-    width: '100%',
-    gap: 12,
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.sm,
+    borderBottomWidth: 6,
+    borderBottomColor: SF.wash,
   },
-  modalButtonSecondary: {
+  inlineErrorText: {
+    ...TYPE.meta,
     flex: 1,
-    borderRadius: 12,
+    minWidth: 160,
+    color: SF.danger,
   },
-  modalButtonPrimary: {
+  textButton: {
+    minHeight: MIN_TOUCH,
+    justifyContent: 'center',
+    paddingHorizontal: SPACE.sm,
+    borderRadius: RADIUS.sm,
+    overflow: 'hidden',
+  },
+  textButtonLabel: {
+    ...TYPE.label,
+    color: SF.awning,
+  },
+
+  // Empty / error state
+  emptyContainer: {
     flex: 1,
-    borderRadius: 12,
+    justifyContent: 'center',
+    paddingVertical: 40,
+  },
+  state: {
+    alignItems: 'center',
+    paddingHorizontal: SPACE.xl,
+  },
+  stateIcon: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    backgroundColor: SF.cream,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: SPACE.lg,
+  },
+  stateTitle: {
+    ...TYPE.section,
+    color: SF.cocoa,
+    textAlign: 'center',
+    marginBottom: SPACE.sm,
+  },
+  stateBody: {
+    ...TYPE.body,
+    color: SF.ink2,
+    textAlign: 'center',
+    marginBottom: SPACE.xl,
+  },
+  primaryButton: {
+    minHeight: 52,
+    minWidth: 220,
+    paddingHorizontal: SPACE.xl,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.awning,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  primaryButtonLabel: {
+    ...TYPE.button,
+    color: SF.paper,
+    textAlign: 'center',
   },
 });

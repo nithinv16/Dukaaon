@@ -2,6 +2,16 @@ import { create } from 'zustand';
 import { Notification } from '../components/notifications/NotificationItem';
 import { supabase } from '../services/supabase/supabase';
 
+/** The signed-in user's id (auth.uid()), read from the local session. */
+async function currentUserId(): Promise<string | null> {
+  try {
+    const { data } = await supabase.auth.getSession();
+    return data.session?.user?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
 interface NotificationsState {
   notifications: Notification[];
   unreadCount: number;
@@ -22,9 +32,17 @@ export const useNotificationsStore = create<NotificationsState>((set, get) => ({
   fetchNotifications: async () => {
     set({ loading: true });
     try {
+      // Production RLS lets any signed-in user read every notification, so the
+      // query itself must be limited to this user's rows.
+      const userId = await currentUserId();
+      if (!userId) {
+        set({ notifications: [], unreadCount: 0, error: null });
+        return;
+      }
       const { data, error } = await supabase
         .from('notifications')
         .select('*')
+        .eq('user_id', userId)
         .order('created_at', { ascending: false });
 
       if (error) throw error;
@@ -68,9 +86,14 @@ export const useNotificationsStore = create<NotificationsState>((set, get) => ({
 
   markAllAsRead: async () => {
     try {
+      const userId = await currentUserId();
+      if (!userId) return;
+      // A seller may also match rows they created for a buyer (seller_id
+      // policy), so only mark this user's own notifications.
       const { error } = await supabase
         .from('notifications')
         .update({ read: true })
+        .eq('user_id', userId)
         .eq('read', false);
 
       if (error) throw error;

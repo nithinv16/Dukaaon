@@ -148,7 +148,12 @@ export function useCategorySidebar(options: UseCategorySidebarOptions): UseCateg
       .from('products')
       .select('category, subcategory')
       .eq('seller_id', sellerId)
-      .eq('is_active', true);
+      // products has no is_active column; `status` is the activity marker and
+      // carries two conventions ('active'/'inactive' and 'available'), so
+      // exclude the inactive values instead of including one spelling. NULL is
+      // matched explicitly because `NOT (status IN (...))` yields NULL for a
+      // NULL status, which would silently drop those rows.
+      .or('status.is.null,status.not.in.("inactive","discontinued")');
 
     if (error) {
       throw error;

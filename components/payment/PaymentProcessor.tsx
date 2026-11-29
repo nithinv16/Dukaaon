@@ -1,15 +1,53 @@
 import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, Linking } from 'react-native';
-import { Text, ActivityIndicator, Button } from 'react-native-paper';
+import { View, StyleSheet, Text, Pressable } from 'react-native';
+import { ActivityIndicator } from 'react-native-paper';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { PaymentMethodType } from '../../types/payment';
 
 import { useAuthStore } from '../../store/auth';
 import { useRouter } from 'expo-router';
-import { razorpayService } from '../../services/payment/razorpayService';
+import {
+  razorpayService,
+  isPaymentFlowError,
+  PaymentFailureKind,
+  PAYMENT_UNKNOWN_MESSAGE,
+} from '../../services/payment/razorpayService';
+import { beginCriticalFlow } from '../../hooks/useOtaUpdates';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { translateNow } from '../../utils/userFacingError';
+import { callSupport } from '../../constants/support';
+import { SF, RADIUS, SPACE, TYPE } from '../../constants/shopfront';
+import { DisplayText } from '../shopfront/DisplayText';
+
+const TEXTS = {
+  starting: 'Opening payment…',
+  startingSub: 'Please wait. Do not close the app.',
+  checking: 'Checking your payment…',
+  failedTitle: "Payment didn't go through",
+  unknownTitle: 'Payment not confirmed yet',
+  retry: 'Try again',
+  payCod: 'Pay with cash on delivery instead',
+  changeMethod: 'Change payment method',
+  checkStatus: 'Check payment status',
+  callSupport: 'Call support',
+};
+
+export interface PaymentFailure {
+  kind: PaymentFailureKind;
+  /** Translated, plain message for the buyer. */
+  message: string;
+}
 
 interface PaymentProcessorProps {
+  /**
+   * Total shown to the buyer, in rupees. Display and cross-check only: the
+   * charged amount is computed server-side from the order row.
+   */
   amount: number;
-  orderId: string;
+  /** Internal `orders.id` — single-seller. Exactly one id is required. */
+  orderId?: string;
+  /** Internal `master_orders.id` — multi-seller. */
+  masterOrderId?: string;
   paymentMethod: PaymentMethodType;
   paymentDetails: {
     upi_id?: string;
@@ -21,24 +59,39 @@ interface PaymentProcessorProps {
     razorpay_order_id: string;
     razorpay_signature: string;
   }) => void;
-  onFailure: (error: string) => void;
+  onFailure: (failure: PaymentFailure) => void;
+  /** Shown as "Pay with Cash on Delivery instead" when the payment did not go through. */
+  onPayWithCod?: () => void;
+  /** Shown as "Check payment status" when the outcome is unknown. */
+  onCheckStatus?: () => void;
   forceUpi?: boolean; // If true, pre-select UPI method to show UPI apps directly
 }
 
 export function PaymentProcessor({
   amount,
   orderId,
+  masterOrderId,
   paymentMethod,
   paymentDetails,
   onSuccess,
   onFailure,
+  onPayWithCod,
+  onCheckStatus,
   forceUpi = false,
 }: PaymentProcessorProps) {
+  const { t } = useInstantTranslation(TEXTS);
   const [status, setStatus] = useState<'processing' | 'success' | 'failed'>('processing');
-  const [retryCount, setRetryCount] = useState(0);
-  const [errorMessage, setErrorMessage] = useState<string>('');
+  const [failure, setFailure] = useState<PaymentFailure | null>(null);
   const user = useAuthStore(state => state.user);
   const router = useRouter();
+
+  // Block OTA update restarts while a payment is in flight.
+  //
+  // Guarded here as well as in the checkout screen because this component is what
+  // actually opens the Razorpay sheet, and it is reachable from more than one
+  // place. The counter in useOtaUpdates is reference-counted, so the nested
+  // checkout + processor case releases correctly.
+  useEffect(() => beginCriticalFlow(), []);
 
   // Auto-trigger payment when component mounts
   useEffect(() => {
@@ -49,6 +102,10 @@ export function PaymentProcessor({
 
   const processPayment = async () => {
     try {
+      // A payment must always be attached to a real, already-created order, so
+      // the captured money can be bound to something. The service refuses to
+      // open the sheet without one.
+
       // For Razorpay, use the Razorpay service
       // For other payment methods (upi, card, netbanking), also route through Razorpay
       // since Razorpay supports all these payment methods
@@ -85,6 +142,7 @@ export function PaymentProcessor({
       const response = await razorpayService.initializePayment({
         amount,
         orderId,
+        masterOrderId,
         paymentMethod: actualPaymentMethod,
         userDetails: {
           // Get name from business_details.ownerName or business_details.shopName, or use empty string
@@ -97,108 +155,130 @@ export function PaymentProcessor({
         forceUpi: forceUpi || paymentDetails.preferred_upi_app !== undefined, // Force UPI if explicitly requested or preferred app is set
       });
 
-      // Payment completed — hand the callback triple to onSuccess for server-side verification
+      // Hand the callback triple over immediately. The checkout screen saves it
+      // to the device before verifying, so a delay here would only widen the
+      // window in which an app kill loses the proof of payment.
       setStatus('success');
-      setTimeout(() => {
-        onSuccess({
-          razorpay_payment_id: response.razorpay_payment_id,
-          razorpay_order_id: response.razorpay_order_id,
-          razorpay_signature: response.razorpay_signature,
-        });
-      }, 1500);
+      onSuccess({
+        razorpay_payment_id: response.razorpay_payment_id,
+        razorpay_order_id: response.razorpay_order_id,
+        razorpay_signature: response.razorpay_signature,
+      });
     } catch (error: any) {
       console.error('Payment processing error:', error);
-      
-      // Extract user-friendly error message
-      let errorMsg = 'Payment processing failed';
-      
-      if (error?.message) {
-        errorMsg = error.message;
-      } else if (error?.error?.description) {
-        errorMsg = error.error.description;
-      } else if (error?.description) {
-        // Try to parse JSON string if description is a JSON string
-        try {
-          const parsedDesc = JSON.parse(error.description);
-          if (parsedDesc.error?.description) {
-            errorMsg = parsedDesc.error.description;
-          }
-        } catch {
-          errorMsg = error.description;
-        }
-      }
-      
-      // Handle payment cancellation gracefully (not a real error)
-      // Cancellation should not update database - user can retry
-      const isCancelled = errorMsg.toLowerCase().includes('cancelled') || 
-                         errorMsg.toLowerCase().includes('cancel') ||
-                         error?.code === 'PAYMENT_CANCELLED' ||
-                         error?.error?.reason === 'payment_cancelled';
-      
-      if (isCancelled) {
-        errorMsg = 'Payment was cancelled. You can try again when ready.';
-        setErrorMessage(errorMsg);
-        setStatus('failed');
-        // For cancellation, pass a special flag so we don't update database
-        onFailure('CANCELLED: ' + errorMsg);
-        return;
-      }
-      
-      setErrorMessage(errorMsg);
+
+      // The service classifies every failure. Anything else is unexpected, so
+      // assume the worst for the buyer's money: unknown, do not pay again.
+      const next: PaymentFailure = isPaymentFlowError(error)
+        ? { kind: error.kind, message: error.userMessage }
+        : { kind: 'unknown', message: translateNow(PAYMENT_UNKNOWN_MESSAGE) };
+
+      setFailure(next);
       setStatus('failed');
-      onFailure(errorMsg);
+      onFailure(next);
     }
   };
+
+  const retry = () => {
+    // Same order id: razorpay-function reuses the Razorpay order already bound
+    // to it, so a retry can never create a second collectable order.
+    setFailure(null);
+    setStatus('processing');
+    processPayment();
+  };
+
+  const isUnknown = failure?.kind === 'unknown';
+  const isHandOff = failure?.kind === 'already_paid' || failure?.kind === 'order_missing';
 
   return (
     <View style={styles.container}>
       {status === 'processing' && (
         <>
-          <ActivityIndicator size="large" />
-          <Text style={styles.text}>Initializing payment...</Text>
-          <Text style={styles.subtext}>You'll be redirected to complete the payment</Text>
+          <ActivityIndicator size="large" color={SF.awning} />
+          <Text style={styles.text}>{t.starting}</Text>
+          <Text style={styles.subtext}>{t.startingSub}</Text>
         </>
       )}
 
       {status === 'success' && (
         <>
-          <Text style={styles.successText}>Payment Completed</Text>
-          <Text style={styles.successSubtext}>
-            Verifying your payment...
-          </Text>
-          <ActivityIndicator size="small" style={{ marginTop: 16 }} />
+          <ActivityIndicator size="large" color={SF.awning} />
+          <Text style={styles.text}>{t.checking}</Text>
+          <Text style={styles.subtext}>{t.startingSub}</Text>
         </>
       )}
 
-      {status === 'failed' && (
+      {status === 'failed' && isHandOff && (
         <>
-          <Text style={styles.errorText}>Payment Failed</Text>
-          <Text style={styles.errorSubtext}>
-            {errorMessage || 'Please try again or choose a different payment method'}
-          </Text>
-          <View style={styles.buttonGroup}>
-            <Button 
-              mode="outlined"
-              onPress={() => router.push('/(main)/payment/methods')}
-              style={styles.button}
-            >
-              Change Method
-            </Button>
-            <Button 
-              mode="contained"
-              onPress={() => {
-                setStatus('processing');
-                setErrorMessage('');
-                processPayment();
-              }}
-              style={styles.button}
-            >
-              Retry
-            </Button>
-          </View>
+          <ActivityIndicator size="large" color={SF.awning} />
+          <Text style={styles.subtext}>{failure?.message}</Text>
         </>
       )}
+
+      {status === 'failed' && !isHandOff && (
+        <View style={styles.failedBox} accessibilityLiveRegion="polite">
+          <DisplayText style={[styles.errorTitle, !isUnknown && styles.errorTitleFailed]}>
+            {isUnknown ? t.unknownTitle : t.failedTitle}
+          </DisplayText>
+          <Text style={styles.errorSubtext}>{failure?.message}</Text>
+
+          {isUnknown ? (
+            <>
+              {onCheckStatus && <ActionButton kind="primary" label={t.checkStatus} onPress={onCheckStatus} />}
+              <ActionButton kind="secondary" icon="phone-outline" label={t.callSupport} onPress={() => callSupport()} />
+            </>
+          ) : (
+            <>
+              <ActionButton kind="primary" label={t.retry} onPress={retry} />
+              {onPayWithCod && <ActionButton kind="secondary" icon="cash" label={t.payCod} onPress={onPayWithCod} />}
+              <ActionButton
+                kind="secondary"
+                label={t.changeMethod}
+                onPress={() => router.push('/(main)/payment/methods')}
+              />
+            </>
+          )}
+        </View>
+      )}
     </View>
+  );
+}
+
+/** Primary = awning fill with a white display label; secondary = white with a line border. */
+function ActionButton({
+  kind,
+  label,
+  onPress,
+  icon,
+}: {
+  kind: 'primary' | 'secondary';
+  label: string;
+  onPress: () => void;
+  icon?: string;
+}) {
+  const primary = kind === 'primary';
+  return (
+    <Pressable
+      onPress={onPress}
+      android_ripple={{ color: SF.cream2 }}
+      style={[styles.button, primary ? styles.buttonPrimary : styles.buttonSecondary]}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+    >
+      {icon ? (
+        <MaterialCommunityIcons
+          name={icon as any}
+          size={20}
+          color={primary ? SF.paper : SF.cocoa}
+          style={styles.buttonIcon}
+        />
+      ) : null}
+      {primary ? (
+        <DisplayText style={styles.buttonLabelPrimary}>{label}</DisplayText>
+      ) : (
+        <Text style={styles.buttonLabelSecondary}>{label}</Text>
+      )}
+    </Pressable>
   );
 }
 
@@ -209,44 +289,72 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   text: {
-    marginTop: 16,
-    fontSize: 16,
+    ...TYPE.label,
+    fontSize: 18,
+    lineHeight: 24,
+    marginTop: SPACE.lg,
+    color: SF.cocoa,
     textAlign: 'center',
   },
   subtext: {
-    marginTop: 8,
-    fontSize: 14,
-    color: '#666',
+    ...TYPE.body,
+    marginTop: SPACE.sm,
+    color: SF.ink2,
     textAlign: 'center',
   },
-  errorText: {
-    color: '#ff4444',
-    fontSize: 16,
-    marginBottom: 16,
+  failedBox: {
+    width: '100%',
+    alignItems: 'stretch',
+  },
+  errorTitle: {
+    color: SF.cocoa,
+    fontSize: 20,
+    lineHeight: 26,
+    marginBottom: SPACE.sm,
     textAlign: 'center',
+  },
+  errorTitleFailed: {
+    color: SF.danger,
   },
   errorSubtext: {
-    color: '#666',
+    ...TYPE.body,
+    lineHeight: 24,
+    color: SF.ink,
     textAlign: 'center',
-    marginBottom: 24,
-  },
-  buttonGroup: {
-    flexDirection: 'row',
-    gap: 16,
+    marginBottom: 20,
   },
   button: {
-    minWidth: 140,
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 18,
+    paddingVertical: SPACE.sm,
+    marginBottom: SPACE.md,
+    overflow: 'hidden',
   },
-  successText: {
-    color: '#4caf50',
-    fontSize: 18,
-    fontWeight: 'bold',
-    marginBottom: 8,
+  buttonPrimary: {
+    backgroundColor: SF.awning,
+  },
+  buttonSecondary: {
+    backgroundColor: SF.paper,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+  },
+  buttonIcon: {
+    marginRight: SPACE.sm,
+  },
+  buttonLabelPrimary: {
+    ...TYPE.button,
+    color: SF.paper,
     textAlign: 'center',
   },
-  successSubtext: {
-    color: '#666',
+  buttonLabelSecondary: {
+    ...TYPE.label,
+    fontSize: 16,
+    color: SF.cocoa,
     textAlign: 'center',
-    fontSize: 14,
+    flexShrink: 1,
   },
-}); 
+});

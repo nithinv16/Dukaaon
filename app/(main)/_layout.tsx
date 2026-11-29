@@ -11,6 +11,34 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useEdgeToEdge, getSafeAreaStyles } from '../../utils/android15EdgeToEdge';
 import { BottomNavProvider, useBottomNav } from '../../contexts/BottomNavContext';
 import { supabaseConfig, supabaseAuthStorageKey } from '../../config/secrets';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { withTimeout } from '../../utils/userFacingError';
+import { COLORS } from '../../constants/theme';
+import { useReducedMotion } from '../../hooks/useReducedMotion';
+import { loadDisplayFonts } from '../../utils/displayFont';
+
+// Bundled in constants/translations (auth.ts / common.ts).
+const TEXTS = {
+  connectionError: 'Connection Error',
+  profileLoadError: 'Unable to load your profile. Please check your internet connection.',
+  retry: 'Retry',
+  loading: 'Loading...',
+  verifyingProfile: 'Verifying profile...',
+};
+
+/** Profile checks that gate the UI must not hang. */
+const PROFILE_CHECK_TIMEOUT_MS = 8000;
+
+/** Same rule the routing used before: shop name, owner name and address present. */
+const isRetailerProfileComplete = (businessDetails: any): boolean =>
+  Boolean(
+    businessDetails &&
+    typeof businessDetails === 'object' &&
+    Object.keys(businessDetails).length > 0 &&
+    businessDetails.shopName &&
+    businessDetails.ownerName &&
+    businessDetails.address
+  );
 
 // Define Stack type
 type StackType = React.ComponentType<{
@@ -33,6 +61,9 @@ try {
 }
 
 export default function MainLayout() {
+  useEffect(() => {
+    loadDisplayFonts();
+  }, []);
   const router = useRouter();
   const pathname = usePathname();
   const session = useAuthStore((state) => state.session);
@@ -44,6 +75,10 @@ export default function MainLayout() {
   const [isFetchingSellerDetails, setIsFetchingSellerDetails] = useState(false);
   const [sellerDetailsFetchError, setSellerDetailsFetchError] = useState<string | null>(null);
   const [sessionWaitStarted, setSessionWaitStarted] = useState<number | null>(null);
+  // Retailer profile check failed for a network reason (not "incomplete").
+  const [retailerCheckError, setRetailerCheckError] = useState(false);
+  const [retailerRetryCount, setRetailerRetryCount] = useState(0);
+  const { t } = useInstantTranslation(TEXTS);
 
   const { insets } = useEdgeToEdge({ statusBarStyle: 'dark' });
   const bottomNavHeight = 60 + insets.bottom;
@@ -68,6 +103,33 @@ export default function MainLayout() {
           console.error('Error reading from AsyncStorage in MainLayout:', storageError);
         }
 
+        // The store's session can lag behind the Supabase client while it
+        // restores from storage, so ask the client before deciding.
+        let sessionUserId: string | null = session?.user?.id ?? null;
+        let sessionUnknown = false;
+        if (!sessionUserId) {
+          try {
+            const { data, error } = await withTimeout(supabase.auth.getSession(), PROFILE_CHECK_TIMEOUT_MS);
+            if (error) throw error;
+            sessionUserId = data?.session?.user?.id ?? null;
+          } catch (sessionError) {
+            // Offline or slow token refresh: do not sign the user out for that.
+            sessionUnknown = true;
+            console.warn('Could not read the Supabase session in MainLayout:', sessionError);
+          }
+        }
+
+        // Without a session, never read profiles as anon with the cached
+        // profile_id. If the session could not be checked, wait for the next
+        // auth change; if there is none, send the user to sign in, as when no
+        // auth is found.
+        if (!sessionUserId && sessionUnknown) return;
+        if (!sessionUserId) {
+          console.log('No Supabase session, redirecting to language selection');
+          router.replace('/(auth)/language');
+          return;
+        }
+
         let userId: string | null = null;
         if (authVerified === 'true' && profileId) {
           userId = profileId;
@@ -77,11 +139,14 @@ export default function MainLayout() {
 
         if (userId && !user) {
           console.log('Getting user data for ID:', userId);
-          const { data: profileData } = await supabase
-            .from('profiles')
-            .select('*')
-            .eq('id', userId)
-            .single();
+          const { data: profileData } = await withTimeout(
+            supabase
+              .from('profiles')
+              .select('*')
+              .eq('id', userId)
+              .single(),
+            PROFILE_CHECK_TIMEOUT_MS
+          );
 
           if (profileData) {
             console.log('Found profile data, setting user in store');
@@ -380,42 +445,69 @@ export default function MainLayout() {
 
         if (user.role === 'retailer') {
           console.log('Detected retailer user, checking business details...');
+          const userId = user.id;
 
-          const { data: fullProfile, error: profileError } = await supabase
-            .from('profiles')
-            .select('business_details, status')
-            .eq('id', user.id)
-            .single();
+          /** Ask the server; returns 'complete' | 'incomplete' | 'unknown' (network/timeout). */
+          const fetchRetailerStatus = async (): Promise<'complete' | 'incomplete' | 'unknown'> => {
+            try {
+              const { data: fullProfile, error: profileError } = await withTimeout(
+                supabase
+                  .from('profiles')
+                  .select('business_details, status')
+                  .eq('id', userId)
+                  .single(),
+                PROFILE_CHECK_TIMEOUT_MS
+              );
+              if (profileError) {
+                // PGRST116: no profile row, so the profile is positively incomplete.
+                if ((profileError as any).code === 'PGRST116') return 'incomplete';
+                console.warn('Retailer profile check failed (not redirecting to KYC):', profileError);
+                return 'unknown';
+              }
+              return isRetailerProfileComplete(fullProfile?.business_details) ? 'complete' : 'incomplete';
+            } catch (checkError) {
+              console.warn('Retailer profile check timed out/failed (not redirecting to KYC):', checkError);
+              return 'unknown';
+            }
+          };
 
-          if (profileError) {
-            console.error('Error fetching full profile:', profileError);
-            router.replace('/(auth)/retailer-kyc');
+          const loadWishlistQuietly = () => {
+            loadWishlist()
+              .then(() => console.log('Wishlist loaded successfully in MainLayout'))
+              .catch((err: unknown) => console.error('Error loading wishlist in MainLayout:', err));
+          };
+
+          // Trust the cached profile: if it is complete, show the app right away
+          // and revalidate in the background.
+          if (isRetailerProfileComplete(user.business_details)) {
+            console.log('Retailer cached profile is complete, showing app; revalidating in background');
+            setRetailerCheckError(false);
+            setKycChecked(true);
+            loadWishlistQuietly();
+            fetchRetailerStatus().then((status) => {
+              if (status === 'incomplete') {
+                console.log('Server says retailer profile is incomplete, redirecting to KYC');
+                router.replace('/(auth)/retailer-kyc');
+              }
+            });
             return;
           }
 
-          const businessDetails = fullProfile?.business_details || {};
-          const hasRequiredFields =
-            businessDetails &&
-            typeof businessDetails === 'object' &&
-            Object.keys(businessDetails).length > 0 &&
-            businessDetails.shopName &&
-            businessDetails.ownerName &&
-            businessDetails.address;
-
-          if (!hasRequiredFields) {
+          const status = await fetchRetailerStatus();
+          if (status === 'incomplete') {
             console.log('Retailer without business details, redirecting to KYC');
             router.replace('/(auth)/retailer-kyc');
             return;
-          } else {
-            console.log('Retailer KYC validated, staying on main screen');
-            setKycChecked(true);
-            try {
-              await loadWishlist();
-              console.log('Wishlist loaded successfully in MainLayout');
-            } catch (err) {
-              console.error('Error loading wishlist in MainLayout:', err);
-            }
           }
+          if (status === 'unknown') {
+            // Offline or slow: never send the user to KYC for this. Offer Retry.
+            setRetailerCheckError(true);
+            return;
+          }
+          console.log('Retailer KYC validated, staying on main screen');
+          setRetailerCheckError(false);
+          setKycChecked(true);
+          loadWishlistQuietly();
         } else {
           console.warn('Unknown user role:', user.role);
           setKycChecked(true);
@@ -427,7 +519,7 @@ export default function MainLayout() {
     };
 
     handleUserRouting();
-  }, [user?.id, user?.role, session, sellerDetails, isLoading, kycChecked, isFetchingSellerDetails]);
+  }, [user?.id, user?.role, session, sellerDetails, isLoading, kycChecked, isFetchingSellerDetails, retailerRetryCount]);
 
   // Retry function for seller details fetch
   const retrySellerDetailsFetch = () => {
@@ -437,18 +529,25 @@ export default function MainLayout() {
   };
 
   // Show error screen for network errors
-  if (user?.role === 'seller' && sellerDetails === 'error') {
+  if ((user?.role === 'seller' && sellerDetails === 'error') || (user?.role === 'retailer' && retailerCheckError && !kycChecked)) {
+    if (sellerDetailsFetchError) console.warn('Seller details fetch error:', sellerDetailsFetchError);
+    const onRetry = user?.role === 'seller'
+      ? retrySellerDetailsFetch
+      : () => {
+        setRetailerCheckError(false);
+        setRetailerRetryCount((count) => count + 1);
+      };
     return (
       <View style={styles.loadingContainer}>
-        <Text style={styles.errorTitle}>Connection Error</Text>
-        <Text style={styles.errorMessage}>
-          {sellerDetailsFetchError || 'Unable to load your profile. Please check your internet connection.'}
-        </Text>
+        <Text style={styles.errorTitle}>{t.connectionError}</Text>
+        <Text style={styles.errorMessage}>{t.profileLoadError}</Text>
         <TouchableOpacity
           style={styles.retryButton}
-          onPress={retrySellerDetailsFetch}
+          onPress={onRetry}
+          accessibilityRole="button"
+          accessibilityLabel={t.retry}
         >
-          <Text style={styles.retryButtonText}>Retry</Text>
+          <Text style={styles.retryButtonText}>{t.retry}</Text>
         </TouchableOpacity>
       </View>
     );
@@ -458,8 +557,8 @@ export default function MainLayout() {
   if (isLoading || (!kycChecked && user)) {
     return (
       <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color="#FF7D00" />
-        <Text>{isLoading ? 'Loading...' : 'Verifying profile...'}</Text>
+        <ActivityIndicator size="large" color={COLORS.orangeDark} />
+        <Text style={styles.loadingText}>{isLoading ? t.loading : t.verifyingProfile}</Text>
       </View>
     );
   }
@@ -469,7 +568,9 @@ export default function MainLayout() {
     return (
       <SafeAreaProvider>
         <SafeAreaView style={[styles.container, getSafeAreaStyles(insets)]}>
-          <View style={[styles.bottomNav, { paddingBottom: insets.bottom }]}>
+          {/* box-none: the wrapper itself must never take taps. When the nav slides away
+              (cart, product detail), the screen's own bottom bar sits under this area. */}
+          <View pointerEvents="box-none" style={[styles.bottomNav, { paddingBottom: insets.bottom }]}>
             <BottomNav />
           </View>
         </SafeAreaView>
@@ -486,6 +587,9 @@ export default function MainLayout() {
 }
 
 function MainLayoutContent({ insets, user, pathname }: { insets: any; user: any; pathname: string }) {
+  // Screens slide in from the side so forward and back are easy to tell apart;
+  // a plain fade when the phone's Reduce Motion setting is on.
+  const reducedMotion = useReducedMotion();
   const { isVisible } = useBottomNav();
 
   const shouldApplyTopPadding = (currentPath: string) => {
@@ -514,12 +618,15 @@ function MainLayoutContent({ insets, user, pathname }: { insets: any; user: any;
             gestureEnabled: true,
             title: "",
             headerTitle: "",
-            animation: 'none',
+            animation: reducedMotion ? 'fade' : 'slide_from_right',
+            animationDuration: 260,
             header: () => null,
           }}
         />
-        {user && !pathname.includes('/phone-order') && !pathname.includes('/wholesaler') && !pathname.includes('/checkout') && (
-          <View style={[styles.bottomNav, { paddingBottom: insets.bottom }]}>
+        {/* Seller screens live under /wholesaler and have their own nav. Use startsWith so the
+            retailer's wholesaler profile (/screens/wholesaler/[id]) keeps the bottom nav. */}
+        {user && !pathname.includes('/phone-order') && !pathname.startsWith('/wholesaler') && !pathname.includes('/checkout') && (
+          <View pointerEvents="box-none" style={[styles.bottomNav, { paddingBottom: insets.bottom }]}>
             <BottomNav isVisible={isVisible} />
           </View>
         )}
@@ -554,28 +661,37 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     padding: 20,
   },
+  loadingText: {
+    marginTop: 12,
+    fontSize: 16,
+    color: COLORS.textSecondary,
+  },
   errorTitle: {
     fontSize: 20,
     fontWeight: 'bold',
-    color: '#FF4444',
+    color: COLORS.errorText,
     marginBottom: 10,
   },
   errorMessage: {
-    fontSize: 14,
-    color: '#666',
+    fontSize: 16,
+    color: COLORS.textSecondary,
     textAlign: 'center',
     marginBottom: 20,
     paddingHorizontal: 20,
   },
   retryButton: {
-    backgroundColor: '#FF7D00',
+    backgroundColor: COLORS.orangeDark,
     paddingHorizontal: 30,
     paddingVertical: 12,
+    minHeight: COLORS.minTouch,
+    minWidth: 140,
+    justifyContent: 'center',
+    alignItems: 'center',
     borderRadius: 8,
   },
   retryButtonText: {
     color: '#FFF',
-    fontSize: 16,
+    fontSize: 18,
     fontWeight: '600',
   },
 });

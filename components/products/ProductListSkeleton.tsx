@@ -11,6 +11,7 @@
 import React, { useEffect, useRef } from 'react';
 import { View, StyleSheet, Dimensions, ScrollView } from 'react-native';
 import ProductCardSkeleton from '../common/ProductCardSkeleton';
+import { SF } from '../../constants/shopfront';
 
 const { width } = Dimensions.get('window');
 
@@ -49,14 +50,16 @@ const ProductListSkeleton: React.FC<ProductListSkeletonProps> = ({
 
   // Generate skeleton items
   const skeletonItems = Array.from({ length: itemCount }, (_, index) => (
-    <ProductCardSkeleton 
-      key={`skeleton-${index}`} 
-      isWholesaler={isWholesaler} 
+    <ProductCardSkeleton
+      key={`skeleton-${index}`}
+      style={styles.skeletonCard}
     />
   ));
 
-  // Group items into rows for proper grid layout
-  const rows: JSX.Element[][] = [];
+  // Group items into rows for proper grid layout.
+  // React.JSX rather than the bare global JSX namespace: @types/react 19 removed
+  // the global, so `JSX.Element` no longer resolves.
+  const rows: React.JSX.Element[][] = [];
   for (let i = 0; i < skeletonItems.length; i += effectiveColumns) {
     rows.push(skeletonItems.slice(i, i + effectiveColumns));
   }
@@ -79,7 +82,7 @@ const ProductListSkeleton: React.FC<ProductListSkeletonProps> = ({
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#f5f5f5',
+    backgroundColor: SF.paper,
   },
   contentContainer: {
     padding: 8,
@@ -88,6 +91,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'flex-start',
     marginBottom: 8,
+    gap: 10,
+  },
+  skeletonCard: {
+    flex: 1,
   },
 });
 

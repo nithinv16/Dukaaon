@@ -7,6 +7,7 @@ import { supabase } from '../../../services/supabase/supabase';
 import { useAuthStore } from '../../../store/auth';
 import { useLanguage } from '../../../contexts/LanguageContext';
 import { translationService } from '../../../services/translationService';
+import { WhatsAppSwitch } from '../../../components/settings/WhatsAppSwitch';
 
 export default function WholesalerSettings() {
   const { currentLanguage } = useLanguage();
@@ -97,6 +98,8 @@ export default function WholesalerSettings() {
       <Text variant="headlineMedium" style={styles.title}>
         {translations.wholesalerSettings}
       </Text>
+      {/* Sellers get a WhatsApp message for each new order; this turns that off. */}
+      <WhatsAppSwitch description="Get new orders and cancellations on WhatsApp" />
       
       <Button 
         mode="contained" 

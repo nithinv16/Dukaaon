@@ -13,7 +13,7 @@ import {
   Text,
   ScrollView,
   Image,
-  TouchableOpacity,
+  Pressable,
   StyleSheet,
   Dimensions,
 } from 'react-native';
@@ -26,7 +26,27 @@ import {
   calculatePriceDifference,
 } from '../../services/products/VariantService';
 import VariantSelector from './VariantSelector';
-import { WHOLESALER_COLORS } from '../../constants/colors';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { SF, RADIUS, SPACE, TYPE, MIN_TOUCH } from '../../constants/shopfront';
+import { DisplayText } from '../shopfront/DisplayText';
+import { Pictogram, pictogramFor } from '../shopfront/Pictogram';
+import { formatRupees } from '../shopfront/PackTile';
+import { tapHaptic } from '../../utils/haptics';
+
+const TEXTS = {
+  noImage: 'No image available',
+  outOfStock: 'Out of stock',
+  unitsAvailable: '{count} units available',
+  currentlyOutOfStock: 'Currently out of stock',
+  selectVariant: 'Select variant',
+  allOptions: 'All options',
+  description: 'Description',
+  addToCart: 'Add to cart',
+  save: 'Save ₹{amount}',
+  selected: 'Selected: {value}',
+  decrease: 'Decrease quantity',
+  increase: 'Increase quantity',
+};
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -60,6 +80,7 @@ const ProductDetailView: React.FC<ProductDetailViewProps> = ({
     defaultVariant
   );
   const [quantity, setQuantity] = useState(1);
+  const { t } = useInstantTranslation(TEXTS);
 
   // Calculate current display values based on selected variant
   const displayPrice = selectedVariant?.price ?? product.price;
@@ -105,14 +126,11 @@ const ProductDetailView: React.FC<ProductDetailViewProps> = ({
   }, [onAddToCart, product, selectedVariant, quantity]);
 
   // Format price display
-  const formatPrice = (price: number) => `₹${price.toFixed(2)}`;
+  const formatPrice = (price: number) => formatRupees(price);
 
   // Calculate savings
   const savings = displayMrp && displayMrp > displayPrice 
     ? displayMrp - displayPrice 
-    : 0;
-  const savingsPercent = displayMrp && displayMrp > displayPrice
-    ? Math.round((savings / displayMrp) * 100)
     : 0;
 
   // Check if we should show variant selector
@@ -136,22 +154,8 @@ const ProductDetailView: React.FC<ProductDetailViewProps> = ({
               resizeMode="contain"
             />
           ) : (
-            <View style={styles.imagePlaceholder}>
-              <Text style={styles.imagePlaceholderText}>No Image Available</Text>
-            </View>
-          )}
-          
-          {/* Out of Stock Badge */}
-          {!inStock && (
-            <View style={styles.outOfStockBadge}>
-              <Text style={styles.outOfStockBadgeText}>Out of Stock</Text>
-            </View>
-          )}
-
-          {/* Savings Badge */}
-          {savingsPercent > 0 && inStock && (
-            <View style={styles.savingsBadge}>
-              <Text style={styles.savingsBadgeText}>{savingsPercent}% OFF</Text>
+            <View style={styles.imagePlaceholder} accessible accessibilityLabel={t.noImage}>
+              <Pictogram name={pictogramFor(product.name)} size={72} />
             </View>
           )}
         </View>
@@ -159,22 +163,22 @@ const ProductDetailView: React.FC<ProductDetailViewProps> = ({
         {/* Product Info */}
         <View style={styles.infoContainer}>
           {/* Product Name */}
-          <Text style={styles.name}>{product.name}</Text>
+          <DisplayText style={styles.name}>{product.name}</DisplayText>
 
           {/* Selected Variant */}
           {selectedVariant && (
             <Text style={styles.selectedVariant}>
-              Selected: {selectedVariant.variant_value}
+              {t.selected.replace('{value}', selectedVariant.variant_value)}
             </Text>
           )}
 
           {/* Price Section */}
           <View style={styles.priceSection}>
-            <Text style={styles.price}>{formatPrice(displayPrice)}</Text>
+            <DisplayText style={styles.price}>{formatPrice(displayPrice)}</DisplayText>
             {displayMrp && displayMrp > displayPrice && (
               <>
                 <Text style={styles.mrp}>{formatPrice(displayMrp)}</Text>
-                <Text style={styles.savings}>Save {formatPrice(savings)}</Text>
+                <Text style={styles.savings}>{t.save.replace('{amount}', formatPrice(savings).slice(1))}</Text>
               </>
             )}
           </View>
@@ -183,14 +187,14 @@ const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           <View style={styles.stockSection}>
             <View style={[styles.stockIndicator, inStock ? styles.stockInStock : styles.stockOutOfStock]} />
             <Text style={[styles.stockText, !inStock && styles.stockTextOutOfStock]}>
-              {inStock ? `${displayStock} units available` : 'Currently out of stock'}
+              {inStock ? t.unitsAvailable.replace('{count}', String(displayStock)) : t.currentlyOutOfStock}
             </Text>
           </View>
 
           {/* Variant Selector */}
           {showVariantSelector && (
             <View style={styles.variantSection}>
-              <Text style={styles.sectionTitle}>Select Variant</Text>
+              <DisplayText style={styles.sectionTitle}>{t.selectVariant}</DisplayText>
               <VariantSelector
                 variants={product.variants}
                 variantGroups={variantGroups}
@@ -206,22 +210,28 @@ const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           {/* All Variants with Prices */}
           {showVariantSelector && (
             <View style={styles.allVariantsSection}>
-              <Text style={styles.sectionTitle}>All Options</Text>
+              <DisplayText style={styles.sectionTitle}>{t.allOptions}</DisplayText>
               {product.variants.filter(v => v.is_active).map(variant => {
                 const priceDiff = calculatePriceDifference(product.price, variant.price);
                 const variantInStock = isVariantInStock(variant);
                 const isSelected = selectedVariant?.id === variant.id;
 
                 return (
-                  <TouchableOpacity
+                  <Pressable
                     key={variant.id}
+                    android_ripple={{ color: SF.cream2 }}
                     style={[
                       styles.variantRow,
                       isSelected && styles.variantRowSelected,
                       !variantInStock && styles.variantRowOutOfStock,
                     ]}
-                    onPress={() => handleVariantSelect(variant)}
+                    onPress={() => {
+                      tapHaptic();
+                      handleVariantSelect(variant);
+                    }}
                     disabled={!variantInStock}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: isSelected, disabled: !variantInStock }}
                   >
                     <View style={styles.variantInfo}>
                       <Text style={[
@@ -231,7 +241,7 @@ const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                         {variant.variant_value}
                       </Text>
                       {!variantInStock && (
-                        <Text style={styles.variantOutOfStockLabel}>Out of Stock</Text>
+                        <Text style={styles.variantOutOfStockLabel}>{t.outOfStock}</Text>
                       )}
                     </View>
                     <View style={styles.variantPriceInfo}>
@@ -250,7 +260,7 @@ const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                         </Text>
                       )}
                     </View>
-                  </TouchableOpacity>
+                  </Pressable>
                 );
               })}
             </View>
@@ -259,7 +269,7 @@ const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           {/* Description */}
           {product.description && (
             <View style={styles.descriptionSection}>
-              <Text style={styles.sectionTitle}>Description</Text>
+              <DisplayText style={styles.sectionTitle}>{t.description}</DisplayText>
               <Text style={styles.description}>{product.description}</Text>
             </View>
           )}
@@ -270,33 +280,56 @@ const ProductDetailView: React.FC<ProductDetailViewProps> = ({
       <View style={styles.actionBar}>
         {/* Quantity Selector */}
         <View style={styles.quantitySelector}>
-          <TouchableOpacity
-            style={[styles.quantityButton, quantity <= 1 && styles.quantityButtonDisabled]}
-            onPress={() => handleQuantityChange(-1)}
+          <Pressable
+            style={styles.quantityButton}
+            onPress={() => {
+              tapHaptic();
+              handleQuantityChange(-1);
+            }}
             disabled={quantity <= 1}
+            android_ripple={{ color: SF.cream2, borderless: true }}
+            accessibilityRole="button"
+            accessibilityLabel={t.decrease}
           >
-            <Text style={styles.quantityButtonText}>−</Text>
-          </TouchableOpacity>
+            <Text style={[styles.quantityButtonText, quantity <= 1 && styles.quantityButtonTextOff]}>−</Text>
+          </Pressable>
           <Text style={styles.quantityText}>{quantity}</Text>
-          <TouchableOpacity
-            style={[styles.quantityButton, quantity >= displayStock && styles.quantityButtonDisabled]}
-            onPress={() => handleQuantityChange(1)}
+          <Pressable
+            style={styles.quantityButton}
+            onPress={() => {
+              tapHaptic();
+              handleQuantityChange(1);
+            }}
             disabled={quantity >= displayStock || !inStock}
+            android_ripple={{ color: SF.cream2, borderless: true }}
+            accessibilityRole="button"
+            accessibilityLabel={t.increase}
           >
-            <Text style={styles.quantityButtonText}>+</Text>
-          </TouchableOpacity>
+            <Text style={[styles.quantityButtonText, (quantity >= displayStock || !inStock) && styles.quantityButtonTextOff]}>+</Text>
+          </Pressable>
         </View>
 
         {/* Add to Cart Button */}
-        <TouchableOpacity
+        <Pressable
           style={[styles.addToCartButton, !inStock && styles.addToCartButtonDisabled]}
-          onPress={handleAddToCart}
+          onPress={() => {
+            tapHaptic();
+            handleAddToCart();
+          }}
           disabled={!inStock}
+          android_ripple={{ color: SF.cream2 }}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: !inStock }}
         >
-          <Text style={styles.addToCartButtonText}>
-            {inStock ? `Add to Cart - ${formatPrice(displayPrice * quantity)}` : 'Out of Stock'}
-          </Text>
-        </TouchableOpacity>
+          {inStock ? (
+            <>
+              <DisplayText style={styles.addToCartButtonText}>{t.addToCart}</DisplayText>
+              <DisplayText style={styles.addToCartButtonText}>{formatPrice(displayPrice * quantity)}</DisplayText>
+            </>
+          ) : (
+            <Text style={styles.addToCartOffText}>{t.outOfStock}</Text>
+          )}
+        </Pressable>
       </View>
     </View>
   );
@@ -305,19 +338,22 @@ const ProductDetailView: React.FC<ProductDetailViewProps> = ({
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: WHOLESALER_COLORS.background,
+    backgroundColor: SF.paper,
   },
   scrollView: {
     flex: 1,
   },
   scrollContent: {
-    paddingBottom: 100,
+    paddingBottom: 110,
   },
   imageContainer: {
-    width: SCREEN_WIDTH,
-    height: SCREEN_WIDTH * 0.8,
-    backgroundColor: WHOLESALER_COLORS.surface,
-    position: 'relative',
+    width: SCREEN_WIDTH - SPACE.lg * 2,
+    height: (SCREEN_WIDTH - SPACE.lg * 2) * 0.8,
+    marginHorizontal: SPACE.lg,
+    marginTop: SPACE.md,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.cream,
+    overflow: 'hidden',
   },
   image: {
     width: '100%',
@@ -329,175 +365,140 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
-  imagePlaceholderText: {
-    fontSize: 16,
-    color: WHOLESALER_COLORS.mediumGrey,
-  },
-  outOfStockBadge: {
-    position: 'absolute',
-    top: 16,
-    left: 16,
-    backgroundColor: WHOLESALER_COLORS.error,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 4,
-  },
-  outOfStockBadgeText: {
-    color: WHOLESALER_COLORS.background,
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  savingsBadge: {
-    position: 'absolute',
-    top: 16,
-    right: 16,
-    backgroundColor: WHOLESALER_COLORS.success,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 4,
-  },
-  savingsBadgeText: {
-    color: WHOLESALER_COLORS.background,
-    fontSize: 12,
-    fontWeight: '600',
-  },
   infoContainer: {
-    padding: 16,
+    padding: SPACE.lg,
   },
   name: {
-    fontSize: 20,
-    fontWeight: '700',
-    color: WHOLESALER_COLORS.darkGrey,
-    marginBottom: 8,
+    fontSize: 22,
+    lineHeight: 28,
+    color: SF.cocoa,
+    marginBottom: SPACE.xs,
   },
   selectedVariant: {
-    fontSize: 14,
-    color: WHOLESALER_COLORS.primary,
-    fontWeight: '500',
-    marginBottom: 12,
+    ...TYPE.meta,
+    color: SF.ink2,
+    marginBottom: SPACE.sm,
   },
   priceSection: {
     flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 12,
+    flexWrap: 'wrap',
+    alignItems: 'baseline',
+    columnGap: 10,
+    marginBottom: SPACE.sm,
   },
   price: {
-    fontSize: 24,
-    fontWeight: '700',
-    color: WHOLESALER_COLORS.primary,
+    fontSize: 26,
+    lineHeight: 32,
+    color: SF.cocoa,
   },
   mrp: {
-    fontSize: 16,
-    color: WHOLESALER_COLORS.mediumGrey,
+    fontSize: 15,
+    lineHeight: 20,
+    color: SF.ink2,
     textDecorationLine: 'line-through',
-    marginLeft: 12,
   },
   savings: {
-    fontSize: 14,
-    color: WHOLESALER_COLORS.success,
-    fontWeight: '600',
-    marginLeft: 12,
+    fontSize: 15,
+    lineHeight: 20,
+    color: SF.save,
+    fontWeight: '700',
   },
   stockSection: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 16,
+    marginBottom: SPACE.lg,
   },
   stockIndicator: {
     width: 8,
     height: 8,
     borderRadius: 4,
-    marginRight: 8,
+    marginRight: SPACE.sm,
   },
   stockInStock: {
-    backgroundColor: WHOLESALER_COLORS.success,
+    backgroundColor: SF.save,
   },
   stockOutOfStock: {
-    backgroundColor: WHOLESALER_COLORS.error,
+    backgroundColor: SF.danger,
   },
   stockText: {
-    fontSize: 14,
-    color: WHOLESALER_COLORS.success,
+    ...TYPE.meta,
+    color: SF.save,
   },
   stockTextOutOfStock: {
-    color: WHOLESALER_COLORS.error,
+    color: SF.danger,
   },
   variantSection: {
-    marginBottom: 16,
+    marginBottom: SPACE.lg,
   },
   sectionTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: WHOLESALER_COLORS.darkGrey,
-    marginBottom: 12,
+    fontSize: 18,
+    lineHeight: 24,
+    color: SF.cocoa,
+    marginBottom: SPACE.sm,
   },
   allVariantsSection: {
-    marginBottom: 16,
+    marginBottom: SPACE.lg,
   },
   variantRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    backgroundColor: WHOLESALER_COLORS.surface,
-    borderRadius: 8,
-    marginBottom: 8,
-    borderWidth: 1,
-    borderColor: WHOLESALER_COLORS.lightGrey,
+    minHeight: 56,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: SF.line,
   },
   variantRowSelected: {
-    backgroundColor: WHOLESALER_COLORS.primaryLight,
-    borderColor: WHOLESALER_COLORS.primary,
+    backgroundColor: SF.cream,
   },
   variantRowOutOfStock: {
-    opacity: 0.6,
+    opacity: 0.7,
   },
   variantInfo: {
     flex: 1,
+    paddingLeft: SPACE.sm,
   },
   variantName: {
-    fontSize: 14,
-    fontWeight: '500',
-    color: WHOLESALER_COLORS.darkGrey,
+    ...TYPE.label,
+    color: SF.cocoa,
   },
   variantNameOutOfStock: {
     textDecorationLine: 'line-through',
-    color: WHOLESALER_COLORS.mediumGrey,
+    color: SF.ink2,
   },
   variantOutOfStockLabel: {
-    fontSize: 11,
-    color: WHOLESALER_COLORS.error,
+    ...TYPE.meta,
+    color: SF.ink2,
     marginTop: 2,
   },
   variantPriceInfo: {
     alignItems: 'flex-end',
+    paddingRight: SPACE.sm,
   },
   variantPrice: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: WHOLESALER_COLORS.darkGrey,
+    ...TYPE.label,
+    color: SF.cocoa,
   },
   variantPriceOutOfStock: {
-    color: WHOLESALER_COLORS.mediumGrey,
+    color: SF.ink2,
   },
   variantPriceDiff: {
-    fontSize: 11,
+    ...TYPE.meta,
     marginTop: 2,
   },
   priceDiffPositive: {
-    color: WHOLESALER_COLORS.error,
+    color: SF.ink2,
   },
   priceDiffNegative: {
-    color: WHOLESALER_COLORS.success,
+    color: SF.save,
   },
   descriptionSection: {
-    marginTop: 8,
+    marginTop: SPACE.sm,
   },
   description: {
-    fontSize: 14,
-    color: WHOLESALER_COLORS.darkGrey,
-    lineHeight: 22,
+    ...TYPE.body,
+    lineHeight: 24,
+    color: SF.ink,
   },
   actionBar: {
     position: 'absolute',
@@ -506,55 +507,68 @@ const styles = StyleSheet.create({
     right: 0,
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 16,
-    backgroundColor: WHOLESALER_COLORS.background,
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.md,
+    paddingBottom: SPACE.lg,
+    backgroundColor: SF.paper,
     borderTopWidth: 1,
-    borderTopColor: WHOLESALER_COLORS.lightGrey,
+    borderTopColor: SF.line,
+    gap: SPACE.md,
   },
   quantitySelector: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: WHOLESALER_COLORS.surface,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: WHOLESALER_COLORS.lightGrey,
-    marginRight: 16,
+    height: MIN_TOUCH,
+    borderRadius: RADIUS.md,
+    borderWidth: 1.5,
+    borderColor: SF.awning,
+    backgroundColor: SF.paper,
   },
   quantityButton: {
-    width: 40,
-    height: 40,
+    width: 44,
+    height: MIN_TOUCH - 3,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  quantityButtonDisabled: {
-    opacity: 0.4,
-  },
   quantityButtonText: {
-    fontSize: 20,
-    fontWeight: '600',
-    color: WHOLESALER_COLORS.primary,
+    fontSize: 24,
+    lineHeight: 28,
+    fontWeight: '700',
+    color: SF.awning,
+  },
+  quantityButtonTextOff: {
+    color: SF.ink2,
   },
   quantityText: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: WHOLESALER_COLORS.darkGrey,
-    minWidth: 30,
+    fontSize: 18,
+    fontWeight: '700',
+    color: SF.cocoa,
+    minWidth: 32,
     textAlign: 'center',
   },
   addToCartButton: {
     flex: 1,
-    backgroundColor: WHOLESALER_COLORS.primary,
-    paddingVertical: 14,
-    borderRadius: 8,
+    minHeight: 56,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.awning,
+    flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: SPACE.lg,
+    overflow: 'hidden',
   },
   addToCartButtonDisabled: {
-    backgroundColor: WHOLESALER_COLORS.lightGrey,
+    backgroundColor: SF.line,
+    justifyContent: 'center',
   },
   addToCartButtonText: {
-    color: WHOLESALER_COLORS.background,
+    ...TYPE.button,
+    color: SF.paper,
+  },
+  addToCartOffText: {
+    ...TYPE.label,
     fontSize: 16,
-    fontWeight: '600',
+    color: SF.ink2,
   },
 });
 

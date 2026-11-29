@@ -12,13 +12,16 @@
 
 import { useRouter } from 'expo-router';
 import React, { useEffect, useState, useRef } from 'react';
-import { View, Text, StyleSheet, Image, Animated, Dimensions, SafeAreaView } from 'react-native';
-import { Button } from 'react-native-paper';
+import { View, Text, StyleSheet, Image, Animated, Dimensions, SafeAreaView, Pressable, ActivityIndicator } from 'react-native';
 import { useAuthStore } from '../store/auth';
-import { SimpleAuthLoader } from '../services/auth/SimpleAuthLoader';
-import { LinearGradient } from 'expo-linear-gradient';
+import { SimpleAuthLoader, type CachedAuthResult } from '../services/auth/SimpleAuthLoader';
 import { supabase, setCachedAccessToken, initializeSupabaseSession } from '../services/supabase/supabase';
 import { supabaseConfig, supabaseAuthStorageKey } from '../config/secrets';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useInstantTranslation } from '../hooks/useInstantTranslation';
+import { withTimeout } from '../utils/userFacingError';
+import { RADIUS, SF, SPACE, TYPE } from '../constants/shopfront';
+import { DisplayText } from '../components/shopfront/DisplayText';
 
 // Get screen dimensions
 const { width, height } = Dimensions.get('window');
@@ -34,47 +37,155 @@ const SUPABASE_URL = supabaseConfig.url;
 const SUPABASE_ANON_KEY = supabaseConfig.anonKey;
 const SUPABASE_AUTH_KEY = supabaseAuthStorageKey;
 
+// Splash network calls must finish well inside MAX_SPLASH_DURATION_MS.
+const SESSION_INIT_TIMEOUT_MS = 6000;
+const REFRESH_TIMEOUT_MS = 7000;
+const PROFILE_FETCH_TIMEOUT_MS = 6000;
+// Background retries of a token refresh that failed for a transient reason.
+const BACKGROUND_REFRESH_RETRY_DELAYS_MS = [15000, 45000, 120000];
+
+// Bundled in constants/translations (auth.ts / common.ts).
+const TEXTS = {
+  tagline: 'Your One-Stop B2B Marketplace',
+  loading: 'Loading...',
+  somethingWrong: 'Something went wrong',
+  retry: 'Retry',
+  chooseLanguage: 'Choose Language',
+  welcome: 'Welcome to Dukaaon',
+  goToHome: 'Go to Home',
+};
+
+type RefreshOutcome =
+  | { kind: 'ok'; session: any }
+  | { kind: 'invalid'; status: number }   // 400/401: refresh token is definitively bad
+  | { kind: 'transient'; reason: string }; // 5xx, 429, network, timeout
+
+/** POST the refresh token. Only 400/401 count as "log the user out". */
+async function refreshSessionToken(refreshToken: string): Promise<RefreshOutcome> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REFRESH_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+      method: 'POST',
+      headers: {
+        'apikey': SUPABASE_ANON_KEY,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+      signal: controller.signal,
+    });
+    if (response.ok) {
+      return { kind: 'ok', session: await response.json() };
+    }
+    const errorText = await response.text().catch(() => '');
+    console.warn('Index: Token refresh failed:', response.status, errorText);
+    if (response.status === 400 || response.status === 401) {
+      return { kind: 'invalid', status: response.status };
+    }
+    return { kind: 'transient', reason: `HTTP ${response.status}` };
+  } catch (err: any) {
+    return { kind: 'transient', reason: err?.name === 'AbortError' ? 'timeout' : (err?.message || 'network') };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Store a refreshed session everywhere the app reads it from. */
+async function applyRefreshedSession(newSessionData: any) {
+  await AsyncStorage.setItem(SUPABASE_AUTH_KEY, JSON.stringify(newSessionData));
+  // CRITICAL: Update the in-memory token cache for immediate use by customFetch
+  setCachedAccessToken(newSessionData.access_token);
+  useAuthStore.setState({ session: newSessionData as any });
+  // NOTE: We do NOT call setSession - it hangs on React Native!
+}
+
 export default function Index() {
   const router = useRouter();
+  const { t } = useInstantTranslation(TEXTS);
   const [loading, setLoading] = useState(true);
   const [navigating, setNavigating] = useState(false);
-  const safetyTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Exactly one splash navigation (auth flow or safety timer, whichever is first).
+  const navigatedRef = useRef(false);
+  // Cached auth, read first so the safety timer can send a signed-in user to the app.
+  const cachedAuthRef = useRef<CachedAuthResult | null>(null);
 
-  // Animation values
+  // The splash fades in once (400ms, opacity only). The spinner is the only
+  // thing that loops, and only while this screen is shown.
   const fadeAnim = useRef(new Animated.Value(0)).current;
-  const scaleAnim = useRef(new Animated.Value(0.9)).current;
-  const progressAnim = useRef(new Animated.Value(0)).current;
 
-  // Start animations when component mounts
   useEffect(() => {
-    Animated.parallel([
-      Animated.timing(fadeAnim, {
-        toValue: 1,
-        duration: 800,
-        useNativeDriver: true,
-      }),
-      Animated.timing(scaleAnim, {
-        toValue: 1,
-        duration: 800,
-        useNativeDriver: true,
-      }),
-      Animated.loop(
-        Animated.sequence([
-          Animated.timing(progressAnim, {
-            toValue: 1,
-            duration: 1500,
-            useNativeDriver: false,
-          }),
-          Animated.timing(progressAnim, {
-            toValue: 0,
-            duration: 1500,
-            useNativeDriver: false,
-          }),
-        ])
-      ),
-    ]).start();
+    Animated.timing(fadeAnim, {
+      toValue: 1,
+      duration: 400,
+      useNativeDriver: true,
+    }).start();
   }, []);
+
+  /** Navigate away from the splash once. Returns false if already navigated. */
+  const leaveSplash = (target: string) => {
+    if (navigatedRef.current) return false;
+    navigatedRef.current = true;
+    setNavigating(true);
+    setLoading(false);
+    console.log('Index: Navigating to', target);
+    router.replace(target as any);
+    return true;
+  };
+
+  /** The refresh token is definitively invalid: clear auth and start again. */
+  const logoutToLanguage = async () => {
+    await SimpleAuthLoader.clearCachedAuth();
+    await useAuthStore.getState().clearAuth();
+    navigatedRef.current = true;
+    setNavigating(true);
+    setLoading(false);
+    router.replace('/(auth)/language');
+  };
+
+  /**
+   * Retry a refresh that failed for a transient reason (offline, 5xx, 429,
+   * timeout) without blocking the user. Stops once some other path has
+   * refreshed the token, and only logs out on a definitive 400/401.
+   */
+  const scheduleBackgroundRefresh = (attempt: number = 0) => {
+    if (attempt >= BACKGROUND_REFRESH_RETRY_DELAYS_MS.length) return;
+    setTimeout(async () => {
+      try {
+        const sessionStr = await AsyncStorage.getItem(SUPABASE_AUTH_KEY);
+        const sessionData = sessionStr ? JSON.parse(sessionStr) : null;
+        const refreshToken: string | undefined = sessionData?.refresh_token;
+        if (!refreshToken) return;
+        const now = Math.floor(Date.now() / 1000);
+        if (attempt > 0 && sessionData?.expires_at && sessionData.expires_at - now > 5 * 60) {
+          // Someone else (supabase-js auto refresh) already got a fresh token.
+          return;
+        }
+        const outcome = await refreshSessionToken(refreshToken);
+        if (outcome.kind === 'ok') {
+          console.log('Index: Background token refresh succeeded');
+          await applyRefreshedSession(outcome.session);
+          return;
+        }
+        if (outcome.kind === 'invalid') {
+          // Only log out if the token we used is still the stored one (it was
+          // not rotated by another refresh in the meantime).
+          const latest = await AsyncStorage.getItem(SUPABASE_AUTH_KEY);
+          const latestToken = latest ? JSON.parse(latest)?.refresh_token : undefined;
+          if (latestToken === refreshToken) {
+            console.warn('Index: Background refresh says session is invalid, logging out');
+            await logoutToLanguage();
+          }
+          return;
+        }
+        console.warn('Index: Background refresh still failing:', outcome.reason);
+        scheduleBackgroundRefresh(attempt + 1);
+      } catch (err) {
+        console.warn('Index: Background refresh error:', err);
+        scheduleBackgroundRefresh(attempt + 1);
+      }
+    }, BACKGROUND_REFRESH_RETRY_DELAYS_MS[attempt]);
+  };
 
   /**
    * Main auth check and navigation effect
@@ -87,144 +198,108 @@ export default function Index() {
       const startTime = Date.now();
 
       try {
-        // Step 0: Initialize Supabase session first (ensures token is loaded/refreshed)
-        console.log('Index: Initializing Supabase session...');
-        await initializeSupabaseSession();
-        console.log('Index: Supabase session initialized');
-
-        // Step 1: Check cached auth
+        // Step 1: Check cached auth first (AsyncStorage only, fast). The safety
+        // timer below relies on this to keep signed-in users signed in.
         const result = await SimpleAuthLoader.checkCachedAuth();
-        const checkTime = Date.now() - startTime;
+        cachedAuthRef.current = result;
         console.log('Index: Cache check completed', {
-          checkTime,
+          checkTime: Date.now() - startTime,
           isAuthenticated: result.isAuthenticated,
           navigateTo: result.navigateTo
         });
 
-        if (!isMounted) return;
-
-        // Step 2: Set auth store state if authenticated
         if (result.isAuthenticated && result.profile) {
           console.log('Index: Setting user in auth store');
           useAuthStore.getState().setUser(result.profile);
+        }
 
-          // Cancel safety timeout
-          if (safetyTimeoutRef.current) {
-            clearTimeout(safetyTimeoutRef.current);
-            safetyTimeoutRef.current = null;
-            console.log('Index: Cancelled safety timeout for authenticated user');
+        // Step 2: Initialize Supabase session (bounded; it may refresh over the network)
+        try {
+          await withTimeout(initializeSupabaseSession(), SESSION_INIT_TIMEOUT_MS);
+          console.log('Index: Supabase session initialized');
+        } catch (initErr) {
+          console.warn('Index: Supabase session init slow/failed, continuing with cache:', initErr);
+        }
+
+        if (!isMounted) return;
+
+        // Step 3: Refresh the token for signed-in users. Don't trust local
+        // expires_at - the server may have invalidated the token.
+        if (result.isAuthenticated && result.profile) {
+          let sessionData: any = null;
+          try {
+            const sessionStr = await AsyncStorage.getItem(SUPABASE_AUTH_KEY);
+            sessionData = sessionStr ? JSON.parse(sessionStr) : null;
+          } catch (parseErr) {
+            console.warn('Index: Could not read stored session:', parseErr);
           }
 
-          // SIMPLE FIX: Always refresh token on app reload to ensure it's valid server-side
-          // Don't trust local expires_at - the server may have invalidated the token
-          console.log('Index: Refreshing session token...');
+          if (!sessionData?.refresh_token) {
+            console.log('Index: No stored session/refresh_token, redirecting to language');
+            leaveSplash('/(auth)/language');
+            return;
+          }
 
-          try {
-            const AsyncStorage = (await import('@react-native-async-storage/async-storage')).default;
-            console.log('Index: Looking for session in AsyncStorage with key:', SUPABASE_AUTH_KEY);
-            const sessionStr = await AsyncStorage.getItem(SUPABASE_AUTH_KEY);
-            console.log('Index: Session string found:', sessionStr ? 'YES (length: ' + sessionStr.length + ')' : 'NO');
+          const outcome = await refreshSessionToken(sessionData.refresh_token);
 
-            if (sessionStr) {
-              const sessionData = JSON.parse(sessionStr);
-              console.log('Index: Session data parsed, has refresh_token:', !!sessionData?.refresh_token);
+          if (outcome.kind === 'ok') {
+            const newSessionData = outcome.session;
+            console.log('Index: Token refreshed successfully, user:', newSessionData.user?.id);
+            await applyRefreshedSession(newSessionData);
 
-              if (sessionData?.refresh_token) {
-                console.log('Index: Found refresh_token, getting fresh access token...');
-
-                // Always refresh to get a valid token
-                const refreshResponse = await fetch(
-                  `${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`,
+            // Fetch fresh profile with seller_details using direct fetch (bounded)
+            try {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), PROFILE_FETCH_TIMEOUT_MS);
+              try {
+                const profileResponse = await fetch(
+                  `${SUPABASE_URL}/rest/v1/profiles?id=eq.${newSessionData.user.id}&select=*,seller_details:seller_details(*)`,
                   {
-                    method: 'POST',
+                    method: 'GET',
                     headers: {
                       'apikey': SUPABASE_ANON_KEY,
+                      'Authorization': `Bearer ${newSessionData.access_token}`,
                       'Content-Type': 'application/json'
                     },
-                    body: JSON.stringify({ refresh_token: sessionData.refresh_token })
+                    signal: controller.signal,
                   }
                 );
-
-                if (refreshResponse.ok) {
-                  const newSessionData = await refreshResponse.json();
-                  console.log('Index: Token refreshed successfully, user:', newSessionData.user?.id);
-
-                  // Store the new session in AsyncStorage
-                  await AsyncStorage.setItem(SUPABASE_AUTH_KEY, JSON.stringify(newSessionData));
-
-                  // CRITICAL: Update the in-memory token cache for immediate use by customFetch
-                  setCachedAccessToken(newSessionData.access_token);
-                  console.log('Index: Updated in-memory token cache');
-
-                  // Update our auth store
-                  useAuthStore.setState({ session: newSessionData as any });
-
-                  // NOTE: We do NOT call setSession - it hangs on React Native!
-                  // The customFetch function will use the cached token instead.
-                  console.log('Index: Skipping setSession (hangs on RN), using cached token for customFetch');
-
-                  // Fetch fresh profile with seller_details using direct fetch
-                  try {
-                    console.log('Index: Fetching fresh profile with seller_details...');
-                    const profileResponse = await fetch(
-                      `${SUPABASE_URL}/rest/v1/profiles?id=eq.${newSessionData.user.id}&select=*,seller_details:seller_details(*)`,
-                      {
-                        method: 'GET',
-                        headers: {
-                          'apikey': SUPABASE_ANON_KEY,
-                          'Authorization': `Bearer ${newSessionData.access_token}`,
-                          'Content-Type': 'application/json'
-                        }
-                      }
-                    );
-
-                    if (profileResponse.ok) {
-                      const profileArr = await profileResponse.json();
-                      if (profileArr && profileArr[0]) {
-                        console.log('Index: Fresh profile fetched successfully');
-                        useAuthStore.getState().setUser(profileArr[0]);
-                        await SimpleAuthLoader.cacheAuthData(profileArr[0], newSessionData);
-                      }
-                    } else {
-                      console.warn('Index: Profile fetch failed, using cached data');
-                    }
-                  } catch (profileErr) {
-                    console.warn('Index: Failed to fetch fresh profile:', profileErr);
-                    // Continue with cached profile - it's better than nothing
+                if (profileResponse.ok) {
+                  const profileArr = await profileResponse.json();
+                  if (profileArr && profileArr[0]) {
+                    console.log('Index: Fresh profile fetched successfully');
+                    useAuthStore.getState().setUser(profileArr[0]);
+                    await SimpleAuthLoader.cacheAuthData(profileArr[0], newSessionData);
                   }
                 } else {
-                  const errorText = await refreshResponse.text();
-                  console.error('Index: Token refresh failed:', refreshResponse.status, errorText);
-                  // Refresh token is invalid - user needs to start fresh from language selection
-                  await SimpleAuthLoader.clearCachedAuth();
-                  useAuthStore.getState().clearAuth();
-                  router.replace('/(auth)/language');
-                  return;
+                  console.warn('Index: Profile fetch failed, using cached data');
                 }
-              } else {
-                console.log('Index: No refresh_token, redirecting to language');
-                router.replace('/(auth)/language');
-                return;
+              } finally {
+                clearTimeout(timer);
               }
-            } else {
-              console.log('Index: No session found, redirecting to language');
-              router.replace('/(auth)/language');
-              return;
+            } catch (profileErr) {
+              console.warn('Index: Failed to fetch fresh profile, using cached data:', profileErr);
             }
-          } catch (err) {
-            console.error('Index: Error refreshing session:', err);
+          } else if (outcome.kind === 'invalid') {
+            // HTTP 400/401 (invalid_grant / invalid refresh token): start fresh.
+            // This also applies if the safety timer already sent the user into the app.
+            console.warn('Index: Refresh token invalid (HTTP ' + outcome.status + '), logging out');
+            await logoutToLanguage();
+            return;
+          } else {
+            // Offline, 5xx, 429 or timeout: keep the cached session and profile,
+            // continue to the app and retry the refresh in the background.
+            console.warn('Index: Token refresh failed transiently (' + outcome.reason + '), continuing with cached session');
+            scheduleBackgroundRefresh(0);
           }
         }
 
         if (!isMounted) return;
 
-        // Step 3: Navigate to appropriate screen
-        setNavigating(true);
-        setLoading(false);
-        console.log('Index: Navigating to', result.navigateTo);
-        router.replace(result.navigateTo);
+        // Step 4: Navigate to appropriate screen
+        leaveSplash(result.navigateTo);
 
-        // Step 4: Set logout callback
+        // Step 5: Set logout callback
         if (result.isAuthenticated) {
           SimpleAuthLoader.setLogoutCallback(() => {
             console.log('Index: Background validation triggered logout');
@@ -237,10 +312,9 @@ export default function Index() {
         console.error('Index: Error during auth check', err);
         if (!isMounted) return;
 
-        setError(err instanceof Error ? err.message : 'Unknown error');
-        setNavigating(true);
-        setLoading(false);
-        router.replace('/(auth)/language');
+        // Keep a signed-in user signed in; otherwise start at language selection.
+        const cached = cachedAuthRef.current;
+        leaveSplash(cached?.isAuthenticated ? cached.navigateTo : '/(auth)/language');
       }
     };
 
@@ -252,71 +326,54 @@ export default function Index() {
   }, []);
 
   /**
-   * Safety timeout - ensures splash screen never shows indefinitely
+   * Safety timeout - ensures splash screen never shows indefinitely. It must not
+   * log anyone out: a user with cached auth goes to the app (the refresh keeps
+   * running and only a definitive 400/401 logs them out).
    */
   useEffect(() => {
-    safetyTimeoutRef.current = setTimeout(() => {
-      if (loading) {
+    const timer = setTimeout(() => {
+      if (navigatedRef.current) return;
+      const cached = cachedAuthRef.current;
+      if (cached?.isAuthenticated) {
+        console.log('Index: Safety timeout reached, continuing with cached session');
+        if (cached.profile) useAuthStore.getState().setUser(cached.profile);
+        leaveSplash(cached.navigateTo);
+      } else {
         console.log('Index: Safety timeout reached, navigating to language screen');
-        setNavigating(true);
-        setLoading(false);
-        router.replace('/(auth)/language');
+        leaveSplash('/(auth)/language');
       }
     }, MAX_SPLASH_DURATION_MS);
 
-    return () => {
-      if (safetyTimeoutRef.current) {
-        clearTimeout(safetyTimeoutRef.current);
-      }
-    };
-  }, [loading]);
+    return () => clearTimeout(timer);
+  }, []);
 
   // Show splash screen during loading OR navigating
   if (loading || navigating) {
     return (
       <View style={styles.container}>
-        <LinearGradient
-          colors={['#FF7D00', '#FFA64D', '#FFCC99']}
-          style={styles.gradient}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-        >
-          <SafeAreaView style={styles.safeArea}>
-            <Animated.View
-              style={[
-                styles.contentContainer,
-                {
-                  opacity: fadeAnim,
-                  transform: [{ scale: scaleAnim }],
-                },
-              ]}
-            >
-              <Image
-                source={require('../assets/images/logo.png')}
-                style={styles.logo}
-                resizeMode="contain"
-              />
+        <SafeAreaView style={styles.safeArea}>
+          <Animated.View style={[styles.contentContainer, { opacity: fadeAnim }]}>
+            {/* The logo's own saffron ground blends into the screen. */}
+            <Image
+              source={require('../assets/images/logo.png')}
+              style={styles.logo}
+              resizeMode="contain"
+              accessibilityRole="image"
+              accessibilityLabel="dukaaOn"
+            />
 
-              <Text style={styles.tagline}>Your One-Stop B2B Marketplace</Text>
+            <Text style={styles.tagline}>{t.tagline}</Text>
 
-              <View style={styles.loadingContainer}>
-                <Animated.View
-                  style={[
-                    styles.progressBar,
-                    {
-                      width: progressAnim.interpolate({
-                        inputRange: [0, 1],
-                        outputRange: ['0%', '100%'],
-                      }),
-                    },
-                  ]}
-                />
-              </View>
+            <ActivityIndicator
+              size="large"
+              color={SF.cocoa}
+              style={styles.spinner}
+              accessibilityLabel={t.loading}
+            />
 
-              <Text style={styles.loadingText}>Loading...</Text>
-            </Animated.View>
-          </SafeAreaView>
-        </LinearGradient>
+            <Text style={styles.loadingText}>{t.loading}</Text>
+          </Animated.View>
+        </SafeAreaView>
       </View>
     );
   }
@@ -325,46 +382,31 @@ export default function Index() {
   if (error) {
     return (
       <View style={styles.container}>
-        <LinearGradient
-          colors={['#FF7D00', '#FFA64D', '#FFCC99']}
-          style={styles.gradient}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-        >
-          <SafeAreaView style={styles.safeArea}>
-            <Image
-              source={require('../assets/images/logo.png')}
-              style={styles.logo}
-              resizeMode="contain"
-            />
+        <SafeAreaView style={styles.safeArea}>
+          <Image
+            source={require('../assets/images/logo.png')}
+            style={styles.logo}
+            resizeMode="contain"
+            accessibilityRole="image"
+            accessibilityLabel="dukaaOn"
+          />
 
-            <Text style={styles.errorText}>Error: {error}</Text>
+          <DisplayText style={styles.errorText}>{t.somethingWrong}</DisplayText>
 
-            <Button
-              mode="contained"
-              onPress={() => {
-                setLoading(true);
-                setError(null);
-                router.replace('/');
-              }}
-              style={styles.button}
-              buttonColor="#FFFFFF"
-              textColor="#FF7D00"
-            >
-              Retry
-            </Button>
+          <SplashButton
+            label={t.retry}
+            onPress={() => {
+              setLoading(true);
+              setError(null);
+              router.replace('/');
+            }}
+          />
 
-            <Button
-              mode="contained"
-              onPress={() => router.replace('/(auth)/language')}
-              style={[styles.button, { marginTop: 12 }]}
-              buttonColor="#FFFFFF"
-              textColor="#FF7D00"
-            >
-              Go to Language Selection
-            </Button>
-          </SafeAreaView>
-        </LinearGradient>
+          <SplashButton
+            label={t.chooseLanguage}
+            onPress={() => router.replace('/(auth)/language')}
+          />
+        </SafeAreaView>
       </View>
     );
   }
@@ -372,60 +414,53 @@ export default function Index() {
   // Fallback view
   return (
     <View style={styles.container}>
-      <LinearGradient
-        colors={['#FF7D00', '#FFA64D', '#FFCC99']}
-        style={styles.gradient}
-        start={{ x: 0, y: 0 }}
-        end={{ x: 1, y: 1 }}
-      >
-        <SafeAreaView style={styles.safeArea}>
-          <Image
-            source={require('../assets/images/logo.png')}
-            style={styles.logo}
-            resizeMode="contain"
-          />
+      <SafeAreaView style={styles.safeArea}>
+        <Image
+          source={require('../assets/images/logo.png')}
+          style={styles.logo}
+          resizeMode="contain"
+          accessibilityRole="image"
+          accessibilityLabel="dukaaOn"
+        />
 
-          <Text style={styles.loadingText}>Welcome to DukaaOn</Text>
+        <DisplayText style={styles.welcomeText}>{t.welcome}</DisplayText>
 
-          <Button
-            mode="contained"
-            onPress={() => router.replace('/(main)/home/')}
-            style={styles.button}
-            buttonColor="#FFFFFF"
-            textColor="#FF7D00"
-          >
-            Go to Home
-          </Button>
+        <SplashButton label={t.goToHome} onPress={() => router.replace('/(main)/home/')} />
 
-          <Button
-            mode="contained"
-            onPress={() => router.replace('/(auth)/language')}
-            style={[styles.button, { marginTop: 12 }]}
-            buttonColor="#FFFFFF"
-            textColor="#FF7D00"
-          >
-            Select Language
-          </Button>
-        </SafeAreaView>
-      </LinearGradient>
+        <SplashButton label={t.chooseLanguage} onPress={() => router.replace('/(auth)/language')} />
+      </SafeAreaView>
     </View>
   );
 }
 
+/** White button with a cocoa label: readable on the saffron ground. */
+function SplashButton({ label, onPress }: { label: string; onPress: () => void }) {
+  return (
+    <Pressable
+      style={styles.button}
+      android_ripple={{ color: SF.cream2 }}
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+    >
+      <DisplayText style={styles.buttonText}>{label}</DisplayText>
+    </Pressable>
+  );
+}
+
+// The logo is 402 x 226; shown large and centred.
+const LOGO_WIDTH = Math.min(width * 0.8, 360);
+
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-  },
-  gradient: {
-    flex: 1,
-    width: '100%',
-    height: '100%',
+    backgroundColor: SF.saffron,
   },
   safeArea: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    padding: 20,
+    padding: SPACE.xl,
   },
   contentContainer: {
     width: '100%',
@@ -433,60 +468,50 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   logo: {
-    width: width * 0.6,
-    height: width * 0.25,
-    marginBottom: height * 0.04,
-  },
-  illustrationContainer: {
-    width: '100%',
-    height: height * 0.3,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: height * 0.04,
-  },
-  illustration: {
-    width: width * 0.8,
-    height: height * 0.3,
+    width: LOGO_WIDTH,
+    height: Math.round((LOGO_WIDTH * 226) / 402),
+    marginBottom: SPACE.md,
   },
   tagline: {
-    fontSize: 18,
-    fontWeight: '600',
-    color: '#FFFFFF',
+    ...TYPE.bodyStrong,
+    color: SF.cocoa,
     textAlign: 'center',
     marginBottom: height * 0.04,
   },
-  loadingContainer: {
-    height: 8,
-    width: '80%',
-    backgroundColor: 'rgba(255, 255, 255, 0.3)',
-    borderRadius: 4,
-    overflow: 'hidden',
-    marginBottom: 16,
-  },
-  progressBar: {
-    height: '100%',
-    backgroundColor: '#FFFFFF',
-    borderRadius: 4,
+  spinner: {
+    marginBottom: SPACE.md,
   },
   loadingText: {
-    fontSize: 16,
-    color: '#FFFFFF',
-    marginTop: 8,
+    ...TYPE.body,
+    color: SF.cocoa,
   },
   errorText: {
-    fontSize: 16,
-    color: '#FFFFFF',
+    ...TYPE.title,
+    color: SF.cocoa,
     textAlign: 'center',
-    marginVertical: 24,
-    padding: 10,
-    backgroundColor: 'rgba(0,0,0,0.1)',
-    borderRadius: 8,
-    width: '90%',
+    marginVertical: SPACE.xl,
+  },
+  welcomeText: {
+    ...TYPE.title,
+    color: SF.cocoa,
+    textAlign: 'center',
+    marginVertical: SPACE.lg,
   },
   button: {
-    marginTop: 24,
+    marginTop: SPACE.md,
     width: '80%',
-    borderRadius: 8,
-    paddingVertical: 6,
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.paper,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.sm,
+    overflow: 'hidden',
+  },
+  buttonText: {
+    ...TYPE.button,
+    color: SF.cocoa,
+    textAlign: 'center',
   },
 });

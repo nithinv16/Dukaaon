@@ -11,7 +11,38 @@ import {
   Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { Card, Button, Chip, Badge } from 'react-native-paper';
+import { Button, Chip, Badge } from 'react-native-paper';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { userFacingError, withTimeout } from '../../utils/userFacingError';
+import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
+import { DisplayText } from '../shopfront/DisplayText';
+import { reactNativeAIService } from '../../services/aiAgent/reactNativeAIService';
+
+// Technical metadata and the action-less suggestion chips are not shown to users.
+const SHOW_TECH_DETAILS = false as boolean;
+const SHOW_SUGGESTION_CHIPS = false as boolean;
+
+// UI text (bundled in constants/translations/assist.ts)
+const RECO_TEXTS = {
+  personalized: 'Recommended for You',
+  similar: 'Similar Products',
+  trending: 'Trending Now',
+  category: 'Popular in Category',
+  cartBased: 'Frequently Bought Together',
+  recommendations: 'Recommendations',
+  outOfStock: 'Out of Stock',
+  off: 'OFF',
+  add: 'Add',
+  added: 'Added',
+  items: 'items',
+  loading: 'Loading...',
+  loadFailed: 'Could not load suggestions. Please try again.',
+  retry: 'Try Again',
+  noRecommendations: 'No suggestions right now',
+  browseCatalog: 'Please browse the categories to find products.',
+  addedToCart: 'Added to cart',
+  addFailed: 'Could not add to cart. Please try again.',
+};
 
 interface ProductRecommendation {
   product_id: string;
@@ -60,7 +91,8 @@ interface AIRecommendationsProps {
     budget?: number;
   };
   onProductSelect?: (product: ProductRecommendation) => void;
-  onAddToCart?: (product: ProductRecommendation) => void;
+  /** Resolve false (or throw) when adding failed, so the card can say so. */
+  onAddToCart?: (product: ProductRecommendation) => Promise<boolean | void> | boolean | void;
   style?: any;
   showHeader?: boolean;
   compact?: boolean;
@@ -80,9 +112,10 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
   compact = false
 }) => {
   const [recommendations, setRecommendations] = useState<RecommendationsData | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(true); // Start true so the empty state doesn't flash before the first load finishes.
   const [error, setError] = useState<string | null>(null);
   const [selectedProduct, setSelectedProduct] = useState<string | null>(null);
+  const { t } = useInstantTranslation(RECO_TEXTS);
 
   useEffect(() => {
     loadRecommendations();
@@ -94,18 +127,21 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
       setError(null);
 
       // Use React Native compatible AI service
-      const { reactNativeAIService } = await import('../../services/aiAgent/reactNativeAIService');
+      // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
       
       // Get recommendations from AI service
-      const recommendations = await reactNativeAIService.getRecommendations(
-        type,
-        {
-          userId,
-          productId,
-          categoryId,
-          limit,
-          context
-        }
+      const recommendations = await withTimeout(
+        reactNativeAIService.getRecommendations(
+          type,
+          {
+            userId,
+            productId,
+            categoryId,
+            limit,
+            context
+          }
+        ),
+        20000
       );
 
       const recommendationsData: RecommendationsData = {
@@ -131,53 +167,9 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
 
     } catch (error) {
       console.error('Error loading recommendations:', error);
-      setError(error.message || 'Failed to load recommendations');
-      
-      // Set fallback recommendations
-      const fallbackRecommendations: ProductRecommendation[] = [
-        {
-          product_id: 'fallback-1',
-          name: 'Popular Product',
-          description: 'A highly rated product that customers love',
-          price: 29.99,
-          category: 'General',
-          availability: true,
-          confidence_score: 0.7,
-          reason: 'Popular choice among users',
-          rating: 4.5
-        },
-        {
-          product_id: 'fallback-2',
-          name: 'Trending Item',
-          description: 'Currently trending in your area',
-          price: 49.99,
-          category: 'General',
-          availability: true,
-          confidence_score: 0.6,
-          reason: 'Trending in your location',
-          rating: 4.2
-        }
-      ];
-
-      const fallbackData: RecommendationsData = {
-        recommendations: fallbackRecommendations,
-        reasoning: 'Showing popular products while we resolve the connection issue.',
-        confidence: 0.6,
-        type,
-        metadata: {
-          totalFound: fallbackRecommendations.length,
-          processingTime: 0,
-          aiModel: 'fallback',
-          contextUsed: ['fallback_algorithm']
-        },
-        suggestions: [
-          "Try again",
-          "Browse manually",
-          "Contact support"
-        ]
-      };
-
-      setRecommendations(fallbackData);
+      // Plain message + Retry. No made-up "fallback" products: they could be added to the cart.
+      setError(userFacingError(error, RECO_TEXTS.loadFailed));
+      setRecommendations(null);
     } finally {
       setIsLoading(false);
     }
@@ -189,37 +181,33 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
   };
 
   const handleAddToCart = async (product: ProductRecommendation) => {
+    if (!onAddToCart) return;
     try {
-      // Add visual feedback
+      // Wait for the parent; only say "Added" when it really worked.
+      const result = await onAddToCart(product);
+      if (result === false) throw new Error('add to cart failed');
       setSelectedProduct(product.product_id);
-      
-      // Call parent handler
-      onAddToCart?.(product);
-      
-      // Show success feedback
-      Alert.alert('Added to Cart', `${product.name} has been added to your cart.`);
-      
+      Alert.alert('', `${t.addedToCart}: ${product.name}`);
+      setTimeout(() => setSelectedProduct(null), 1500);
     } catch (error) {
       console.error('Error adding to cart:', error);
-      Alert.alert('Error', 'Failed to add product to cart. Please try again.');
-    } finally {
-      setTimeout(() => setSelectedProduct(null), 1000);
+      Alert.alert('', userFacingError(error, RECO_TEXTS.addFailed));
     }
   };
 
   const getTypeTitle = () => {
     const titles: Record<string, string> = {
-      personalized: 'Recommended for You',
-      similar: 'Similar Products',
-      trending: 'Trending Now',
-      category: 'Popular in Category',
-      cart_based: 'Frequently Bought Together'
+      personalized: t.personalized,
+      similar: t.similar,
+      trending: t.trending,
+      category: t.category,
+      cart_based: t.cartBased
     };
-    return titles[type] || 'Recommendations';
+    return titles[type] || t.recommendations;
   };
 
   const getTypeIcon = () => {
-    const icons: Record<string, string> = {
+    const icons: Record<string, React.ComponentProps<typeof Ionicons>['name']> = {
       personalized: 'person',
       similar: 'copy',
       trending: 'trending-up',
@@ -230,7 +218,7 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
   };
 
   const renderConfidenceIndicator = (confidence: number) => {
-    const color = confidence > 0.8 ? '#4caf50' : confidence > 0.6 ? '#ff9800' : '#f44336';
+    const color = confidence > 0.8 ? SF.save : confidence > 0.6 ? SF.awning : SF.danger;
     const label = confidence > 0.8 ? 'High' : confidence > 0.6 ? 'Medium' : 'Low';
     
     return (
@@ -253,7 +241,7 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
         onPress={() => handleProductPress(product)}
         activeOpacity={0.7}
       >
-        <Card style={styles.card}>
+        <View style={styles.card}>
           <View style={styles.cardContent}>
             {/* Product Image */}
             <View style={compact ? styles.compactImageContainer : styles.imageContainer}>
@@ -268,19 +256,19 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
                   compact ? styles.compactProductImage : styles.productImage,
                   styles.placeholderImage
                 ]}>
-                  <Ionicons name="image" size={compact ? 20 : 40} color="#ccc" />
+                  <Ionicons name="image-outline" size={compact ? 20 : 40} color={SF.awning} />
                 </View>
               )}
               
               {/* Availability Badge */}
               {!product.availability && (
-                <Badge style={styles.unavailableBadge}>Out of Stock</Badge>
+                <Badge style={styles.unavailableBadge}>{t.outOfStock}</Badge>
               )}
               
               {/* Discount Badge */}
               {product.discount && (
                 <Badge style={styles.discountBadge}>
-                  {product.discount.percentage}% OFF
+                  {`${product.discount.percentage}% ${t.off}`}
                 </Badge>
               )}
             </View>
@@ -300,18 +288,18 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
               <View style={styles.priceContainer}>
                 {product.discount ? (
                   <>
-                    <Text style={styles.discountedPrice}>₹{product.price}</Text>
+                    <DisplayText style={styles.discountedPrice}>₹{product.price}</DisplayText>
                     <Text style={styles.originalPrice}>₹{product.discount.original_price}</Text>
                   </>
                 ) : (
-                  <Text style={styles.price}>₹{product.price}</Text>
+                  <DisplayText style={styles.price}>₹{product.price}</DisplayText>
                 )}
               </View>
               
               {/* Rating */}
               {product.rating && (
                 <View style={styles.ratingContainer}>
-                  <Ionicons name="star" size={14} color="#ffc107" />
+                  <Ionicons name="star" size={14} color={SF.saffron} />
                   <Text style={styles.rating}>{product.rating.toFixed(1)}</Text>
                 </View>
               )}
@@ -325,7 +313,7 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
               {!compact && product.tags && product.tags.length > 0 && (
                 <View style={styles.tagsContainer}>
                   {product.tags.slice(0, 2).map((tag, idx) => (
-                    <Chip key={`tag-${product.product_id || product.id}-${idx}`} style={styles.tag} textStyle={styles.tagText}>
+                    <Chip key={`tag-${product.product_id}-${idx}`} style={styles.tag} textStyle={styles.tagText}>
                       {tag}
                     </Chip>
                   ))}
@@ -342,24 +330,26 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
                 ]}
                 onPress={() => handleAddToCart(product)}
                 disabled={!product.availability}
+                accessibilityRole="button"
+                accessibilityLabel={`${t.add}: ${product.name}`}
               >
                 <Ionicons 
                   name={isSelected ? "checkmark" : "add"} 
-                  size={16} 
-                  color={!product.availability ? "#ccc" : "#fff"} 
+                  size={22} 
+                  color={!product.availability ? SF.ink2 : SF.paper} 
                 />
                 {!compact && (
                   <Text style={[
                     styles.addToCartText,
                     !product.availability && styles.disabledText
                   ]}>
-                    {isSelected ? "Added" : "Add"}
+                    {isSelected ? t.added : t.add}
                   </Text>
                 )}
               </TouchableOpacity>
             </View>
           </View>
-        </Card>
+        </View>
       </TouchableOpacity>
     );
   };
@@ -370,14 +360,15 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
     return (
       <View style={styles.header}>
         <View style={styles.headerLeft}>
-          <Ionicons name={getTypeIcon()} size={24} color="#667eea" />
-          <Text style={styles.headerTitle}>{getTypeTitle()}</Text>
+          <View style={styles.headerWell}>
+            <Ionicons name={getTypeIcon()} size={22} color={SF.awning} />
+          </View>
+          <DisplayText style={styles.headerTitle} accessibilityRole="header">{getTypeTitle()}</DisplayText>
         </View>
         
         <View style={styles.headerRight}>
-          {renderConfidenceIndicator(recommendations.confidence)}
           <Text style={styles.countText}>
-            {recommendations.recommendations.length} items
+            {recommendations.recommendations.length} {t.items}
           </Text>
         </View>
       </View>
@@ -385,7 +376,8 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
   };
 
   const renderMetadata = () => {
-    if (compact || !recommendations) return null;
+    // Technical details (AI model, timing, "context used") are not for shopkeepers.
+    if (!SHOW_TECH_DETAILS || compact || !recommendations) return null;
 
     return (
       <View style={styles.metadata}>
@@ -415,7 +407,8 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
   };
 
   const renderSuggestions = () => {
-    if (compact || !recommendations?.suggestions || recommendations.suggestions.length === 0) {
+    // These chips had no action (tapping did nothing), so they are not shown.
+    if (!SHOW_SUGGESTION_CHIPS || compact || !recommendations?.suggestions || recommendations.suggestions.length === 0) {
       return null;
     }
 
@@ -436,8 +429,8 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
   if (isLoading) {
     return (
       <View style={[styles.container, styles.loadingContainer, style]}>
-        <ActivityIndicator size="large" color="#667eea" />
-        <Text style={styles.loadingText}>Loading AI recommendations...</Text>
+        <ActivityIndicator size="large" color={SF.awning} />
+        <Text style={styles.loadingText}>{t.loading}</Text>
       </View>
     );
   }
@@ -445,10 +438,10 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
   if (error) {
     return (
       <View style={[styles.container, styles.errorContainer, style]}>
-        <Ionicons name="alert-circle" size={48} color="#f44336" />
+        <Ionicons name="alert-circle" size={48} color={SF.danger} />
         <Text style={styles.errorText}>{error}</Text>
-        <Button mode="outlined" onPress={loadRecommendations} style={styles.retryButton}>
-          Retry
+        <Button mode="contained" onPress={loadRecommendations} style={styles.retryButton} contentStyle={{ minHeight: 52 }} buttonColor={SF.awning} textColor={SF.paper}>
+          {t.retry}
         </Button>
       </View>
     );
@@ -457,9 +450,9 @@ const AIRecommendations: React.FC<AIRecommendationsProps> = ({
   if (!recommendations || recommendations.recommendations.length === 0) {
     return (
       <View style={[styles.container, styles.emptyContainer, style]}>
-        <Ionicons name="search" size={48} color="#ccc" />
-        <Text style={styles.emptyText}>No recommendations available</Text>
-        <Text style={styles.emptySubtext}>Try adjusting your preferences or browse our catalog</Text>
+        <Ionicons name="search" size={48} color={SF.ink2} />
+        <Text style={styles.emptyText}>{t.noRecommendations}</Text>
+        <Text style={styles.emptySubtext}>{t.browseCatalog}</Text>
       </View>
     );
   }
@@ -489,7 +482,7 @@ const { width } = Dimensions.get('window');
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#f8f9fa',
+    backgroundColor: SF.wash,
   },
   loadingContainer: {
     justifyContent: 'center',
@@ -499,7 +492,7 @@ const styles = StyleSheet.create({
   loadingText: {
     marginTop: 16,
     fontSize: 16,
-    color: '#666',
+    color: SF.ink2,
   },
   errorContainer: {
     justifyContent: 'center',
@@ -509,7 +502,7 @@ const styles = StyleSheet.create({
   errorText: {
     marginTop: 16,
     fontSize: 16,
-    color: '#f44336',
+    color: SF.danger,
     textAlign: 'center',
   },
   retryButton: {
@@ -524,12 +517,12 @@ const styles = StyleSheet.create({
     marginTop: 16,
     fontSize: 18,
     fontWeight: '600',
-    color: '#333',
+    color: SF.cocoa,
   },
   emptySubtext: {
     marginTop: 8,
-    fontSize: 14,
-    color: '#666',
+    fontSize: 15,
+    color: SF.ink2,
     textAlign: 'center',
   },
   header: {
@@ -538,19 +531,27 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 16,
     paddingVertical: 12,
-    backgroundColor: '#fff',
+    backgroundColor: SF.paper,
     borderBottomWidth: 1,
-    borderBottomColor: '#e0e0e0',
+    borderBottomColor: SF.line,
   },
   headerLeft: {
     flexDirection: 'row',
     alignItems: 'center',
   },
   headerTitle: {
-    marginLeft: 8,
-    fontSize: 18,
-    fontWeight: '600',
-    color: '#333',
+    marginLeft: 10,
+    fontSize: 20,
+    lineHeight: 26,
+    color: SF.cocoa,
+  },
+  headerWell: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   headerRight: {
     alignItems: 'flex-end',
@@ -562,23 +563,23 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   confidenceText: {
-    fontSize: 12,
-    color: '#fff',
+    fontSize: 14,
+    color: SF.paper,
     fontWeight: '600',
   },
   countText: {
-    fontSize: 12,
-    color: '#666',
+    fontSize: 14,
+    color: SF.ink2,
   },
   metadata: {
     padding: 16,
-    backgroundColor: '#fff',
+    backgroundColor: SF.paper,
     borderBottomWidth: 1,
-    borderBottomColor: '#e0e0e0',
+    borderBottomColor: SF.line,
   },
   reasoning: {
     fontSize: 14,
-    color: '#333',
+    color: SF.cocoa,
     lineHeight: 20,
     marginBottom: 8,
   },
@@ -588,8 +589,8 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   metadataText: {
-    fontSize: 12,
-    color: '#666',
+    fontSize: 14,
+    color: SF.ink2,
   },
   contextContainer: {
     flexDirection: 'row',
@@ -598,17 +599,17 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   contextLabel: {
-    fontSize: 12,
-    color: '#666',
+    fontSize: 14,
+    color: SF.ink2,
     marginRight: 8,
   },
   contextChip: {
-    backgroundColor: '#e3f2fd',
+    backgroundColor: SF.cream,
     height: 24,
   },
   contextChipText: {
-    fontSize: 10,
-    color: '#1976d2',
+    fontSize: 14,
+    color: SF.awning,
   },
   scrollContainer: {
     flex: 1,
@@ -624,14 +625,14 @@ const styles = StyleSheet.create({
     marginRight: 12,
   },
   selectedProductCard: {
-    transform: [{ scale: 0.98 }],
+    opacity: 0.96,
   },
   card: {
-    elevation: 2,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 4,
+    backgroundColor: SF.paper,
+    borderRadius: RADIUS.lg,
+    borderWidth: 1,
+    borderColor: SF.line,
+    overflow: 'hidden',
   },
   cardContent: {
     flexDirection: 'row',
@@ -658,7 +659,7 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   placeholderImage: {
-    backgroundColor: '#f0f0f0',
+    backgroundColor: SF.cream,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -666,15 +667,15 @@ const styles = StyleSheet.create({
     position: 'absolute',
     top: 4,
     right: 4,
-    backgroundColor: '#f44336',
-    fontSize: 10,
+    backgroundColor: SF.danger,
+    fontSize: 14,
   },
   discountBadge: {
     position: 'absolute',
     top: 4,
     left: 4,
-    backgroundColor: '#4caf50',
-    fontSize: 10,
+    backgroundColor: SF.save,
+    fontSize: 14,
   },
   productInfo: {
     flex: 1,
@@ -683,19 +684,19 @@ const styles = StyleSheet.create({
   productName: {
     fontSize: 16,
     fontWeight: '600',
-    color: '#333',
+    color: SF.cocoa,
     marginBottom: 4,
   },
   compactProductName: {
-    fontSize: 14,
+    fontSize: 15,
     fontWeight: '600',
-    color: '#333',
+    color: SF.cocoa,
     marginBottom: 2,
   },
   productDescription: {
     fontSize: 14,
-    color: '#666',
-    lineHeight: 18,
+    color: SF.ink2,
+    lineHeight: 20,
     marginBottom: 8,
   },
   priceContainer: {
@@ -704,19 +705,17 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   price: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#333',
+    ...TYPE.priceSm,
+    color: SF.cocoa,
   },
   discountedPrice: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#4caf50',
+    ...TYPE.priceSm,
+    color: SF.cocoa,
     marginRight: 8,
   },
   originalPrice: {
     fontSize: 14,
-    color: '#999',
+    color: SF.ink2,
     textDecorationLine: 'line-through',
   },
   ratingContainer: {
@@ -727,11 +726,11 @@ const styles = StyleSheet.create({
   rating: {
     marginLeft: 4,
     fontSize: 14,
-    color: '#666',
+    color: SF.ink2,
   },
   reason: {
-    fontSize: 12,
-    color: '#667eea',
+    fontSize: 14,
+    color: SF.awning,
     fontStyle: 'italic',
     marginBottom: 8,
   },
@@ -740,12 +739,12 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   tag: {
-    backgroundColor: '#f0f0f0',
-    height: 20,
+    backgroundColor: SF.cream,
+    minHeight: 28,
   },
   tagText: {
-    fontSize: 10,
-    color: '#666',
+    fontSize: 14,
+    color: SF.ink2,
   },
   actionsContainer: {
     justifyContent: 'center',
@@ -755,47 +754,50 @@ const styles = StyleSheet.create({
   addToCartButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#667eea',
+    backgroundColor: SF.awning,
     paddingHorizontal: 12,
     paddingVertical: 8,
-    borderRadius: 16,
+    borderRadius: RADIUS.md,
+    minHeight: MIN_TOUCH,
+    minWidth: MIN_TOUCH,
+    justifyContent: 'center',
   },
   disabledButton: {
-    backgroundColor: '#e0e0e0',
+    backgroundColor: SF.line,
   },
   addToCartText: {
     marginLeft: 4,
-    fontSize: 12,
-    color: '#fff',
+    fontSize: 16,
+    color: SF.paper,
     fontWeight: '600',
   },
   disabledText: {
-    color: '#ccc',
+    color: SF.ink2,
   },
   suggestionsContainer: {
     padding: 16,
-    backgroundColor: '#fff',
+    backgroundColor: SF.paper,
     borderTopWidth: 1,
-    borderTopColor: '#e0e0e0',
+    borderTopColor: SF.line,
   },
   suggestionsTitle: {
     fontSize: 16,
     fontWeight: '600',
-    color: '#333',
+    color: SF.cocoa,
     marginBottom: 12,
   },
   suggestionChip: {
-    backgroundColor: '#f8f9fa',
+    backgroundColor: SF.wash,
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: 16,
     marginRight: 8,
     borderWidth: 1,
-    borderColor: '#e0e0e0',
+    borderColor: SF.line,
   },
   suggestionText: {
     fontSize: 14,
-    color: '#667eea',
+    color: SF.awning,
   },
 });
 

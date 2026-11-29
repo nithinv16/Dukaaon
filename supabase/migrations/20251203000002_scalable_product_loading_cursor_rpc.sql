@@ -35,7 +35,7 @@ RETURNS TABLE (
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
-AS $
+AS $$
 DECLARE
   v_actual_count integer;
 BEGIN
@@ -89,7 +89,7 @@ BEGIN
   FROM temp_products tp
   LIMIT p_limit;
 END;
-$;
+$$;
 
 -- Grant execute permission
 GRANT EXECUTE ON FUNCTION get_products_cursor TO authenticated;
@@ -99,7 +99,7 @@ GRANT EXECUTE ON FUNCTION get_products_cursor TO anon;
 COMMENT ON FUNCTION get_products_cursor IS 'Cursor-based pagination for products with O(1) performance regardless of page number';
 
 -- Log the migration completion
-DO $
+DO $$
 BEGIN
     RAISE NOTICE 'Created get_products_cursor RPC function for cursor-based pagination';
-END $;
+END $$;

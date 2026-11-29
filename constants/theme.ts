@@ -37,6 +37,21 @@ export const COLORS = {
   success: '#4CAF50',
   info: '#2196F3',
   black: '#000000',
+  // Accessible variants (WCAG AA, >= 4.5:1 on white). Users skew 50+, so use these
+  // for any text, and for buttons that carry white text:
+  // - orangeDark: primary buttons with white labels (5.0:1). Keep `orange` for
+  //   decorative fills, icons and badges without text.
+  // - orangeText: orange-coloured text/links on white (6.3:1).
+  orangeDark: '#B35400',
+  orangeText: '#9A4800',
+  orangeTint: '#FFF1E3',
+  text: '#1A1A1A',
+  // Secondary text. Do not use greys lighter than this for readable text.
+  textSecondary: '#555555',
+  errorText: '#C62828',
+  successText: '#2E7D32',
+  // Minimum touch target for these users (Android guideline is 48dp).
+  minTouch: 48,
 };
 
 export const theme = {

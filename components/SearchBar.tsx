@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { View, StyleSheet } from 'react-native';
 import { Searchbar, IconButton } from 'react-native-paper';
 import { useRouter } from 'expo-router';
+import { translateNow } from '../utils/userFacingError';
 
 interface SearchBarProps {
   placeholder?: string;
@@ -28,12 +29,16 @@ export function SearchBar({ placeholder = 'Search...' }: SearchBarProps) {
         clearButtonMode="while-editing"
         icon="magnify"
       />
+      {/* This button runs the typed search, so it shows a search icon (it used to
+          show a microphone, which suggested voice search). */}
       <IconButton 
-        icon="microphone" 
-        size={24} 
+        icon="magnify" 
+        size={26} 
         onPress={handleSearch}
         style={styles.voiceButton}
-        iconColor="#FF7D00"
+        iconColor="#FFFFFF"
+        containerColor="#B35400"
+        accessibilityLabel={translateNow('Search')}
       />
     </View>
   );
@@ -54,5 +59,7 @@ const styles = StyleSheet.create({
   },
   voiceButton: {
     marginLeft: 4,
+    width: 48,
+    height: 48,
   },
 }); 

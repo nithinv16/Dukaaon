@@ -1,7 +1,19 @@
 import React from 'react';
 import { View, StyleSheet } from 'react-native';
-import { TextInput, HelperText } from 'react-native-paper';
+import { KycTextField } from './KycTextField';
+import { SPACE } from '../../constants/shopfront';
 import { BusinessDetails } from '../../types/kyc';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+
+// Bundled in constants/translations/auth.ts.
+const TEXTS = {
+  shopName: 'Shop Name',
+  streetAddress: 'Street Address',
+  city: 'City',
+  state: 'State',
+  pinCode: 'PIN Code',
+  gstinOptional: 'GSTIN (Optional)',
+};
 
 interface BusinessFormProps {
   values: BusinessDetails;
@@ -10,6 +22,7 @@ interface BusinessFormProps {
 }
 
 export function BusinessForm({ values, onChange, errors }: BusinessFormProps) {
+  const { t } = useInstantTranslation(TEXTS);
   const handleChange = (field: keyof BusinessDetails, value: string) => {
     if (field === 'address') {
       const [key, val] = value.split(':');
@@ -30,59 +43,45 @@ export function BusinessForm({ values, onChange, errors }: BusinessFormProps) {
 
   return (
     <View style={styles.container}>
-      <TextInput
-        mode="outlined"
-        label="Shop Name"
+      <KycTextField
+        label={t.shopName}
         value={values.shopName}
         onChangeText={(value) => handleChange('shopName', value)}
-        error={!!errors.shopName}
+        error={errors.shopName}
       />
-      {errors.shopName && <HelperText type="error">{errors.shopName}</HelperText>}
 
-      <TextInput
-        mode="outlined"
-        label="Street Address"
+      <KycTextField
+        label={t.streetAddress}
         value={values.address.street}
         onChangeText={(value) => handleChange('address', `street:${value}`)}
-        error={!!errors.address}
-        style={styles.input}
       />
 
-      <TextInput
-        mode="outlined"
-        label="City"
+      <KycTextField
+        label={t.city}
         value={values.address.city}
         onChangeText={(value) => handleChange('address', `city:${value}`)}
-        error={!!errors.address}
-        style={styles.input}
       />
 
-      <TextInput
-        mode="outlined"
-        label="State"
+      <KycTextField
+        label={t.state}
         value={values.address.state}
         onChangeText={(value) => handleChange('address', `state:${value}`)}
-        error={!!errors.address}
-        style={styles.input}
       />
 
-      <TextInput
-        mode="outlined"
-        label="PIN Code"
+      <KycTextField
+        label={t.pinCode}
         value={values.address.pincode}
-        onChangeText={(value) => handleChange('address', `pincode:${value}`)}
+        onChangeText={(value) => handleChange('address', `pincode:${value.replace(/\D/g, '').slice(0, 6)}`)}
         keyboardType="number-pad"
-        error={!!errors.address}
-        style={styles.input}
+        maxLength={6}
+        error={errors.address}
       />
-      {errors.address && <HelperText type="error">{errors.address}</HelperText>}
 
-      <TextInput
-        mode="outlined"
-        label="GSTIN (Optional)"
+      <KycTextField
+        label={t.gstinOptional}
         value={values.gstin}
-        onChangeText={(value) => handleChange('gstin', value)}
-        style={styles.input}
+        onChangeText={(value) => handleChange('gstin', value.toUpperCase())}
+        autoCapitalize="characters"
       />
     </View>
   );
@@ -90,9 +89,6 @@ export function BusinessForm({ values, onChange, errors }: BusinessFormProps) {
 
 const styles = StyleSheet.create({
   container: {
-    marginBottom: 24,
-  },
-  input: {
-    marginTop: 12,
+    marginBottom: SPACE.xl,
   },
 });

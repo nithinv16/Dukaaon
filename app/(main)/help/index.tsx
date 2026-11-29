@@ -1,78 +1,57 @@
-import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, ScrollView, Linking, BackHandler } from 'react-native';
-import { Text, Card, IconButton, List, Button } from 'react-native-paper';
+import React, { useEffect } from 'react';
+import { View, Text, StyleSheet, ScrollView, Linking, BackHandler } from 'react-native';
 import { useRouter } from 'expo-router';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import { useLanguage } from '../../../contexts/LanguageContext';
-import { translationService } from '../../../services/translationService';
 import { useEdgeToEdge } from '../../../utils/android15EdgeToEdge';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
+import { SUPPORT_EMAIL, SUPPORT_PHONE, callSupport, whatsappSupport } from '../../../constants/support';
+import { SF, SPACE, TYPE } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import {
+  GroupTitle,
+  NAV_CLEARANCE,
+  PrimaryButton,
+  RowDivider,
+  SecondaryButton,
+  TaskHeader,
+} from '../../../components/settings/AccountUI';
 
 interface FAQItem {
   question: string;
   answer: string;
 }
 
+// Module-level so useInstantTranslation gets a stable object. All of these have
+// bundled translations in constants/translations/account.ts.
+const HELP_TEXTS = {
+  helpSupport: 'Help & Support',
+  contactUs: 'Contact Us',
+  contactUsHint: 'Talk to us for any problem with orders, payments or your account.',
+  callSupport: 'Call Support',
+  whatsappSupport: 'WhatsApp Support',
+  email: 'Email',
+  goBack: 'Go back',
+  frequentlyAskedQuestions: 'Frequently Asked Questions',
+  faq1Question: 'How do I get started with Dukaaon?',
+  faq1Answer: 'Finish your KYC, then browse products from wholesalers near you and place your order.',
+  faq2Question: 'What is Scredit Score?',
+  faq2Answer: 'Scredit Score is our score for your shop. It shows how well you pay on time and helps decide how much credit you can get.',
+  faq3Question: 'How can I improve my Scredit Score?',
+  faq3Answer: 'Pay on time, do not use up your full credit limit, and keep ordering regularly.',
+  faq4Question: 'How long does KYC verification take?',
+  faq4Answer: 'We usually check your documents in 1–2 days after you upload all of them.',
+};
+
 export default function Help() {
   const router = useRouter();
-  const { currentLanguage } = useLanguage();
-  const supportEmail = 'support@dukaaon.in';
-  const supportPhone = '+918089668552';
-  
+  // Contact buttons never wait for translations: English shows first and is
+  // replaced as soon as the translated text is ready.
+  const { t } = useInstantTranslation(HELP_TEXTS);
+
   // Add edge-to-edge support for proper bottom navigation spacing
   const { insets } = useEdgeToEdge({ statusBarStyle: 'dark' });
-  
+
   // Calculate bottom navigation height including safe area
   const bottomNavHeight = 60 + insets.bottom;
-
-  // Original texts for translation
-  const originalTexts = {
-    helpSupport: 'Help & Support',
-    contactUs: 'Contact Us',
-    call: 'Call',
-    email: 'Email',
-    frequentlyAskedQuestions: 'Frequently Asked Questions',
-    faq1Question: 'How do I get started with Dukaan?',
-    faq1Answer: 'Complete your KYC verification and start exploring products from various wholesalers.',
-    faq2Question: 'What is Scredit Score?',
-    faq2Answer: 'Scredit Score is our proprietary credit rating system that helps determine your creditworthiness.',
-    faq3Question: 'How can I improve my Scredit Score?',
-    faq3Answer: 'Maintain timely payments, keep a good credit utilization ratio, and maintain regular business activity.',
-    faq4Question: 'How long does KYC verification take?',
-    faq4Answer: 'KYC verification typically takes 24-48 hours after submission of all required documents.'
-  };
-
-  // State for translations
-  const [translations, setTranslations] = useState(originalTexts);
-  const [isLoading, setIsLoading] = useState(false);
-
-  // Load translations when language changes
-  useEffect(() => {
-    const loadTranslations = async () => {
-      if (currentLanguage === 'en') {
-        setTranslations(originalTexts);
-        return;
-      }
-
-      setIsLoading(true);
-      try {
-        const translationPromises = Object.entries(originalTexts).map(async ([key, value]) => {
-          const result = await translationService.translateText(value, currentLanguage);
-          return [key, result.translatedText || value];
-        });
-
-        const translatedEntries = await Promise.all(translationPromises);
-        const newTranslations = Object.fromEntries(translatedEntries);
-        setTranslations(newTranslations);
-      } catch (error) {
-        console.error('Error loading translations:', error);
-        setTranslations(originalTexts);
-      } finally {
-        setIsLoading(false);
-      }
-    };
-
-    loadTranslations();
-  }, [currentLanguage]);
 
   // Handle back button navigation for help screen
   useEffect(() => {
@@ -92,152 +71,123 @@ export default function Help() {
   }, [router]);
 
   const faqs: FAQItem[] = [
-    {
-      question: translations.faq1Question,
-      answer: translations.faq1Answer,
-    },
-    {
-      question: translations.faq2Question,
-      answer: translations.faq2Answer,
-    },
-    {
-      question: translations.faq3Question,
-      answer: translations.faq3Answer,
-    },
-    {
-      question: translations.faq4Question,
-      answer: translations.faq4Answer,
-    },
+    { question: t.faq1Question, answer: t.faq1Answer },
+    { question: t.faq2Question, answer: t.faq2Answer },
+    { question: t.faq3Question, answer: t.faq3Answer },
+    { question: t.faq4Question, answer: t.faq4Answer },
   ];
 
-  const handleCall = () => {
-    Linking.openURL(`tel:${supportPhone}`);
-  };
-
   const handleEmail = () => {
-    Linking.openURL(`mailto:${supportEmail}`);
+    Linking.openURL(`mailto:${SUPPORT_EMAIL}`).catch(() => {});
   };
 
   return (
-    <SafeAreaView style={styles.safeArea}>
-      <View style={styles.header}>
-        <IconButton 
-          icon="arrow-left" 
-          onPress={() => router.back()}
-        />
-        <Text variant="titleLarge" style={styles.headerTitle}>{translations.helpSupport}</Text>
-        <View style={styles.headerRight} />
-      </View>
+    <View style={styles.safeArea}>
+      <TaskHeader title={t.helpSupport} onBack={() => router.back()} backLabel={t.goBack} />
 
-      <ScrollView 
+      <ScrollView
         style={styles.scrollView}
-        contentContainerStyle={[styles.scrollContent, { paddingBottom: bottomNavHeight + 20 }]}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: Math.max(NAV_CLEARANCE, bottomNavHeight + 20) }]}
         showsVerticalScrollIndicator={true}
       >
-        <Card style={styles.contactCard}>
-          <Card.Content>
-            <Text variant="titleMedium" style={styles.sectionTitle}>{translations.contactUs}</Text>
-            <View style={styles.contactButtons}>
-              <Button 
-                mode="contained" 
-                icon="phone" 
-                onPress={handleCall}
-                style={[styles.contactButton, { marginRight: 8 }]}
-                disabled={isLoading}
-              >
-                {translations.call}
-              </Button>
-              <Button 
-                mode="contained" 
-                icon="email" 
-                onPress={handleEmail}
-                style={styles.contactButton}
-                disabled={isLoading}
-              >
-                {translations.email}
-              </Button>
-            </View>
-          </Card.Content>
-        </Card>
+        {/* Contact: big, plain buttons. A person is always one tap away. */}
+        <View style={styles.contact}>
+          <DisplayText style={styles.sectionTitle} accessibilityRole="header">{t.contactUs}</DisplayText>
+          <Text style={styles.contactHint}>{t.contactUsHint}</Text>
+          <PrimaryButton
+            label={t.callSupport}
+            icon="phone"
+            onPress={callSupport}
+            accessibilityHint={SUPPORT_PHONE}
+            style={styles.contactButton}
+          />
+          <SecondaryButton
+            label={t.whatsappSupport}
+            icon="whatsapp"
+            onPress={() => whatsappSupport()}
+            style={styles.contactButton}
+          />
+          <SecondaryButton
+            label={t.email}
+            icon="email-outline"
+            onPress={handleEmail}
+            accessibilityHint={SUPPORT_EMAIL}
+            style={styles.contactButton}
+          />
+          <Text style={styles.contactDetails}>{SUPPORT_PHONE}  •  {SUPPORT_EMAIL}</Text>
+        </View>
 
-        <Text variant="titleMedium" style={styles.faqTitle}>{translations.frequentlyAskedQuestions}</Text>
+        <View style={styles.band} />
+
+        <GroupTitle>{t.frequentlyAskedQuestions}</GroupTitle>
         {faqs.map((faq, index) => (
-          <Card key={index} style={styles.faqCard}>
-            <Card.Content>
-              <Text variant="titleMedium" style={styles.question}>
-                {faq.question}
-              </Text>
-              <Text variant="bodyMedium" style={styles.answer}>
-                {faq.answer}
-              </Text>
-            </Card.Content>
-          </Card>
+          <View key={index}>
+            <View style={styles.faq}>
+              <Text style={styles.question}>{faq.question}</Text>
+              <Text style={styles.answer}>{faq.answer}</Text>
+            </View>
+            {index < faqs.length - 1 && <RowDivider inset={SPACE.lg} />}
+          </View>
         ))}
       </ScrollView>
-    </SafeAreaView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: '#fff',
-  },
-  container: {
-    flex: 1,
-    backgroundColor: '#fff',
-  },
-  header: {
-    height: 56,
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderBottomWidth: 1,
-    borderBottomColor: '#e0e0e0',
-    paddingHorizontal: 8,
-  },
-  headerTitle: {
-    flex: 1,
-    textAlign: 'center',
-    fontWeight: '600',
-  },
-  headerRight: {
-    width: 48,
+    backgroundColor: SF.paper,
   },
   scrollView: {
     flex: 1,
   },
   scrollContent: {
-    padding: 20,
+    paddingTop: SPACE.sm,
   },
-  contactCard: {
-    marginBottom: 24,
-    elevation: 2,
+  contact: {
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.md,
+    paddingBottom: SPACE.lg,
   },
   sectionTitle: {
-    marginBottom: 16,
-    fontWeight: '600',
+    fontSize: 20,
+    lineHeight: 26,
+    color: SF.cocoa,
   },
-  contactButtons: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
+  contactHint: {
+    ...TYPE.body,
+    color: SF.ink2,
+    marginTop: 2,
+    marginBottom: SPACE.lg,
   },
   contactButton: {
-    flex: 1,
-    borderRadius: 20,
+    minHeight: 56,
+    marginBottom: SPACE.md,
   },
-  faqTitle: {
-    marginBottom: 16,
-    fontWeight: '600',
+  contactDetails: {
+    ...TYPE.meta,
+    color: SF.ink2,
+    textAlign: 'center',
+    marginTop: SPACE.xs,
   },
-  faqCard: {
-    marginBottom: 12,
-    elevation: 2,
+  band: {
+    height: 6,
+    backgroundColor: SF.wash,
+  },
+  faq: {
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.md,
   },
   question: {
-    marginBottom: 8,
-    fontWeight: '600',
+    ...TYPE.bodyStrong,
+    fontSize: 17,
+    lineHeight: 23,
+    color: SF.cocoa,
+    marginBottom: 6,
   },
   answer: {
-    color: '#666',
+    ...TYPE.body,
+    color: SF.ink,
   },
 });

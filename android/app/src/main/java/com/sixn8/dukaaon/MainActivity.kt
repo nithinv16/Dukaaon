@@ -6,6 +6,9 @@ import androidx.core.view.WindowCompat
 
 import android.os.Build
 import android.os.Bundle
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
+import com.facebook.react.modules.core.PermissionListener
 
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
@@ -27,6 +30,31 @@ class MainActivity : ReactActivity() {
     SplashScreenManager.registerOnActivity(this)
     // @generated end expo-splashscreen
     super.onCreate(null)
+  }
+
+  /**
+   * React Native 0.79's ReactActivityDelegate only delivers a permission result
+   * from onResume(). When every permission asked for is already granted, newer
+   * Android answers without pausing the activity, so onResume() never runs and
+   * the request hangs: the shop-photo camera never opened, and any
+   * request*PermissionsAsync for a granted permission never resolved.
+   * Answer those requests directly; anything not yet granted still goes to the
+   * system dialog through React Native as before.
+   */
+  override fun requestPermissions(
+      permissions: Array<String>,
+      requestCode: Int,
+      listener: PermissionListener?
+  ) {
+    val allGranted = permissions.isNotEmpty() && permissions.all {
+      ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+    }
+    if (listener != null && allGranted) {
+      val results = IntArray(permissions.size) { PackageManager.PERMISSION_GRANTED }
+      window.decorView.post { listener.onRequestPermissionsResult(requestCode, permissions, results) }
+      return
+    }
+    super.requestPermissions(permissions, requestCode, listener)
   }
 
   /**

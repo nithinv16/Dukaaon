@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef, memo } from 'react';
 import { View, StyleSheet, FlatList, ActivityIndicator, RefreshControl, Platform, Image, TouchableOpacity, Alert } from 'react-native';
 import { Text, Card, Button, IconButton, Searchbar, FAB, Menu, Portal, Modal } from 'react-native-paper';
 import { useRouter } from 'expo-router';
+import { useFocusEffect } from '@react-navigation/native';
 import { supabase } from '../../../../services/supabase/supabase';
 import { supabaseConfig, supabaseAuthStorageKey } from '../../../../config/secrets';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -13,6 +14,7 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { SystemStatusBar } from '../../../../components/SystemStatusBar';
 import { VariantService, ProductWithVariants, processProductsForDisplay } from '../../../../services/products/VariantService';
+import { userFacingError } from '../../../../utils/userFacingError';
 
 // --- Wholesaler Premium Theme ---
 // --- Wholesaler Premium Theme (Navy/Teal) ---
@@ -39,7 +41,7 @@ interface Product {
   stock_available: number;
   min_quantity: number;
   image_url: string;
-  status: 'active' | 'inactive';
+  status: string;
   has_variants?: boolean;
   variant_display_type?: 'grouped' | 'separate';
   variants?: any[];
@@ -47,6 +49,20 @@ interface Product {
 }
 
 const PAGE_SIZE = 20;
+// "Delete" hides a product instead of removing the row: cart_items keeps a
+// foreign key to products (and to product_variants) with no ON DELETE action,
+// so a real DELETE fails whenever any retailer has the item in their cart.
+// 'discontinued' is the status every retailer query hides (Home carousels only
+// show 'available'; the category screen, seller profile and
+// search_products_ranked exclude 'discontinued'), and is_active=false hides it
+// on the screens that gate on is_active. The seller's own list skips it too.
+const HIDDEN_STATUS = 'discontinued';
+// products.status uses both 'available' (retailer convention) and 'active'.
+const isActiveStatus = (status?: string | null) =>
+  ['available', 'active'].includes(String(status || '').toLowerCase());
+// Variants hidden by "Delete" are is_active=false; keep them off the list.
+const visibleVariants = (variants?: any[]) =>
+  (variants || []).filter((v: any) => v && v.is_active !== false);
 
 // --- Stock Status Badge ---
 const StockBadge = ({ stock, minStock }: { stock: number; minStock: number }) => {
@@ -100,11 +116,11 @@ const ProductCard = memo(({
           {/* Status Overlay */}
           <View style={[
             styles.statusOverlay,
-            { backgroundColor: product.status === 'active' ? THEME.success + '20' : THEME.textSecondary + '20' }
+            { backgroundColor: isActiveStatus(product.status) ? THEME.success + '20' : THEME.textSecondary + '20' }
           ]}>
             <View style={[
               styles.statusDot,
-              { backgroundColor: product.status === 'active' ? THEME.success : THEME.textSecondary }
+              { backgroundColor: isActiveStatus(product.status) ? THEME.success : THEME.textSecondary }
             ]} />
           </View>
           {/* Variant Badge */}
@@ -183,7 +199,7 @@ export default function ProductManagement() {
   // Data state
   const [products, setProducts] = useState<Product[]>([]);
   const [totalCount, setTotalCount] = useState(0);
-  const [loading, setLoading] = useState(false); // Start false - will be true only when actually fetching
+  const [loading, setLoading] = useState(true); // Start true so the empty state doesn't flash before the first load finishes.
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
@@ -215,7 +231,7 @@ export default function ProductManagement() {
     stock: 'Stock',
     status: 'Status',
     deleteProduct: 'Delete Product?',
-    deleteConfirmation: 'This action cannot be undone. Are you sure you want to delete this product?',
+    deleteConfirmation: 'Retailers will no longer see this product. You can add it again later.',
     cancel: 'Cancel',
     loadingMore: 'Loading more...',
     totalProducts: 'products'
@@ -263,7 +279,7 @@ export default function ProductManagement() {
 
         // Build URL with query parameters
         // Updated to include variant fields and relation with explicit FK
-        let url = `${supabaseConfig.url}/rest/v1/products?select=id,name,category,price,stock_available,min_quantity,image_url,status,has_variants,variant_display_type,variants:product_variants!product_variants_product_id_fkey(*)&seller_id=eq.${user?.id}&order=created_at.desc`;
+        let url = `${supabaseConfig.url}/rest/v1/products?select=id,name,category,price,stock_available,min_quantity,image_url,status,has_variants,variant_display_type,variants:product_variants!product_variants_product_id_fkey(*)&seller_id=eq.${user?.id}&status=neq.${HIDDEN_STATUS}&order=created_at.desc`;
 
         // Add search filter
         if (debouncedSearch) {
@@ -305,7 +321,8 @@ export default function ProductManagement() {
 
         // Flatten products and variants into individual cards
         const flattenedProducts: Product[] = [];
-        for (const product of (data || [])) {
+        for (const rawProduct of (data || [])) {
+          const product = { ...rawProduct, variants: visibleVariants(rawProduct.variants) };
           // Always add the main product
           flattenedProducts.push(product);
 
@@ -367,7 +384,7 @@ export default function ProductManagement() {
           translationService.translateText('Stock', currentLanguage),
           translationService.translateText('Status', currentLanguage),
           translationService.translateText('Delete Product?', currentLanguage),
-          translationService.translateText('This action cannot be undone. Are you sure you want to delete this product?', currentLanguage),
+          translationService.translateText('Retailers will no longer see this product. You can add it again later.', currentLanguage),
           translationService.translateText('Cancel', currentLanguage)
         ]);
 
@@ -418,6 +435,7 @@ export default function ProductManagement() {
         .from('products')
         .select('id, name, category, price, stock_available, min_quantity, image_url, status, has_variants, variant_display_type, variants:product_variants!product_variants_product_id_fkey(*)', { count: 'exact' })
         .eq('seller_id', user?.id)
+        .neq('status', HIDDEN_STATUS)
         .order('created_at', { ascending: false })
         .range(offset, offset + PAGE_SIZE - 1);
 
@@ -434,7 +452,8 @@ export default function ProductManagement() {
 
       // Flatten products and variants into individual cards
       const flattenedProducts: Product[] = [];
-      for (const product of fetchedData) {
+      for (const rawProduct of fetchedData) {
+        const product = { ...(rawProduct as any), variants: visibleVariants((rawProduct as any).variants) };
         // Always add the main product
         flattenedProducts.push(product as Product);
 
@@ -504,6 +523,20 @@ export default function ProductManagement() {
     fetchProducts(true);
   }, [fetchProducts]);
 
+  // Coming back from Add / Edit product must show the change: reload quietly
+  // when the list is focused again (the first load is done by the effect above).
+  const focusedOnceRef = useRef(false);
+  useFocusEffect(
+    useCallback(() => {
+      if (!focusedOnceRef.current) {
+        focusedOnceRef.current = true;
+        return;
+      }
+      pageRef.current = 0;
+      setHasMore(true);
+      fetchProducts(true);
+    }, [fetchProducts])
+  );
   const handleLoadMore = useCallback(() => {
     if (!loadingMore && hasMore && !loading) {
       fetchProducts(false);
@@ -513,62 +546,67 @@ export default function ProductManagement() {
   const handleDeleteProduct = async () => {
     if (!selectedProduct) return;
 
+    // Hide rather than DELETE (see HIDDEN_STATUS). The update is filtered by id
+    // AND seller_id and returns the changed row, so the card is removed only
+    // when the database confirms a row was hidden.
+    const isVariant = (selectedProduct as any)._isVariant;
+    const variantId = (selectedProduct as any)._variantId;
+    const parentProductId = (selectedProduct as any)._parentProductId;
+    const failMessage = 'Could not delete this product. Please try again.';
+
     try {
-      // Check if this is a variant (has _isVariant flag)
-      const isVariant = (selectedProduct as any)._isVariant;
-      const variantId = (selectedProduct as any)._variantId;
-      const parentProductId = (selectedProduct as any)._parentProductId;
+      let hiddenRows: { id: string }[] | null = null;
 
-      console.log('Delete attempt:', {
-        isVariant,
-        variantId,
-        parentProductId,
-        productId: selectedProduct.id,
-        userId: user?.id
-      });
-
-      if (isVariant && variantId) {
-        // Delete from product_variants table
-        console.log('Deleting variant:', variantId);
-        const { data, error, count } = await supabase
+      if (isVariant && variantId && parentProductId) {
+        // cart_items.variant_id has the same no-ON-DELETE foreign key, so the
+        // variant is switched off (as VariantService.deleteVariant does) instead.
+        // RLS lets a seller update only variants of their own products; the
+        // parent id filter keeps the update scoped to this product.
+        const { data, error } = await supabase
           .from('product_variants')
-          .delete()
+          .update({ is_active: false, updated_at: new Date().toISOString() })
           .eq('id', variantId)
-          .select();
-
-        console.log('Variant delete result:', { data, error, count });
+          .eq('product_id', parentProductId)
+          .select('id');
         if (error) throw error;
+        hiddenRows = data;
       } else {
-        // Delete from products table - include seller_id for RLS policy
-        console.log('Deleting product:', selectedProduct.id, 'for seller:', user?.id);
-        const { data, error, count } = await supabase
+        const { data, error } = await supabase
           .from('products')
-          .delete()
+          .update({ is_active: false, status: HIDDEN_STATUS, updated_at: new Date().toISOString() })
           .eq('id', selectedProduct.id)
           .eq('seller_id', user?.id)
-          .select();
-
-        console.log('Product delete result:', { data, error, count });
+          .select('id');
         if (error) throw error;
-
-        if (!data || data.length === 0) {
-          console.warn('No rows were deleted - product may not exist or RLS policy blocked deletion');
-        }
+        hiddenRows = data;
       }
 
-      // Remove from local state - for variants, also remove the parent if it has no other variants
-      setProducts(prev => prev.filter(p => p.id !== selectedProduct.id));
+      if (!hiddenRows || hiddenRows.length === 0) {
+        console.warn('Product hide: no row was updated', { productId: selectedProduct.id, isVariant });
+        Alert.alert('', userFacingError(null, failMessage));
+        return;
+      }
+
+      // A hidden product takes its variant cards with it.
+      const removedId = selectedProduct.id;
+      const isRemoved = (p: Product) =>
+        p.id === removedId || (!isVariant && (p as any)._parentProductId === removedId);
+      const removedCount = products.filter(isRemoved).length;
+      setProducts(prev =>
+        prev
+          .filter(p => !isRemoved(p))
+          .map(p =>
+            isVariant && p.id === parentProductId
+              ? { ...p, variants: (p.variants || []).filter((v: any) => v.id !== variantId) }
+              : p
+          )
+      );
+      setTotalCount(count => Math.max(0, count - removedCount));
       setDeleteModalVisible(false);
       setSelectedProduct(null);
-      console.log('Product deleted successfully from local state');
     } catch (error: any) {
-      console.error('Error deleting product:', error);
-      // Show user-friendly error
-      Alert.alert(
-        'Delete Failed',
-        error?.message || 'Failed to delete product. Please try again.',
-        [{ text: 'OK' }]
-      );
+      console.warn('Error hiding product:', error);
+      Alert.alert('', userFacingError(error, failMessage));
     }
   };
 

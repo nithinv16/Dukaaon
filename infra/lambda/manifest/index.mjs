@@ -36,12 +36,18 @@ import {
   validateRequest,
   normalizeHeaders,
 } from './protocol.mjs';
+import { verifyApproval } from './approval.mjs';
 
 const REGION = process.env.AWS_REGION;
 const BUCKET = process.env.UPDATES_BUCKET;
 const CODE_SIGNING_ENABLED = process.env.CODE_SIGNING_ENABLED === 'true';
 const CODE_SIGNING_SECRET = process.env.CODE_SIGNING_SECRET;
 const CODE_SIGNING_KEY_ID = process.env.CODE_SIGNING_KEY_ID || 'main';
+
+// Secrets Manager entry holding the release-approval shared secret. The publish
+// role must NOT have access to it: that separation is the whole point. See
+// approval.mjs for why signing on demand without it was not worth a private key.
+const RELEASE_APPROVAL_SECRET = process.env.RELEASE_APPROVAL_SECRET;
 
 const s3 = new S3Client({ region: REGION });
 const secrets = new SecretsManagerClient({ region: REGION });
@@ -50,6 +56,23 @@ const secrets = new SecretsManagerClient({ region: REGION });
 // This endpoint is hit on every app launch, so a per-request secret fetch would be
 // both slow and needlessly expensive.
 let cachedPrivateKey = null;
+let cachedApprovalSecret = null;
+
+/**
+ * The approval secret, cached like the private key. Returns null when it is not
+ * configured, which callers treat as "cannot verify, therefore cannot sign".
+ */
+async function getApprovalSecret() {
+  if (cachedApprovalSecret !== null) return cachedApprovalSecret;
+  if (!RELEASE_APPROVAL_SECRET) return null;
+
+  const result = await secrets.send(
+    new GetSecretValueCommand({ SecretId: RELEASE_APPROVAL_SECRET })
+  );
+
+  cachedApprovalSecret = (result.SecretString ?? '').trim();
+  return cachedApprovalSecret || null;
+}
 
 async function getPrivateKey() {
   if (cachedPrivateKey) return cachedPrivateKey;
@@ -94,17 +117,56 @@ async function signatureHeaderFor(body) {
   });
 }
 
-async function getJsonObject(key) {
+async function getObjectText(key) {
   try {
     const result = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
-    const text = await result.Body.transformToString('utf8');
-    return JSON.parse(text);
+    return await result.Body.transformToString('utf8');
   } catch (error) {
     if (error?.name === 'NoSuchKey' || error?.$metadata?.httpStatusCode === 404) {
       return null;
     }
     throw error;
   }
+}
+
+async function getJsonObject(key) {
+  const text = await getObjectText(key);
+  return text === null ? null : JSON.parse(text);
+}
+
+/**
+ * Decide whether these exact bytes are allowed to be signed.
+ *
+ * Returns null when signing may proceed, or a reason string when it may not.
+ * Called only on the signing path: an unsigned response carries no authenticity
+ * claim, so there is nothing for an approval to protect.
+ */
+async function approvalFailureReason({ approvalKey, body, updateId, platform, runtimeVersion }) {
+  const secret = await getApprovalSecret();
+  const approval = await getJsonObject(approvalKey);
+  const verdict = verifyApproval({
+    approval,
+    body,
+    updateId,
+    platform,
+    runtimeVersion,
+    secret,
+  });
+  return verdict.ok ? null : verdict.reason;
+}
+
+/**
+ * "No update available." Used when an update exists but is not approved: clients
+ * keep running the bundle they already have, which is the safe outcome. A hard
+ * error here would surface on the app launch path for every user.
+ */
+function noUpdateAvailable() {
+  return {
+    statusCode: 204,
+    headers: commonHeaders(),
+    body: '',
+    isBase64Encoded: false,
+  };
 }
 
 function response(statusCode, headers, body) {
@@ -162,9 +224,32 @@ export async function handler(event) {
   }
 
   try {
-    const rollback = await getJsonObject(`${prefix}/rollback.json`);
+    const rollbackText = await getObjectText(`${prefix}/rollback.json`);
+    const rollback = rollbackText === null ? null : JSON.parse(rollbackText);
 
     if (rollback) {
+      // A rollback directive is signed too, so it needs the same approval as a
+      // forward update. Otherwise the publish role alone could force every
+      // installed client back to its embedded bundle.
+      if (clientWantsSignature) {
+        const reason = await approvalFailureReason({
+          approvalKey: `${prefix}/rollback.approval.json`,
+          body: rollbackText,
+          updateId: 'rollBackToEmbedded',
+          platform,
+          runtimeVersion,
+        });
+
+        if (reason) {
+          console.error('[manifest] refusing to sign an unapproved rollback', {
+            platform,
+            runtimeVersion,
+            reason,
+          });
+          return noUpdateAvailable();
+        }
+      }
+
       // Emergency lever: discard downloaded updates and run the bundle embedded in
       // the installed binary. Only expressible as a directive, so multipart only.
       const format = negotiateContentType(headers['accept'], true);
@@ -227,6 +312,30 @@ export async function handler(event) {
     // Serialize exactly once. Both the signature and the transmitted body use this
     // string; regenerating either risks a byte-level mismatch.
     const manifestBody = JSON.stringify(manifest);
+
+    // Sign only what an approver has attested to. Without this the signature
+    // attested to nothing more than "the publish role wrote these bytes", so a
+    // compromised publisher could have malicious content signed by our own key.
+    if (clientWantsSignature) {
+      const reason = await approvalFailureReason({
+        approvalKey: `${prefix}/latest.approval.json`,
+        body: manifestBody,
+        updateId: manifest.id,
+        platform,
+        runtimeVersion,
+      });
+
+      if (reason) {
+        console.error('[manifest] refusing to sign an unapproved update', {
+          platform,
+          runtimeVersion,
+          updateId: manifest.id,
+          reason,
+        });
+        return noUpdateAvailable();
+      }
+    }
+
     const signature = clientWantsSignature ? await signatureHeaderFor(manifestBody) : undefined;
 
     if (format === 'multipart') {

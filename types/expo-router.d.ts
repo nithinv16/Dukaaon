@@ -1,11 +1,30 @@
 declare module 'expo-router' {
   import { ComponentProps, ComponentType } from 'react';
-  
-  export function useRouter(): {
-    push: (href: string, options?: any) => void;
-    replace: (href: string, options?: any) => void;
+
+  /**
+   * A destination. expo-router accepts either a plain path or an object carrying
+   * route params; this declaration previously only allowed the string form, so
+   * the object form failed to type-check even though it is the documented way to
+   * pass params.
+   */
+  type Href = string | { pathname: string; params?: Record<string, any> };
+
+  type NavigationApi = {
+    push: (href: Href, options?: any) => void;
+    replace: (href: Href, options?: any) => void;
     back: () => void;
     canGoBack: () => boolean;
+  };
+
+  export function useRouter(): NavigationApi;
+
+  /**
+   * Imperative navigation for code that is not a component — notification
+   * handlers, deep links, background callbacks. The real package exports this;
+   * this local declaration simply never listed it.
+   */
+  export const router: NavigationApi & {
+    setParams: (params: Record<string, any>) => void;
   };
   
   export function useLocalSearchParams<T extends Record<string, string> = {}>(): T;

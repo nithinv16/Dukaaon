@@ -573,56 +573,21 @@ class CreditServiceClass {
   async makePrepayment(
     creditPaymentId: string,
     amount: number,
-    transactionId?: string
+    _transactionId?: string
   ): Promise<{ success: boolean; remainingBalance: number }> {
-    // Get current payment
-    const { data: payment, error: fetchError } = await supabase
-      .from('credit_payments')
-      .select('*')
-      .eq('id', creditPaymentId)
-      .single();
-
-    if (fetchError || !payment) {
-      throw new ServiceError({
-        code: ErrorCode.DATA_NOT_FOUND,
-        message: `Credit payment not found: ${creditPaymentId}`,
-        userMessage: 'Credit payment not found.',
-        originalError: fetchError,
-        context: { service: 'CreditService', operation: 'makePrepayment', creditPaymentId },
-      });
-    }
-
-    if (amount > payment.outstanding_amount) {
-      throw new ServiceError({
-        code: ErrorCode.CREDIT_LIMIT_EXCEEDED,
-        message: `Prepayment ${amount} exceeds outstanding ${payment.outstanding_amount}`,
-        userMessage: 'Prepayment amount exceeds outstanding balance.',
-        severity: ErrorSeverity.LOW,
-        context: { 
-          service: 'CreditService', 
-          operation: 'makePrepayment', 
-          creditPaymentId,
-          prepaymentAmount: amount,
-          outstandingAmount: payment.outstanding_amount,
-        },
-      });
-    }
-
-    // Record the payment
-    await this.recordPayment(creditPaymentId, amount, transactionId);
-
-    // The trigger will update outstanding_amount automatically
-    // Fetch updated payment to get new balance
-    const { data: updatedPayment } = await supabase
-      .from('credit_payments')
-      .select('outstanding_amount')
-      .eq('id', creditPaymentId)
-      .single();
-
-    return {
-      success: true,
-      remainingBalance: updatedPayment?.outstanding_amount ?? 0,
-    };
+    // Not supported yet. This used to call recordPayment(), which inserts a
+    // credit_payment_history row with status 'success' even though no money
+    // was collected (there is no payment step for prepayments), so the app
+    // showed a repayment that never happened. Until a real payment flow
+    // exists, refuse instead of recording a fake success. The UI asks the
+    // retailer to call support to pay early.
+    throw new ServiceError({
+      code: ErrorCode.SERVICE_UNAVAILABLE,
+      message: `Prepayment is not supported yet (creditPaymentId=${creditPaymentId}, amount=${amount})`,
+      userMessage: 'Paying early in the app is not available yet. Please call support to pay early.',
+      severity: ErrorSeverity.LOW,
+      context: { service: 'CreditService', operation: 'makePrepayment', creditPaymentId },
+    });
   }
 
   /**

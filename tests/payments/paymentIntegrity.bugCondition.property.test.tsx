@@ -159,6 +159,15 @@ async function mockSimulateVerifyRazorpayPayment(body: any) {
 // ---------------------------------------------------------------------------
 
 jest.mock('react-native-razorpay', () => ({ open: jest.fn() }));
+// Environment only: checkout now saves the Razorpay callback to AsyncStorage
+// before verifying (services/payment/pendingPayment.ts) and translates its
+// text, which pulls in the translation service. Neither has a native module
+// under Jest.
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('@react-native-async-storage/async-storage/jest/async-storage-mock')
+);
+jest.mock('../../services/ai/aiProxyClient', () => ({ proxyTranslate: jest.fn(), proxyDetectLanguage: jest.fn() }));
+jest.mock('../../services/permissions/NotificationPermissionService', () => ({ NotificationPermissionService: {} }));
 
 jest.mock('expo-router', () => ({
   useRouter: () => ({ back: jest.fn(), push: jest.fn(), replace: jest.fn() }),

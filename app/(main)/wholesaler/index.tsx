@@ -1,9 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { View, StyleSheet, ScrollView, TouchableOpacity, ActivityIndicator, BackHandler, Alert } from 'react-native';
 import { Text, Card, Button, IconButton, Chip, Portal, Modal, Avatar, TextInput, FAB, Checkbox, DataTable, SegmentedButtons, Searchbar } from 'react-native-paper';
 import { useRouter } from 'expo-router';
+import { useFocusEffect } from '@react-navigation/native';
 import { SystemStatusBar } from '../../../components/SystemStatusBar';
 import * as Location from 'expo-location';
+import { requestLocationWithFallbacks, safeReverseGeocode } from '../../../utils/location';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { supabase } from '../../../services/supabase/supabase';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -19,6 +21,8 @@ import { useLanguage } from '../../../contexts/LanguageContext';
 import { translationService } from '../../../services/translationService';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
+import { userFacingError, translateNow } from '../../../utils/userFacingError';
 
 interface BusinessStats {
   totalOrders: number;
@@ -93,9 +97,13 @@ interface PendingOrder {
   order_number: string;
   user_id: string;
   total_amount: number;
-  status: 'pending' | 'confirmed' | 'shipped' | 'delivered' | 'cancelled';
+  // Any orders_status_check value; this list only holds pending/placed.
+  status: string;
+  payment_method?: string | null;
+  payment_status?: string | null;
   created_at: string;
-  delivery_address: string;
+  // jsonb: usually a string, sometimes {}.
+  delivery_address: unknown;
   items: Array<{
     product_id: string;
     product_name: string;
@@ -111,10 +119,77 @@ interface PendingOrder {
   };
 }
 
+// Cart COD orders start 'pending', Checkout orders start 'placed'.
+const ACTIONABLE_STATUSES = ['pending', 'placed'];
+const PAY_LATER_METHODS = ['cod', 'cash', 'credit'];
+// Online orders exist before the buyer pays; sellers only see them once paid.
+const isVisibleToSeller = (o: any) => {
+  const method = String(o?.payment_method ?? 'cod').toLowerCase().trim();
+  return PAY_LATER_METHODS.includes(method) || o?.payment_status === 'paid';
+};
+
+/** Readable text for a jsonb address that may be a string, {} or an object. */
+const addressText = (value: unknown): string => {
+  if (typeof value === 'string') return value.trim();
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const v = value as Record<string, unknown>;
+    for (const key of ['address', 'full_address', 'formatted_address', 'location_address']) {
+      if (typeof v[key] === 'string' && (v[key] as string).trim()) return (v[key] as string).trim();
+    }
+    return ['line1', 'address_line1', 'street', 'area', 'city', 'pincode']
+      .map(key => v[key])
+      .filter((part): part is string | number => (typeof part === 'string' && part.trim() !== '') || typeof part === 'number')
+      .join(', ');
+  }
+  return '';
+};
+
+// In-app notice for the buyer. The insert is allowed by RLS (policy
+// notifications_seller_all: seller_id = auth.uid(), and seller_id defaults to
+// auth.uid()), but it stays OFF for now: store/notifications.ts reads every
+// row without a user_id filter and the "Authenticated users can read all
+// notifications" policy is USING (true), so every retailer would see these.
+// Turn on once the retailer list filters by user_id.
+// store/notifications.ts now reads only the signed-in user's rows, so a notice
+// written for the buyer is seen by that buyer only.
+const NOTIFY_BUYER_ENABLED = true;
+const notifyBuyerConfirmed = async (order: PendingOrder) => {
+  if (!NOTIFY_BUYER_ENABLED || !order.user_id) return;
+  try {
+    const ref = typeof order.order_number === 'string' && order.order_number ? ` #${order.order_number}` : '';
+    const { error } = await supabase.from('notifications').insert({
+      user_id: order.user_id,
+      title: 'Order confirmed',
+      message: `Your order${ref} was confirmed by the seller.`,
+      type: 'order_update',
+      category: 'order',
+      reference_type: 'order',
+      reference_id: order.id,
+      data: { order_id: order.id, order_number: order.order_number ?? null, status: 'confirmed' },
+    });
+    if (error) console.warn('notifyBuyer failed:', error.message);
+  } catch (e) {
+    console.warn('notifyBuyer failed:', e);
+  }
+};
+
+const ORDER_TEXTS = {
+  confirm: 'Confirm',
+  viewDetails: 'View Details',
+  noPendingOrders: 'No pending orders',
+  orderValue: 'Order Value',
+  time: 'Time',
+  item: 'item',
+  items: 'items',
+  shop: 'Shop',
+  noAddress: 'No address available',
+};
+
 export default function WholesalerHome() {
   const router = useRouter();
   const user = useAuthStore((state) => state.user);
   const { currentLanguage } = useLanguage();
+  const { t: orderText } = useInstantTranslation(ORDER_TEXTS);
   const insets = useSafeAreaInsets();
 
   // Calculate FAB bottom position: Move down into the navbar area
@@ -225,13 +300,13 @@ export default function WholesalerHome() {
     },
   ]);
   const [deliveries, setDeliveries] = useState<Delivery[]>([]);
-  const [loadingDeliveries, setLoadingDeliveries] = useState(false);
+  const [loadingDeliveries, setLoadingDeliveries] = useState(true); // Start true: avoid flashing "No recent deliveries" before the first load.
   const [deliveryFilter, setDeliveryFilter] = useState<'upcoming' | 'completed'>('upcoming');
   const [completedDeliveries, setCompletedDeliveries] = useState<Delivery[]>([]);
-  const [loadingCompletedDeliveries, setLoadingCompletedDeliveries] = useState(false);
+  const [loadingCompletedDeliveries, setLoadingCompletedDeliveries] = useState(true); // Start true: avoid flashing the empty state before the first load.
   const [searchQuery, setSearchQuery] = useState('');
   const [pendingOrders, setPendingOrders] = useState<PendingOrder[]>([]);
-  const [loadingPendingOrders, setLoadingPendingOrders] = useState(false);
+  const [loadingPendingOrders, setLoadingPendingOrders] = useState(true); // Start true: avoid flashing "No pending orders" before the first load.
 
   // Add helper methods at the beginning of the component to solve linter errors
   const emptyFunction = () => { }; // Used for onTextInput prop
@@ -378,74 +453,7 @@ export default function WholesalerHome() {
           checkAndSetLocation(),
           checkPendingRequests(),
           fetchDeliveries(),
-          // Inline pending orders fetch using DIRECT FETCH API to avoid hanging Supabase client
-          (async () => {
-            console.log('Inline fetchPendingOrders: Starting with userId:', userId);
-            try {
-              setLoadingPendingOrders(true);
-
-              // Get access token from AsyncStorage
-              const SUPABASE_AUTH_KEY = supabaseAuthStorageKey;
-              const sessionStr = await AsyncStorage.getItem(SUPABASE_AUTH_KEY);
-              let accessToken = '';
-              if (sessionStr) {
-                const sessionData = JSON.parse(sessionStr);
-                accessToken = sessionData?.access_token || '';
-              }
-
-              if (!accessToken) {
-                console.warn('Inline fetchPendingOrders: No access token, skipping');
-                setPendingOrders([]);
-                return;
-              }
-
-              console.log('Inline fetchPendingOrders: Using direct fetch API...');
-
-              // Use direct fetch API instead of Supabase client
-              const response = await fetch(
-                `${supabaseConfig.url}/rest/v1/orders?seller_id=eq.${userId}&status=eq.pending&order=created_at.desc&limit=5`,
-                {
-                  method: 'GET',
-                  headers: {
-                    'apikey': supabaseConfig.anonKey,
-                    'Authorization': `Bearer ${accessToken}`,
-                    'Content-Type': 'application/json',
-                    'Prefer': 'return=representation'
-                  }
-                }
-              );
-
-              console.log('Inline fetchPendingOrders: Fetch response status:', response.status);
-
-              if (!response.ok) {
-                const errorText = await response.text();
-                console.error('Inline fetchPendingOrders: Fetch error:', errorText);
-                setPendingOrders([]);
-                return;
-              }
-
-              const ordersData = await response.json();
-              console.log('Inline fetchPendingOrders: Fetched', ordersData?.length, 'orders');
-
-              if (ordersData && ordersData.length > 0) {
-                const ordersWithBuyers = ordersData.map((order: any) => ({
-                  ...order,
-                  buyer: null
-                }));
-                console.log('Inline fetchPendingOrders: Setting', ordersWithBuyers.length, 'orders');
-                setPendingOrders(ordersWithBuyers as PendingOrder[]);
-              } else {
-                console.log('Inline fetchPendingOrders: No pending orders found');
-                setPendingOrders([]);
-              }
-            } catch (error: any) {
-              console.error('Inline fetchPendingOrders: Exception:', error?.message || error);
-              setPendingOrders([]);
-            } finally {
-              console.log('Inline fetchPendingOrders: Done, setting loading to false');
-              setLoadingPendingOrders(false);
-            }
-          })()
+          fetchPendingOrders(userId),
         ]);
 
         // Log any errors for debugging
@@ -606,9 +614,10 @@ export default function WholesalerHome() {
         supabase.from('orders').select('*').eq('seller_id', user?.id),
         supabase.from('products').select('*').eq('seller_id', user?.id),
         supabase.from('orders')
-          .select('total_amount')
+          .select('total_amount, payment_method, payment_status, status')
           .eq('seller_id', user?.id)
-          .gte('created_at', new Date().toISOString().split('T')[0]),
+          // Local midnight: the UTC date made orders before 5:30 AM IST count as yesterday.
+          .gte('created_at', (() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.toISOString(); })()),
       ]);
 
       // Check for errors in responses
@@ -627,14 +636,21 @@ export default function WholesalerHome() {
         return;
       }
 
+      // Online orders exist before payment; only count them once paid, and
+      // never count cancelled orders as revenue.
+      const isVisible = isVisibleToSeller;
+      const visibleOrders = (ordersResponse.data || []).filter(isVisible);
+      const revenueOrders = (revenueResponse.data || []).filter(
+        (o: any) => isVisible(o) && !['cancelled', 'rejected'].includes(String(o?.status))
+      );
       // Update stats
       setStats({
-        totalOrders: ordersResponse.data?.length || 0,
-        pendingOrders: ordersResponse.data?.filter(o => o.status === 'pending').length || 0,
+        totalOrders: visibleOrders.length,
+        pendingOrders: visibleOrders.filter(o => ACTIONABLE_STATUSES.includes(String(o.status))).length,
         totalProducts: productsResponse.data?.length || 0,
         lowStockProducts: productsResponse.data?.filter(p => p.stock_available > 0 && p.stock_available <= p.min_quantity).length || 0,
         revenue: {
-          today: revenueResponse.data?.reduce((sum, order) => sum + (parseFloat(order.total_amount) || 0), 0) || 0,
+          today: revenueOrders.reduce((sum: number, order: any) => sum + (parseFloat(order.total_amount) || 0), 0),
           thisMonth: 0, // Calculate monthly revenue
         },
       });
@@ -643,13 +659,11 @@ export default function WholesalerHome() {
     }
   };
 
-  // Fetch pending orders for the home screen section
-  const fetchPendingOrders = async () => {
-    console.log('fetchPendingOrders: Starting, user:', user?.id);
-
-    // Guard: Don't fetch without user ID
-    if (!user?.id) {
-      console.log('fetchPendingOrders: No user ID, setting loading to false');
+  // Fetch pending orders for the home screen section. Uses the REST API
+  // directly (the Supabase client used to hang here on cold start).
+  const fetchPendingOrders = async (userIdArg?: string) => {
+    const userId = userIdArg ?? user?.id;
+    if (!userId) {
       setLoadingPendingOrders(false);
       setPendingOrders([]);
       return;
@@ -658,75 +672,121 @@ export default function WholesalerHome() {
     try {
       setLoadingPendingOrders(true);
 
-      const { data: ordersData, error } = await supabase
-        .from('orders')
-        .select('*')
-        .eq('seller_id', user.id) // Use user.id directly since we've already checked it
-        .eq('status', 'pending')
-        .order('created_at', { ascending: false })
-        .limit(5); // Only show latest 5 pending orders
+      const sessionStr = await AsyncStorage.getItem(supabaseAuthStorageKey);
+      let accessToken = '';
+      if (sessionStr) {
+        const sessionData = JSON.parse(sessionStr);
+        accessToken = sessionData?.access_token || '';
+      }
 
-      console.log('fetchPendingOrders: Query result - data:', ordersData?.length, 'error:', error?.message);
-
-      if (error) {
-        console.error('fetchPendingOrders: Error fetching pending orders:', error);
-        setLoadingPendingOrders(false);
+      if (!accessToken) {
+        console.warn('fetchPendingOrders: No access token, skipping');
         setPendingOrders([]);
         return;
       }
 
-      if (ordersData && ordersData.length > 0) {
-        // Fetch buyer details for each order
-        const ordersWithBuyers = await Promise.all(
-          ordersData.map(async (order) => {
-            try {
-              const { data: buyerData } = await supabase
-                .from('profiles')
-                .select('id, business_details')
-                .eq('id', order.user_id)
-                .single();
+      const headers = {
+        'apikey': supabaseConfig.anonKey,
+        'Authorization': `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      };
+      // Pay-later orders, or online orders that are already paid.
+      const paymentFilter = encodeURIComponent('(payment_method.is.null,payment_method.in.(cod,cash,credit),payment_status.eq.paid)');
+      const response = await fetch(
+        `${supabaseConfig.url}/rest/v1/orders?seller_id=eq.${encodeURIComponent(userId)}` +
+        `&status=in.(${ACTIONABLE_STATUSES.join(',')})&or=${paymentFilter}` +
+        `&order=created_at.desc&limit=5`,
+        { method: 'GET', headers }
+      );
 
-              return {
-                ...order,
-                buyer: buyerData || null
-              };
-            } catch {
-              return { ...order, buyer: null };
-            }
-          })
-        );
-        console.log('fetchPendingOrders: Setting', ordersWithBuyers.length, 'orders');
-        setPendingOrders(ordersWithBuyers as PendingOrder[]);
-      } else {
-        console.log('fetchPendingOrders: No pending orders found');
+      if (!response.ok) {
+        console.warn('fetchPendingOrders: Fetch error:', response.status, await response.text());
         setPendingOrders([]);
+        return;
       }
-    } catch (error) {
-      console.error('fetchPendingOrders: Exception:', error);
+
+      const ordersData: any[] = ((await response.json()) || []).filter(isVisibleToSeller);
+      if (ordersData.length === 0) {
+        setPendingOrders([]);
+        return;
+      }
+
+      // Buyer shop names in one request, so cards show the shop at once.
+      const buyerIds = [...new Set(ordersData.map(o => o.user_id).filter(Boolean))];
+      let buyersById: Record<string, PendingOrder['buyer']> = {};
+      if (buyerIds.length > 0) {
+        try {
+          const buyersResponse = await fetch(
+            `${supabaseConfig.url}/rest/v1/profiles?id=in.(${buyerIds.map(encodeURIComponent).join(',')})&select=id,business_details`,
+            { method: 'GET', headers }
+          );
+          if (buyersResponse.ok) {
+            const buyers: any[] = (await buyersResponse.json()) || [];
+            buyersById = Object.fromEntries(buyers.map(b => [b.id, b]));
+          }
+        } catch (buyerError) {
+          console.warn('fetchPendingOrders: Could not load buyers:', buyerError);
+        }
+      }
+
+      setPendingOrders(
+        ordersData.map(order => ({ ...order, buyer: buyersById[order.user_id] ?? null })) as PendingOrder[]
+      );
+    } catch (error: any) {
+      console.warn('fetchPendingOrders: Exception:', error?.message || error);
       setPendingOrders([]);
     } finally {
-      console.log('fetchPendingOrders: Done, setting loading to false');
       setLoadingPendingOrders(false);
     }
   };
 
-  // Helper to confirm an order
-  const confirmOrder = async (orderId: string) => {
+  // Reload the order cards and counts when coming back to Home (realtime
+  // updates don't always arrive). The first focus is covered by the init effect.
+  const hasFocusedOnce = useRef(false);
+  useFocusEffect(
+    useCallback(() => {
+      if (!hasFocusedOnce.current) {
+        hasFocusedOnce.current = true;
+        return;
+      }
+      if (!user?.id) return;
+      fetchPendingOrders(user.id);
+      fetchBusinessStats();
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [user?.id])
+  );
+
+  // Confirm an order, only while it is still pending/placed (the buyer may
+  // have cancelled or edited it after this card loaded).
+  const [confirmingOrderId, setConfirmingOrderId] = useState<string | null>(null);
+  const confirmOrder = async (order: PendingOrder) => {
+    if (confirmingOrderId || !user?.id) return;
+    setConfirmingOrderId(order.id);
     try {
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from('orders')
         .update({ status: 'confirmed', updated_at: new Date().toISOString() })
-        .eq('id', orderId);
+        .eq('id', order.id)
+        .eq('seller_id', user.id)
+        .in('status', ACTIONABLE_STATUSES)
+        .select('id');
 
       if (error) throw error;
 
+      if (!data || data.length === 0) {
+        Alert.alert('', translateNow('This order was already cancelled or changed. Refreshing.'));
+      } else {
+        Alert.alert('', translateNow('Order accepted'));
+        notifyBuyerConfirmed(order);
+      }
       // Refresh pending orders and stats
       fetchPendingOrders();
       fetchBusinessStats();
-      Alert.alert('Success', 'Order confirmed successfully!');
     } catch (error) {
-      console.error('Error confirming order:', error);
-      Alert.alert('Error', 'Failed to confirm order');
+      console.warn('Error confirming order:', error);
+      Alert.alert('', userFacingError(error, 'Could not update the order. Please try again.'));
+    } finally {
+      setConfirmingOrderId(null);
     }
   };
 
@@ -828,71 +888,26 @@ export default function WholesalerHome() {
         return;
       }
 
-      console.log('Requesting location permissions...');
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') {
-        console.log('Location permission denied');
-        alert('Permission to access location was denied');
+      console.log('[Wholesaler] Requesting location with fallbacks...');
+      const coords = await requestLocationWithFallbacks({ maximumAge: 60000 });
+
+      if (!coords) {
+        console.error('[Wholesaler] Location returned invalid or missing coordinates');
+        alert('Could not determine your location. Please check your device location settings and try again.');
         return;
       }
 
-      console.log('Getting current location...');
-      let currentLocation;
-      try {
-        currentLocation = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced // Use Balanced instead of High for better compatibility
-        });
-      } catch (locationError) {
-        console.error('Error getting current position:', locationError);
-        alert('Failed to get your current location. Please check your device settings and try again.');
-        return;
-      }
+      console.log('[Wholesaler] Location obtained successfully:', coords);
 
-      if (!currentLocation || !currentLocation.coords) {
-        console.error('Location returned invalid or missing coordinates');
-        alert('Could not determine your location. Please try again later.');
-        return;
-      }
-
-      console.log('Location obtained successfully:', currentLocation.coords);
-
-      // Safely obtain address with error handling
-      let formattedAddress = 'Address not found';
-      try {
-        const addressResults = await Location.reverseGeocodeAsync({
-          latitude: currentLocation.coords.latitude,
-          longitude: currentLocation.coords.longitude
-        });
-
-        const address = addressResults && addressResults.length > 0 ? addressResults[0] : null;
-
-        // Safely format the address with null checks
-        if (address) {
-          const street = address.street || '';
-          const city = address.city || '';
-          const region = address.region || '';
-          const postalCode = address.postalCode || '';
-
-          // Build address with parts that exist
-          const parts = [];
-          if (street) parts.push(street);
-          if (city) parts.push(city);
-          if (region) parts.push(region);
-          if (postalCode) parts.push(postalCode);
-
-          formattedAddress = parts.length > 0 ? parts.join(', ') : 'Address details incomplete';
-        }
-      } catch (geocodeError) {
-        console.error('Error in reverse geocoding:', geocodeError);
-        // Continue with default address if geocoding fails
-      }
+      // Safely obtain address with timeout-protected helper
+      const formattedAddress = await safeReverseGeocode(coords.latitude, coords.longitude);
 
       console.log('Formatted location address:', formattedAddress);
 
       // Set verifying location and show modal
       setVerifyingLocation({
-        latitude: currentLocation.coords.latitude,
-        longitude: currentLocation.coords.longitude,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
         address: formattedAddress
       });
       setShowLocationModal(true);
@@ -1078,36 +1093,13 @@ export default function WholesalerHome() {
 
   const requestLocationChange = async () => {
     try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') {
-        alert('Permission to access location was denied');
+      const coords = await requestLocationWithFallbacks({ maximumAge: 60000 });
+      if (!coords) {
+        alert('Failed to acquire location. Please check your device settings.');
         return;
       }
 
-      const currentLocation = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.High
-      });
-
-      const [address] = await Location.reverseGeocodeAsync({
-        latitude: currentLocation.coords.latitude,
-        longitude: currentLocation.coords.longitude
-      });
-
-      // Build address from non-empty parts only
-      let formattedAddress = 'Address not found';
-      if (address) {
-        const addressParts = [
-          address.street,
-          address.subregion || address.district,
-          address.city,
-          address.region,
-          address.postalCode
-        ].filter(part => part && part.trim() !== '');
-
-        formattedAddress = addressParts.length > 0
-          ? addressParts.join(', ')
-          : 'Address not found';
-      }
+      const formattedAddress = await safeReverseGeocode(coords.latitude, coords.longitude);
 
       if (!primaryLocation) {
         // If no location is set, use updateLocation instead
@@ -1117,8 +1109,8 @@ export default function WholesalerHome() {
 
       // Set up edit location with current coordinates and formatted address
       setEditLocation({
-        latitude: currentLocation.coords.latitude,
-        longitude: currentLocation.coords.longitude,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
         address: formattedAddress
       });
       setShowEditLocationModal(true);
@@ -1815,7 +1807,7 @@ export default function WholesalerHome() {
           ) : pendingOrders.length === 0 ? (
             <View style={styles.emptyStateNew}>
               <MaterialCommunityIcons name="clipboard-check-outline" size={48} color={THEME.textSecondary} style={{ opacity: 0.5 }} />
-              <Text style={[styles.emptyTextNew, { color: THEME.textSecondary }]}>No pending orders</Text>
+              <Text style={[styles.emptyTextNew, { color: THEME.textSecondary }]}>{orderText.noPendingOrders}</Text>
             </View>
           ) : (
             pendingOrders.map((order) => (
@@ -1824,10 +1816,10 @@ export default function WholesalerHome() {
                 <View style={styles.pendingOrderHeader}>
                   <View style={{ flex: 1 }}>
                     <Text style={[styles.pendingOrderRetailer, { color: THEME.textPrimary }]}>
-                      {order.buyer?.business_details?.shopName || 'Retailer'}
+                      {addressText(order.buyer?.business_details?.shopName) || orderText.shop}
                     </Text>
                     <Text style={[styles.pendingOrderAddress, { color: THEME.textSecondary }]} numberOfLines={1}>
-                      {order.delivery_address || order.buyer?.business_details?.address || 'Address not available'}
+                      {addressText(order.delivery_address) || addressText(order.buyer?.business_details?.address) || orderText.noAddress}
                     </Text>
                   </View>
                   <View style={[styles.timeAgoBadge, { backgroundColor: THEME.warning + '20' }]}>
@@ -1838,11 +1830,11 @@ export default function WholesalerHome() {
                 {/* Order Details Row */}
                 <View style={styles.pendingOrderDetails}>
                   <View style={styles.pendingOrderInfo}>
-                    <Text style={[styles.pendingOrderLabel, { color: THEME.textSecondary }]}>Order Value</Text>
-                    <Text style={[styles.pendingOrderValue, { color: THEME.secondary }]}>₹{order.total_amount?.toLocaleString() || 0}</Text>
+                    <Text style={[styles.pendingOrderLabel, { color: THEME.textSecondary }]}>{orderText.orderValue}</Text>
+                    <Text style={[styles.pendingOrderValue, { color: THEME.secondary }]}>₹{(Number(order.total_amount) || 0).toLocaleString()}</Text>
                   </View>
                   <View style={styles.pendingOrderInfo}>
-                    <Text style={[styles.pendingOrderLabel, { color: THEME.textSecondary }]}>Time</Text>
+                    <Text style={[styles.pendingOrderLabel, { color: THEME.textSecondary }]}>{orderText.time}</Text>
                     <Text style={[styles.pendingOrderValue, { color: THEME.textPrimary }]}>{format(new Date(order.created_at), 'hh:mm a')}</Text>
                   </View>
                 </View>
@@ -1851,24 +1843,29 @@ export default function WholesalerHome() {
                 <View style={[styles.productPreview, { backgroundColor: THEME.background }]}>
                   <MaterialCommunityIcons name="package-variant" size={16} color={THEME.textSecondary} />
                   <Text style={[styles.productPreviewText, { color: THEME.textPrimary }]}>
-                    {order.items?.length || 0} {(order.items?.length || 0) === 1 ? 'item' : 'items'}
+                    {Array.isArray(order.items) ? order.items.length : 0} {(Array.isArray(order.items) ? order.items.length : 0) === 1 ? orderText.item : orderText.items}
                   </Text>
                 </View>
 
                 {/* Action Buttons */}
                 <View style={styles.pendingOrderActions}>
                   <TouchableOpacity
-                    style={[styles.confirmButtonNew, { backgroundColor: THEME.success }]}
-                    onPress={() => confirmOrder(order.id)}
+                    style={[styles.confirmButtonNew, { backgroundColor: THEME.success }, confirmingOrderId !== null && { opacity: 0.6 }]}
+                    onPress={() => confirmOrder(order)}
+                    disabled={confirmingOrderId !== null}
+                    accessibilityRole="button"
+                    accessibilityLabel={orderText.confirm}
                   >
-                    <MaterialCommunityIcons name="check" size={18} color="#FFF" />
-                    <Text style={styles.confirmButtonText}>Confirm</Text>
+                    {confirmingOrderId === order.id
+                      ? <ActivityIndicator size="small" color="#FFF" />
+                      : <MaterialCommunityIcons name="check" size={18} color="#FFF" />}
+                    <Text style={styles.confirmButtonText}>{orderText.confirm}</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
                     style={[styles.viewDetailsButton, { borderColor: THEME.secondary }]}
                     onPress={() => router.push(`/(main)/wholesaler/orders/details?id=${order.id}`)}
                   >
-                    <Text style={[styles.viewDetailsText, { color: THEME.secondary }]}>View Details</Text>
+                    <Text style={[styles.viewDetailsText, { color: THEME.secondary }]}>{orderText.viewDetails}</Text>
                   </TouchableOpacity>
                 </View>
               </View>

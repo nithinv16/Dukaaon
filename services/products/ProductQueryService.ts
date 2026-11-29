@@ -266,9 +266,17 @@ export class ProductQueryServiceClass {
     // Build query with filters
     let query = supabase
       .from('products')
-      .select('id, name, category, subcategory, brand, image_url, price, mrp, min_quantity, unit_of_measure, stock_quantity')
+      // Column names must match the live products schema: `unit` not
+      // `unit_of_measure`, and `status` not `is_active`. The previous list
+      // referenced two non-existent columns, so this fallback path always
+      // errored - which meant an unavailable RPC produced no data at all.
+      .select('id, name, category, subcategory, brand, image_url, price, mrp, min_quantity, unit, stock_available, stock_quantity')
       .eq('seller_id', params.sellerId)
-      .eq('is_active', true)
+      // Exclude inactive values rather than including one spelling: `status`
+      // holds 'active'/'inactive' for products created via the wholesaler add
+      // flow and 'available' elsewhere. NULL is matched explicitly because
+      // `NOT (status IN (...))` yields NULL for a NULL status and would drop it.
+      .or('status.is.null,status.not.in.("inactive","discontinued")')
       .order('id', { ascending: true })
       .limit(limit + 1); // Fetch one extra to check hasMore
 

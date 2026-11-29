@@ -1,219 +1,167 @@
 import React from 'react';
-import { View, StyleSheet, ScrollView } from 'react-native';
-import { Text, List, RadioButton, IconButton, Divider, Card } from 'react-native-paper';
+import { View, Text, StyleSheet, ScrollView, Pressable } from 'react-native';
 import { useRouter } from 'expo-router';
-import { SafeAreaView } from 'react-native-safe-area-context';
 import { useSettingsStore } from '../../../store/settings';
-import { useTranslation } from '../../../contexts/LanguageContext';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
+import { RADIUS, SF, SPACE, TYPE } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import { tapHaptic } from '../../../utils/haptics';
+import { AwningRadio, NAV_CLEARANCE, ROW_RIPPLE, RowDivider, TaskHeader } from '../../../components/settings/AccountUI';
+import { FONT_SCALE, type FontSizeSetting } from '../../../utils/fontScale';
 
-type FontFamily = 'default' | 'roboto' | 'open-sans' | 'lato';
-type FontSize = 'small' | 'medium' | 'large';
+const TEXTS = {
+  title: 'Text Size',
+  description: 'Choose a text size that is easy for you to read. It changes right away on every screen.',
+  small: 'Small',
+  medium: 'Normal',
+  large: 'Large',
+  xlarge: 'Extra Large',
+  preview: 'Preview',
+  previewText: 'Basmati Rice 5 kg  ₹450',
+  goBack: 'Go back',
+};
 
-interface FontOption {
-  value: FontFamily;
-  label: string;
-  style?: any;
-}
+const SIZE_OPTIONS: { value: FontSizeSetting; labelKey: keyof typeof TEXTS }[] = [
+  { value: 'small', labelKey: 'small' },
+  { value: 'medium', labelKey: 'medium' },
+  { value: 'large', labelKey: 'large' },
+  { value: 'xlarge', labelKey: 'xlarge' },
+];
 
-interface SizeOption {
-  value: FontSize;
-  label: string;
-  sampleSize: number;
-}
-
+/**
+ * Text size setting. Sizes are applied app-wide and live by utils/fontScale (the
+ * sample sizes below are scaled too, so each row previews its own size relative
+ * to the current one). Font family options were removed: no custom fonts are
+ * bundled, so they did nothing.
+ */
 export default function FontSettings() {
   const router = useRouter();
-  const { fontFamily, fontSize, setFontFamily, setFontSize } = useSettingsStore();
-  const { t } = useTranslation();
-
-  const fontOptions: FontOption[] = [
-    { value: 'default', label: t('font.default_system') },
-    { value: 'roboto', label: 'Roboto', style: { fontFamily: 'Roboto' } },
-    { value: 'open-sans', label: 'Open Sans', style: { fontFamily: 'OpenSans' } },
-    { value: 'lato', label: 'Lato', style: { fontFamily: 'Lato' } },
-  ];
-
-  const sizeOptions: SizeOption[] = [
-    { value: 'small', label: t('font.small'), sampleSize: 14 },
-    { value: 'medium', label: t('font.medium'), sampleSize: 16 },
-    { value: 'large', label: t('font.large'), sampleSize: 18 },
-  ];
+  const { fontSize, setFontSize } = useSettingsStore();
+  const { t } = useInstantTranslation(TEXTS);
 
   return (
-    <SafeAreaView style={styles.safeArea}>
-      <View style={styles.header}>
-        <IconButton 
-          icon="arrow-left" 
-          size={24}
-          onPress={() => router.back()}
-        />
-        <Text style={styles.headerTitle}>{t('font.title')}</Text>
-        <View style={{width: 40}} />
-      </View>
-      
-      <ScrollView style={styles.container}>
-        <Text style={styles.description}>
-          {t('font.description')}
-        </Text>
-        
-        <Text style={styles.sectionTitle}>{t('font.font_family')}</Text>
-        <RadioButton.Group 
-          onValueChange={value => setFontFamily(value as FontFamily)} 
-          value={fontFamily}
-        >
-          {fontOptions.map((font) => (
-            <List.Item
-              key={font.value}
-              title={() => (
-                <Text style={font.style}>{font.label}</Text>
-              )}
-              left={props => <List.Icon {...props} icon="format-font" />}
-              right={() => (
-                <RadioButton
-                  value={font.value}
-                  color="#FF7D00"
-                />
-              )}
-              onPress={() => setFontFamily(font.value)}
-              style={styles.fontItem}
-            />
-          ))}
-        </RadioButton.Group>
-        
-        <Divider style={styles.divider} />
-        
-        <Text style={styles.sectionTitle}>{t('font.font_size')}</Text>
-        <RadioButton.Group 
-          onValueChange={value => setFontSize(value as FontSize)} 
-          value={fontSize}
-        >
-          {sizeOptions.map((size) => (
-            <List.Item
-              key={size.value}
-              title={() => (
-                <Text style={{ fontSize: size.sampleSize }}>{size.label}</Text>
-              )}
-              left={props => <List.Icon {...props} icon="format-size" />}
-              right={() => (
-                <RadioButton
-                  value={size.value}
-                  color="#FF7D00"
-                />
-              )}
-              onPress={() => setFontSize(size.value)}
-              style={styles.fontItem}
-            />
-          ))}
-        </RadioButton.Group>
-        
-        <Card style={styles.previewCard}>
-          <Card.Content>
-            <Text style={styles.previewTitle}>{t('font.preview')}</Text>
-            <Text style={[
-              styles.previewText,
-              getFontStyle(fontFamily),
-              { fontSize: getFontSize(fontSize) }
-            ]}>
-              {t('font.preview_text')}
-            </Text>
-          </Card.Content>
-        </Card>
-        
-        <Text style={styles.note}>
-          {t('font.restart_note')}
-        </Text>
+    <View style={styles.safeArea}>
+      <TaskHeader title={t.title} onBack={() => router.back()} backLabel={t.goBack} />
+      <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+        <Text style={styles.description}>{t.description}</Text>
+
+        <View accessibilityRole="radiogroup">
+          {SIZE_OPTIONS.map((option, index) => {
+            const selected = fontSize === option.value;
+            return (
+              <View key={option.value}>
+                <Pressable
+                  onPress={() => {
+                    tapHaptic();
+                    setFontSize(option.value);
+                  }}
+                  style={[styles.option, selected && styles.optionSelected]}
+                  android_ripple={ROW_RIPPLE}
+                  accessibilityRole="radio"
+                  accessibilityLabel={t[option.labelKey]}
+                  accessibilityState={{ selected, checked: selected }}
+                >
+                  <View style={styles.sampleWell}>
+                    {/* "Aa" grows with each option, relative to the current size. */}
+                    <DisplayText
+                      style={{
+                        fontSize: Math.round(17 * FONT_SCALE[option.value]),
+                        lineHeight: Math.round(23 * FONT_SCALE[option.value]),
+                        color: SF.awning,
+                      }}
+                    >
+                      Aa
+                    </DisplayText>
+                  </View>
+                  <Text style={[styles.optionLabel, selected && styles.optionLabelSelected]}>
+                    {t[option.labelKey]}
+                  </Text>
+                  <AwningRadio selected={selected} />
+                </Pressable>
+                {index < SIZE_OPTIONS.length - 1 && <RowDivider />}
+              </View>
+            );
+          })}
+        </View>
+
+        <View style={styles.band} />
+
+        <View style={styles.preview}>
+          <DisplayText style={styles.previewTitle}>{t.preview}</DisplayText>
+          <Text style={styles.previewText}>{t.previewText}</Text>
+        </View>
       </ScrollView>
-    </SafeAreaView>
+    </View>
   );
-}
-
-// Helper functions to get font styles based on settings
-function getFontStyle(family: FontFamily) {
-  switch (family) {
-    case 'roboto':
-      return { fontFamily: 'Roboto' };
-    case 'open-sans':
-      return { fontFamily: 'OpenSans' };
-    case 'lato':
-      return { fontFamily: 'Lato' };
-    default:
-      return {};
-  }
-}
-
-function getFontSize(size: FontSize) {
-  switch (size) {
-    case 'small':
-      return 14;
-    case 'medium':
-      return 16;
-    case 'large':
-      return 18;
-    default:
-      return 16;
-  }
 }
 
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: '#fff',
+    backgroundColor: SF.paper,
   },
   container: {
     flex: 1,
-    backgroundColor: '#fff',
-    padding: 16,
+    backgroundColor: SF.paper,
   },
-  header: {
-    height: 56,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    borderBottomWidth: 1,
-    borderBottomColor: '#e0e0e0',
-    paddingHorizontal: 8,
-  },
-  headerTitle: {
-    fontSize: 18,
-    fontWeight: '600',
-    textAlign: 'center',
-    flex: 1,
+  content: {
+    paddingBottom: NAV_CLEARANCE,
   },
   description: {
-    marginBottom: 16,
-    color: '#666',
+    ...TYPE.body,
+    color: SF.ink2,
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.lg,
+    paddingBottom: SPACE.md,
   },
-  sectionTitle: {
-    fontSize: 16,
-    fontWeight: 'bold',
-    marginTop: 16,
-    marginBottom: 8,
+  option: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 64,
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.sm,
+    gap: SPACE.md,
+    backgroundColor: SF.paper,
   },
-  fontItem: {
-    paddingVertical: 8,
+  optionSelected: {
+    backgroundColor: SF.cream,
   },
-  divider: {
-    marginVertical: 16,
+  sampleWell: {
+    minWidth: 48,
+    minHeight: 40,
+    paddingHorizontal: 4,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  previewCard: {
-    marginTop: 24,
-    marginBottom: 16,
-    elevation: 2,
+  optionLabel: {
+    flex: 1,
+    fontSize: 17,
+    lineHeight: 23,
+    color: SF.cocoa,
+  },
+  optionLabelSelected: {
+    fontWeight: '700',
+  },
+  band: {
+    height: 6,
+    backgroundColor: SF.wash,
+    marginTop: SPACE.sm,
+  },
+  preview: {
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.lg,
   },
   previewTitle: {
-    fontSize: 14,
-    fontWeight: 'bold',
-    marginBottom: 8,
-    color: '#666',
+    fontSize: 18,
+    lineHeight: 24,
+    color: SF.cocoa,
+    marginBottom: SPACE.sm,
   },
   previewText: {
-    lineHeight: 22,
-  },
-  note: {
-    marginTop: 16,
-    fontSize: 12,
-    color: '#666',
-    fontStyle: 'italic',
-    textAlign: 'center',
+    fontSize: 18,
+    lineHeight: 26,
+    color: SF.ink,
   },
 });

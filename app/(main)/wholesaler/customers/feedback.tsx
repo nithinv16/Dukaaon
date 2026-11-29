@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { View, StyleSheet, FlatList } from 'react-native';
-import { Text, Card, IconButton, Chip, Button, Avatar, TextInput } from 'react-native-paper';
+import { Text, Card, IconButton, Chip, Button, ActivityIndicator, Avatar, TextInput } from 'react-native-paper';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { supabase } from '../../../../services/supabase/supabase';
 import { useLanguage } from '../../../../contexts/LanguageContext';
@@ -21,7 +21,7 @@ export default function CustomerFeedback() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const { currentLanguage } = useLanguage();
   const [feedback, setFeedback] = useState<Feedback[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true); // Start true so the empty state doesn't flash before the first load finishes.
   const [response, setResponse] = useState('');
   const [selectedFeedback, setSelectedFeedback] = useState<string | null>(null);
   const [translations, setTranslations] = useState({
@@ -227,7 +227,9 @@ export default function CustomerFeedback() {
         renderItem={renderFeedback}
         keyExtractor={item => item.id}
         contentContainerStyle={styles.list}
-        ListEmptyComponent={() => (
+        ListEmptyComponent={() => loading ? (
+          <ActivityIndicator style={styles.emptyState} /> // Spinner until the first fetch ends, so the empty state doesn't flash.
+        ) : (
           <View style={styles.emptyState}>
             <Text variant="titleMedium" style={styles.emptyTitle}>
               {translations.noFeedback}

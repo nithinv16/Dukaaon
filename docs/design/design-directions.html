@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dukaaon: design directions for the retailer app</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;600;700;800&family=Noto+Sans:wght@400;500;600;700&family=Noto+Sans+Devanagari:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  /* Preview page chrome (not part of any direction) */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Noto Sans', system-ui, sans-serif; background: #E9EAEE; color: #22252B; padding: 32px 24px 64px; }
+  .page-head { max-width: 1180px; margin: 0 auto 28px; }
+  .page-head h1 { font-size: 26px; font-weight: 700; margin-bottom: 8px; }
+  .page-head p { font-size: 16px; line-height: 1.55; max-width: 760px; color: #444A55; }
+  .row { display: flex; gap: 36px; flex-wrap: wrap; justify-content: center; max-width: 1240px; margin: 0 auto; }
+  .col { width: 360px; }
+  .col h2 { font-size: 20px; font-weight: 700; margin-bottom: 4px; }
+  .col .tag { font-size: 14px; color: #5B6270; margin-bottom: 14px; }
+  .notes { margin-top: 16px; font-size: 14.5px; line-height: 1.55; color: #333944; }
+  .notes b { color: #1d2129; }
+  .notes ul { padding-left: 18px; margin-top: 6px; }
+  .notes li { margin-bottom: 4px; }
+  .rec { display: inline-block; background: #1E2A5A; color: #fff; font-size: 13px; font-weight: 600; padding: 3px 10px; border-radius: 6px; margin-bottom: 8px; }
+
+  /* Phone frame: 360 x 760 dp, a common budget Android size */
+  .phone { width: 360px; height: 760px; border-radius: 28px; overflow: hidden; position: relative;
+           box-shadow: 0 0 0 10px #15171B, 0 24px 48px rgba(0,0,0,.28); }
+  .status { position: relative; z-index: 2; height: 28px; display: flex; justify-content: space-between; align-items: center; padding: 0 18px; font-size: 12.5px; font-weight: 600; }
+  .scroll { position: absolute; inset: 28px 0 0 0; overflow: hidden; }
+  img.pic { width: 100%; height: 100%; object-fit: contain; }
+
+  /* ============ A. Frosted Saffron (glassmorphism, done for legibility) ============ */
+  .A { background: #FFF7EE; font-family: 'Noto Sans', sans-serif; color: #241A10; }
+  .A .status { color: #3A2410; }
+  .A .sky { position: absolute; inset: 0 0 auto 0; height: 300px;
+            background: radial-gradient(120% 90% at 85% -10%, #FFD08A 0%, rgba(255,208,138,0) 60%),
+                        linear-gradient(170deg, #F08A24 0%, #F6A94A 45%, #FFF7EE 100%); }
+  .A .glass { background: rgba(255,255,255,.74); backdrop-filter: blur(18px) saturate(160%); -webkit-backdrop-filter: blur(18px) saturate(160%);
+              border: 1px solid rgba(255,255,255,.7); box-shadow: inset 0 1px 0 rgba(255,255,255,.9), 0 8px 24px rgba(120,60,0,.14); }
+  .A .top { position: relative; padding: 10px 16px 0; }
+  .A .loc { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 16px; }
+  .A .loc .pin { width: 34px; height: 34px; border-radius: 10px; background: #fff; display: grid; place-items: center; font-weight: 800; color: #B35400; }
+  .A .loc .t1 { font-size: 14px; color: #5A4632; }
+  .A .loc .t2 { font-size: 16px; font-weight: 700; }
+  .A .avatar { margin-left: auto; width: 40px; height: 40px; border-radius: 50%; background: #3A2410; color: #fff; display: grid; place-items: center; font-weight: 700; }
+  .A .search { margin-top: 12px; height: 54px; border-radius: 27px; display: flex; align-items: center; padding: 0 8px 0 18px; font-size: 16px; color: #5A4632; }
+  .A .search .mic { margin-left: auto; height: 40px; padding: 0 14px; border-radius: 20px; background: #B35400; color: #fff; font-weight: 600; font-size: 15px; display: grid; place-items: center; }
+  .A .sheet { position: relative; margin-top: 18px; background: #FFFFFF; border-radius: 26px 26px 0 0; padding: 18px 16px 120px; min-height: 600px; }
+  .A h3 { font-family: 'Baloo 2', sans-serif; font-size: 22px; font-weight: 700; line-height: 1.1; margin-bottom: 12px; color: #241A10; }
+  .A .cats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px 8px; }
+  .A .cat { text-align: center; }
+  .A .cat .ic { height: 70px; border-radius: 20px; background: #FFF1E1; padding: 10px; }
+  .A .cat .nm { margin-top: 6px; font-size: 13.5px; font-weight: 600; line-height: 1.25; }
+  .A .prod { margin-top: 20px; display: flex; gap: 12px; }
+  .A .pc { flex: 0 0 156px; border-radius: 18px; border: 1px solid #F1E3D2; padding: 10px; }
+  .A .pc .im { height: 92px; border-radius: 12px; background: #FFF6EC; padding: 8px; }
+  .A .pc .nm { font-size: 15px; font-weight: 600; margin-top: 8px; line-height: 1.3; }
+  .A .pc .pr { font-size: 19px; font-weight: 800; margin-top: 4px; }
+  .A .pc .mrp { font-size: 13.5px; color: #6A5A49; text-decoration: line-through; margin-left: 6px; font-weight: 500; }
+  .A .pc .add { margin-top: 8px; height: 44px; border-radius: 12px; background: #B35400; color: #fff; font-weight: 700; font-size: 16px; display: grid; place-items: center; }
+  .A .nav { position: absolute; left: 12px; right: 12px; bottom: 12px; height: 74px; border-radius: 37px; display: flex; align-items: center; padding: 0 6px; }
+  .A .ni { flex: 1; text-align: center; font-size: 12.5px; font-weight: 600; color: #4A3826; }
+  .A .ni .dot { width: 26px; height: 26px; border-radius: 8px; margin: 0 auto 4px; border: 2.5px solid #4A3826; }
+  .A .ni.on { color: #B35400; }
+  .A .ni.on .dot { background: #B35400; border-color: #B35400; }
+  .A .call { flex: 1.2; display: flex; flex-direction: column; align-items: center; }
+  .A .call .btn { width: 60px; height: 60px; border-radius: 50%; margin-top: -34px; background: linear-gradient(160deg, #F7A13C, #B35400);
+                  box-shadow: 0 0 0 5px rgba(255,255,255,.85), 0 10px 20px rgba(179,84,0,.4); display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 13px; }
+  .A .call span { font-size: 12.5px; font-weight: 700; color: #B35400; margin-top: 4px; }
+
+  /* ============ B. Mandi Ledger (grounded in the wholesale market) ============ */
+  .B { background: #FFFFFF; font-family: 'Baloo 2', sans-serif; color: #172042; }
+  .B .status { background: #1E2A5A; color: #fff; }
+  .B .bar { background: #1E2A5A; color: #fff; padding: 6px 16px 18px; }
+  .B .bar .r1 { display: flex; align-items: center; gap: 10px; }
+  .B .bar .shop { font-size: 21px; font-weight: 700; line-height: 1.1; }
+  .B .bar .addr { font-family: 'Noto Sans'; font-size: 14px; color: #C9D0EA; margin-top: 2px; }
+  .B .bar .cart { margin-left: auto; height: 44px; padding: 0 14px; border-radius: 10px; background: #F0A21A; color: #172042; font-weight: 800; font-size: 16px; display: flex; align-items: center; gap: 6px; }
+  .B .bar .cart b { background: #172042; color: #F0A21A; border-radius: 6px; padding: 0 6px; font-size: 14px; }
+  .B .search { margin-top: 14px; height: 54px; border-radius: 10px; background: #fff; display: flex; align-items: center; padding: 0 6px 0 16px; font-family: 'Noto Sans'; font-size: 16px; color: #4B5578; }
+  .B .search .mic { margin-left: auto; height: 42px; padding: 0 14px; border-radius: 8px; background: #1E2A5A; color: #fff; font-family: 'Baloo 2'; font-weight: 700; font-size: 16px; display: grid; place-items: center; }
+  .B .body { padding: 16px 16px 120px; }
+  .B h3 { font-size: 22px; font-weight: 800; margin-bottom: 10px; }
+  .B .cats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .B .cat { display: flex; align-items: center; gap: 10px; height: 68px; border: 2px solid #E3E6F0; border-radius: 12px; padding: 6px 10px 6px 6px; }
+  .B .cat .ic { width: 54px; height: 54px; border-radius: 8px; background: #F4F1E8; padding: 6px; flex: none; }
+  .B .cat .nm { font-size: 17px; font-weight: 700; line-height: 1.1; }
+  .B .cat .hi { font-family: 'Noto Sans Devanagari'; font-size: 14px; color: #4B5578; font-weight: 500; }
+  .B .ledger { margin-top: 18px; border: 2px solid #E3E6F0; border-radius: 12px; overflow: hidden; }
+  .B .lrow { display: flex; align-items: center; gap: 10px; padding: 10px; border-top: 1px dashed #CBD1E3; }
+  .B .lrow:first-child { border-top: 0; }
+  .B .lrow .im { width: 56px; height: 56px; border-radius: 8px; background: #F4F1E8; padding: 6px; flex: none; }
+  .B .lrow .nm { font-size: 17px; font-weight: 700; line-height: 1.15; }
+  .B .lrow .meta { font-family: 'Noto Sans'; font-size: 13.5px; color: #4B5578; }
+  /* Price tag: the swing-tag shape every kirana owner reads at a glance */
+  .B .tagp { position: relative; background: #F0A21A; color: #172042; font-weight: 800; font-size: 19px; padding: 4px 10px 4px 16px; border-radius: 4px 8px 8px 4px; clip-path: polygon(10px 0, 100% 0, 100% 100%, 10px 100%, 0 50%); }
+  .B .pricebox { margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; flex: none; }
+  .B .lrow .mrp { font-family: 'Noto Sans'; font-size: 13px; color: #4B5578; text-align: right; margin-top: 2px; }
+  .B .nav { position: absolute; left: 0; right: 0; bottom: 0; height: 78px; background: #1E2A5A; display: flex; align-items: stretch; }
+  .B .ni { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; color: #C9D0EA; font-size: 14px; font-weight: 700; }
+  .B .ni .dot { width: 24px; height: 24px; border: 2.5px solid currentColor; border-radius: 6px; margin-bottom: 4px; }
+  .B .ni.on { color: #fff; box-shadow: inset 0 4px 0 #F0A21A; }
+  .B .ni.on .dot { background: #F0A21A; border-color: #F0A21A; }
+  .B .call { flex: 1.25; background: #F0A21A; color: #172042; display: flex; flex-direction: column; align-items: center; justify-content: center; font-weight: 800; font-size: 14.5px; }
+  .B .call .btn { width: 34px; height: 34px; border-radius: 50%; border: 3px solid #172042; margin-bottom: 3px; }
+
+  /* ============ C. Hybrid: ledger identity + glass only on floating chrome ============ */
+  .C { background: #F6F7FB; font-family: 'Baloo 2', 'Noto Sans Devanagari', sans-serif; color: #172042; }
+  .C .status { color: #fff; position: relative; z-index: 2; }
+  .C .band { position: absolute; inset: 0 0 auto 0; height: 250px; background:
+             radial-gradient(90% 70% at 100% 0%, rgba(240,162,26,.55) 0%, rgba(240,162,26,0) 60%),
+             linear-gradient(165deg, #1E2A5A 0%, #2C3C7A 70%, #3A4C92 100%); }
+  .C .top { position: relative; padding: 4px 16px 0; color: #fff; }
+  .C .r1 { display: flex; align-items: center; gap: 10px; }
+  .C .shop { font-size: 21px; font-weight: 700; line-height: 1.15; }
+  .C .addr { font-family: 'Noto Sans Devanagari'; font-size: 14px; color: #D3D9F0; }
+  .C .avatar { margin-left: auto; width: 44px; height: 44px; border-radius: 50%; background: #F0A21A; color: #172042; display: grid; place-items: center; font-weight: 800; font-size: 18px; }
+  /* Glass tier "regular": floating search over the band; text stays dark */
+  .C .glass { background: rgba(255,255,255,.86); backdrop-filter: blur(16px) saturate(150%); -webkit-backdrop-filter: blur(16px) saturate(150%);
+              border: 1px solid rgba(255,255,255,.75); box-shadow: inset 0 1px 0 #fff, 0 10px 26px rgba(14,22,56,.22); }
+  .C .search { margin-top: 14px; height: 56px; border-radius: 14px; display: flex; align-items: center; padding: 0 6px 0 16px; font-family: 'Noto Sans Devanagari'; font-size: 16px; color: #3B4466; }
+  .C .search .mic { margin-left: auto; height: 44px; padding: 0 14px; border-radius: 10px; background: #1E2A5A; color: #fff; font-weight: 700; font-size: 16px; display: grid; place-items: center; }
+  .C .body { position: relative; padding: 18px 16px 130px; }
+  .C h3 { font-size: 22px; font-weight: 800; margin-bottom: 10px; color: #fff; }
+  .C .cats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .C .cat { display: flex; align-items: center; gap: 10px; height: 70px; background: #fff; border-radius: 14px; padding: 6px 10px 6px 6px; box-shadow: 0 1px 0 #E3E6F0, 0 2px 6px rgba(23,32,66,.06); }
+  .C .cat .ic { width: 56px; height: 56px; border-radius: 10px; background: #FFF4DF; padding: 6px; flex: none; }
+  .C .cat .nm { font-size: 18px; font-weight: 700; line-height: 1.15; }
+  .C .sec { margin-top: 20px; display: flex; align-items: baseline; }
+  .C .sec h4 { font-size: 21px; font-weight: 800; }
+  .C .sec a { margin-left: auto; font-size: 16px; font-weight: 700; color: #1E2A5A; text-decoration: underline; text-underline-offset: 3px; }
+  .C .ledger { margin-top: 8px; background: #fff; border-radius: 14px; overflow: hidden; box-shadow: 0 1px 0 #E3E6F0; }
+  .C .lrow { display: flex; align-items: center; gap: 10px; padding: 10px; border-top: 1px dashed #CBD1E3; }
+  .C .lrow:first-child { border-top: 0; }
+  .C .lrow .im { width: 58px; height: 58px; border-radius: 10px; background: #FFF4DF; padding: 6px; flex: none; }
+  .C .lrow .nm { font-size: 18px; font-weight: 700; line-height: 1.15; }
+  .C .lrow .meta { font-family: 'Noto Sans Devanagari'; font-size: 14px; color: #4B5578; }
+  .C .tagp { margin-left: auto; background: #F0A21A; color: #172042; font-weight: 800; font-size: 19px; padding: 4px 10px 4px 16px; clip-path: polygon(10px 0, 100% 0, 100% 100%, 10px 100%, 0 50%); border-radius: 0 8px 8px 0; }
+  /* Glass tier "thick": floating nav pill */
+  .C .nav { position: absolute; left: 10px; right: 10px; bottom: 10px; height: 78px; border-radius: 22px; display: flex; align-items: center; padding: 0 4px; }
+  .C .ni { flex: 1; text-align: center; font-size: 13.5px; font-weight: 700; color: #2A3358; }
+  .C .ni .dot { width: 26px; height: 26px; border-radius: 7px; margin: 0 auto 3px; border: 2.5px solid #2A3358; }
+  .C .ni.on { color: #1E2A5A; }
+  .C .ni.on .dot { background: #1E2A5A; border-color: #1E2A5A; box-shadow: 0 0 0 4px rgba(240,162,26,.45); }
+  .C .call { flex: 1.25; display: flex; flex-direction: column; align-items: center; }
+  .C .call .btn { width: 62px; height: 62px; border-radius: 50%; margin-top: -36px; background: #F0A21A; box-shadow: 0 0 0 5px rgba(255,255,255,.9), 0 10px 22px rgba(14,22,56,.3); display: grid; place-items: center; font-weight: 800; color: #172042; font-size: 14px; }
+  .C .call span { font-size: 13.5px; font-weight: 800; color: #172042; margin-top: 3px; }
+</style>
+</head>
+<body>
+<header class="page-head">
+  <h1>Three design directions for the Dukaaon retailer app</h1>
+  <p>Each phone shows the same Home screen with real content at 360 × 760, a common budget Android size. Your bottom bar is kept in all three: Home, Stock Sharing, Call to Order, Loans, Profile. Pick one, or mix parts ("C, but with A's orange"). Nothing in the app changes until you choose.</p>
+</header>
+
+<div class="row">
+
+  <!-- A -->
+  <section class="col">
+    <h2>A. Frosted Saffron</h2>
+    <div class="tag">Your earlier glass look, rebuilt so it stays readable</div>
+    <div class="phone A">
+      <div class="sky"></div>
+      <div class="status"><span>9:41</span><span>4G 72%</span></div>
+      <div class="scroll">
+        <div class="top">
+          <div class="loc glass">
+            <div class="pin">D</div>
+            <div><div class="t1">Deliver to</div><div class="t2">Sharma Kirana, Sector 12</div></div>
+            <div class="avatar">RS</div>
+          </div>
+          <div class="search glass">Search atta, chawal, oil<div class="mic">Speak</div></div>
+        </div>
+        <div class="sheet">
+          <h3>Shop by category</h3>
+          <div class="cats">
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/flour.png" alt=""></div><div class="nm">Atta &amp; Flour</div></div>
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/groceries.png" alt=""></div><div class="nm">Rice &amp; Dal</div></div>
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/snacks.png" alt=""></div><div class="nm">Snacks</div></div>
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/beverages.png" alt=""></div><div class="nm">Drinks</div></div>
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/personal-care.png" alt=""></div><div class="nm">Personal care</div></div>
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/household.png" alt=""></div><div class="nm">Household</div></div>
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/more.png" alt=""></div><div class="nm">All</div></div>
+          </div>
+          <div class="prod">
+            <div class="pc"><div class="im"><img class="pic" src="../../assets/images/categories/flour.png" alt=""></div><div class="nm">Aashirvaad Atta 10 kg</div><div class="pr">₹455<span class="mrp">₹520</span></div><div class="add">Add</div></div>
+            <div class="pc"><div class="im"><img class="pic" src="../../assets/images/categories/groceries.png" alt=""></div><div class="nm">Toor Dal 1 kg</div><div class="pr">₹148<span class="mrp">₹170</span></div><div class="add">Add</div></div>
+          </div>
+        </div>
+      </div>
+      <nav class="nav glass">
+        <div class="ni on"><div class="dot"></div>Home</div>
+        <div class="ni"><div class="dot"></div>Stock</div>
+        <div class="call"><div class="btn">Call</div><span>Order</span></div>
+        <div class="ni"><div class="dot"></div>Loans</div>
+        <div class="ni"><div class="dot"></div>Profile</div>
+      </nav>
+    </div>
+    <div class="notes">
+      <b>What it is:</b> a warm saffron sky behind frosted panels. Following Apple's material guidance, glass is used only on things that float: the location chip, search, and the bottom bar. Products and categories stay on solid white.
+      <ul>
+        <li><b>Good:</b> closest to what you had, and feels premium.</li>
+        <li><b>Watch:</b> true blur is costly on cheap Android phones. There, the glass becomes a 90% white panel that keeps the same edge and shadow.</li>
+        <li><b>Risk:</b> still close to the generic "app template" look.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- B -->
+  <section class="col">
+    <h2>B. Mandi Ledger</h2>
+    <div class="tag">Built from the world of the wholesale market</div>
+    <div class="phone B">
+      <div class="status"><span>9:41</span><span>4G 72%</span></div>
+      <div class="scroll">
+        <div class="bar">
+          <div class="r1">
+            <div><div class="shop">Sharma Kirana</div><div class="addr">Sector 12, Noida</div></div>
+            <div class="cart">Cart <b>3</b></div>
+          </div>
+          <div class="search">Search atta, chawal, oil<div class="mic">Speak</div></div>
+        </div>
+        <div class="body">
+          <h3>Shop by category</h3>
+          <div class="cats">
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/flour.png" alt=""></div><div><div class="nm">Atta &amp; Flour</div><div class="hi">आटा</div></div></div>
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/groceries.png" alt=""></div><div><div class="nm">Rice &amp; Dal</div><div class="hi">चावल, दाल</div></div></div>
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/snacks.png" alt=""></div><div><div class="nm">Snacks</div><div class="hi">नमकीन</div></div></div>
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/household.png" alt=""></div><div><div class="nm">Household</div><div class="hi">घरेलू सामान</div></div></div>
+          </div>
+          <h3 style="margin-top:18px">Best prices near you</h3>
+          <div class="ledger">
+            <div class="lrow"><div class="im"><img class="pic" src="../../assets/images/categories/flour.png" alt=""></div><div><div class="nm">Aashirvaad Atta 10 kg</div><div class="meta">Gupta Traders, 1.2 km</div></div><div class="pricebox"><div class="tagp">₹455</div><div class="mrp">MRP ₹520</div></div></div>
+            <div class="lrow"><div class="im"><img class="pic" src="../../assets/images/categories/groceries.png" alt=""></div><div><div class="nm">Toor Dal 1 kg</div><div class="meta">Min. 5 kg</div></div><div class="pricebox"><div class="tagp">₹148</div><div class="mrp">MRP ₹170</div></div></div>
+            <div class="lrow"><div class="im"><img class="pic" src="../../assets/images/categories/beverages.png" alt=""></div><div><div class="nm">Tata Tea Gold 1 kg</div><div class="meta">Agarwal Stores, 2.4 km</div></div><div class="pricebox"><div class="tagp">₹540</div><div class="mrp">MRP ₹610</div></div></div>
+          </div>
+        </div>
+      </div>
+      <nav class="nav">
+        <div class="ni on"><div class="dot"></div>Home</div>
+        <div class="ni"><div class="dot"></div>Stock</div>
+        <div class="call"><div class="btn"></div>Call to Order</div>
+        <div class="ni"><div class="dot"></div>Loans</div>
+        <div class="ni"><div class="dot"></div>Profile</div>
+      </nav>
+    </div>
+    <div class="notes">
+      <b>What it is:</b> the bill-book blue and the yellow price tag of a mandi. Products are listed like ledger rows: name, seller, and the price on a swing tag.
+      <ul>
+        <li><b>Good:</b> highest contrast. Prices are read at a glance, and it looks like no other app.</li>
+        <li><b>Font:</b> the Baloo family has a matching design for Hindi, Marathi, Bengali, Tamil, Telugu, Kannada and Malayalam, so all eight languages share one friendly look.</li>
+        <li><b>Watch:</b> it's a bigger departure from today's orange, and has no glass.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- C -->
+  <section class="col">
+    <span class="rec">Recommended</span>
+    <h2>C. Ledger + Glass</h2>
+    <div class="tag">B's identity, with A's glass on floating parts only (shown in Hindi)</div>
+    <div class="phone C">
+      <div class="band"></div>
+      <div class="status"><span>9:41</span><span>4G 72%</span></div>
+      <div class="scroll">
+        <div class="top">
+          <div class="r1">
+            <div><div class="shop">शर्मा किराना</div><div class="addr">सेक्टर 12, नोएडा</div></div>
+            <div class="avatar">रा</div>
+          </div>
+          <div class="search glass">आटा, चावल, तेल खोजें<div class="mic">बोलें</div></div>
+        </div>
+        <div class="body">
+          <h3>श्रेणी से खरीदें</h3>
+          <div class="cats">
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/flour.png" alt=""></div><div class="nm">आटा और मैदा</div></div>
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/groceries.png" alt=""></div><div class="nm">चावल और दाल</div></div>
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/snacks.png" alt=""></div><div class="nm">नमकीन</div></div>
+            <div class="cat"><div class="ic"><img class="pic" src="../../assets/images/categories/household.png" alt=""></div><div class="nm">घरेलू सामान</div></div>
+          </div>
+          <div class="sec"><h4>पास में सबसे सस्ता</h4><a>सभी देखें</a></div>
+          <div class="ledger">
+            <div class="lrow"><div class="im"><img class="pic" src="../../assets/images/categories/flour.png" alt=""></div><div><div class="nm">आशीर्वाद आटा 10 किलो</div><div class="meta">गुप्ता ट्रेडर्स, 1.2 किमी</div></div><div class="tagp">₹455</div></div>
+            <div class="lrow"><div class="im"><img class="pic" src="../../assets/images/categories/groceries.png" alt=""></div><div><div class="nm">तूर दाल 1 किलो</div><div class="meta">कम से कम 5 किलो</div></div><div class="tagp">₹148</div></div>
+          </div>
+        </div>
+      </div>
+      <nav class="nav glass">
+        <div class="ni on"><div class="dot"></div>होम</div>
+        <div class="ni"><div class="dot"></div>स्टॉक</div>
+        <div class="call"><div class="btn">कॉल</div><span>कॉल करें</span></div>
+        <div class="ni"><div class="dot"></div>लोन</div>
+        <div class="ni"><div class="dot"></div>प्रोफ़ाइल</div>
+      </nav>
+    </div>
+    <div class="notes">
+      <b>What it is:</b> a deep blue band with a saffron glow at the top. Search and the bottom bar float on glass over it, and everything you read sits on solid white.
+      <ul>
+        <li><b>Good:</b> keeps the premium glass feel you liked, adds a look of its own, and text on the glass stays at a 4.5:1 contrast or better.</li>
+        <li><b>Brand:</b> saffron stays as the action colour, so it still feels like Dukaaon.</li>
+        <li><b>Shown in Hindi</b> to prove the font and layout hold up in Indian scripts.</li>
+      </ul>
+    </div>
+  </section>
+
+</div>
+</body>
+</html>

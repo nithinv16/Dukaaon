@@ -1,11 +1,27 @@
+/**
+ * ProductCardSkeleton - placeholder occupying exactly one product card slot.
+ *
+ * Region heights are imported from OptimizedProductCard rather than restated, so
+ * the placeholder cannot drift out of step with the real card. That matters here:
+ * these are appended to the live FlatList data while the next page loads, so a
+ * mismatched height would make the grid jump at the moment more products arrive.
+ */
+
 import React from 'react';
-import { View, StyleSheet, Animated, Easing } from 'react-native';
+import { View, StyleSheet, Animated, Easing, StyleProp, ViewStyle } from 'react-native';
+// Metrics only - deliberately not importing OptimizedProductCard, which would
+// pull LanguageContext and AsyncStorage into every consumer of this placeholder.
+import { CARD_IMAGE_HEIGHT, PRODUCT_CARD_HEIGHT } from '../products/productCardMetrics';
 
 interface ProductCardSkeletonProps {
-  isWholesaler?: boolean;
+  /**
+   * Sizing from the parent grid. The card is flex-based now, so callers pass
+   * `{ flex: 1 }` to make it share a row evenly.
+   */
+  style?: StyleProp<ViewStyle>;
 }
 
-const ProductCardSkeleton: React.FC<ProductCardSkeletonProps> = ({ isWholesaler = false }) => {
+const ProductCardSkeleton: React.FC<ProductCardSkeletonProps> = ({ style }) => {
   const animatedValue = React.useRef(new Animated.Value(0)).current;
 
   React.useEffect(() => {
@@ -35,32 +51,23 @@ const ProductCardSkeleton: React.FC<ProductCardSkeletonProps> = ({ isWholesaler 
   });
 
   return (
-    <View style={[
-      styles.productCard,
-      isWholesaler ? styles.wholesalerProductCard : styles.categoryProductCard
-    ]}>
+    <View style={[styles.productCard, style]}>
       <View style={styles.productCardInner}>
-        {/* Image skeleton */}
+        {/* Image */}
         <Animated.View style={[styles.imageSkeleton, { opacity }]} />
-        
+
         <View style={styles.productInfo}>
-          {/* Product name skeleton */}
-          <View style={styles.nameContainer}>
-            <Animated.View style={[styles.nameSkeleton, { opacity }]} />
-            <Animated.View style={[styles.nameSkeletonSecond, { opacity }]} />
-          </View>
-          
-          {/* Price skeleton */}
-          <View style={styles.priceInfo}>
-            <Animated.View style={[styles.priceSkeleton, { opacity }]} />
-            <Animated.View style={[styles.unitSkeleton, { opacity }]} />
-          </View>
-          
-          {/* Min quantity skeleton */}
-          <Animated.View style={[styles.minQuantitySkeleton, { opacity }]} />
-          
-          {/* Add button skeleton */}
-          <View style={styles.addButtonContainer}>
+          {/* Brand */}
+          <Animated.View style={[styles.bar, styles.brandSkeleton, { opacity }]} />
+          {/* Name, two lines */}
+          <Animated.View style={[styles.bar, styles.nameSkeleton, { opacity }]} />
+          <Animated.View style={[styles.bar, styles.nameSkeletonSecond, { opacity }]} />
+          {/* Price */}
+          <Animated.View style={[styles.bar, styles.priceSkeleton, { opacity }]} />
+          {/* Seller */}
+          <Animated.View style={[styles.bar, styles.sellerSkeleton, { opacity }]} />
+
+          <View style={styles.actionZone}>
             <Animated.View style={[styles.addButtonSkeleton, { opacity }]} />
           </View>
         </View>
@@ -71,89 +78,63 @@ const ProductCardSkeleton: React.FC<ProductCardSkeletonProps> = ({ isWholesaler 
 
 const styles = StyleSheet.create({
   productCard: {
+    height: PRODUCT_CARD_HEIGHT,
     backgroundColor: '#fff',
-    borderRadius: 8,
+    borderRadius: 16,
     borderWidth: 1,
-    borderColor: '#E0E0E0',
-    height: 220,
-  },
-  wholesalerProductCard: {
-    width: '46%',
-    margin: '2%',
-  },
-  categoryProductCard: {
-    width: '31%',
-    margin: '1%',
+    borderColor: '#EEEEEE',
   },
   productCardInner: {
     overflow: 'hidden',
+    borderRadius: 16,
     flex: 1,
   },
   imageSkeleton: {
     width: '100%',
-    height: 80,
+    height: CARD_IMAGE_HEIGHT,
     backgroundColor: '#E0E0E0',
   },
   productInfo: {
-    padding: 6,
     flex: 1,
-    display: 'flex',
-    flexDirection: 'column',
-    justifyContent: 'space-between',
-    minHeight: 120,
+    padding: 10,
   },
-  nameContainer: {
-    height: 44,
-    marginBottom: 2,
+  bar: {
+    backgroundColor: '#E0E0E0',
+    borderRadius: 4,
+  },
+  brandSkeleton: {
+    height: 9,
+    width: '40%',
+    marginBottom: 6,
   },
   nameSkeleton: {
-    height: 16,
-    backgroundColor: '#E0E0E0',
-    borderRadius: 4,
+    height: 12,
+    width: '92%',
     marginBottom: 4,
-    width: '90%',
   },
   nameSkeletonSecond: {
-    height: 16,
-    backgroundColor: '#E0E0E0',
-    borderRadius: 4,
-    width: '70%',
-  },
-  priceInfo: {
-    marginBottom: 4,
+    height: 12,
+    width: '64%',
+    marginBottom: 6,
   },
   priceSkeleton: {
     height: 16,
-    backgroundColor: '#E0E0E0',
-    borderRadius: 4,
-    width: '60%',
-    marginBottom: 2,
+    width: '48%',
+    marginBottom: 8,
   },
-  unitSkeleton: {
-    height: 9,
-    backgroundColor: '#E0E0E0',
-    borderRadius: 4,
-    width: '40%',
-  },
-  minQuantitySkeleton: {
+  sellerSkeleton: {
     height: 10,
-    backgroundColor: '#E0E0E0',
-    borderRadius: 4,
-    width: '50%',
-    alignSelf: 'center',
-    marginBottom: 4,
+    width: '56%',
   },
-  addButtonContainer: {
-    width: '100%',
-    marginTop: 4,
-    paddingVertical: 2,
-    flex: 0,
+  actionZone: {
+    flex: 1,
+    justifyContent: 'flex-end',
   },
   addButtonSkeleton: {
     backgroundColor: '#E0E0E0',
-    borderRadius: 4,
+    borderRadius: 12,
     width: '100%',
-    height: 30,
+    height: 34,
   },
 });
 

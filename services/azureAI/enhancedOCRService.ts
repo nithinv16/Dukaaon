@@ -1,5 +1,6 @@
 import { GoogleCloudVisionOCRService } from '../googleCloud/visionOCRService';
 import { Alert } from 'react-native';
+import { supabase } from '../supabase/supabase';
 
 export interface ProductMappingResult {
   success: boolean;
@@ -208,21 +209,169 @@ class EnhancedOCRService {
   }
 
   /**
-   * Map extracted items to actual products
+   * Resolve seller display names for a set of seller ids in ONE query.
+   *
+   * Deliberately batched: doing this per product would turn a ten-item shopping
+   * list into twenty round trips.
    */
-  private static async mapItemsToProducts(items: string[]): Promise<ProductMatch[]> {
-    // TODO: Implement actual product database queries
-    // For now, throw an error to indicate this needs real implementation
-    throw new Error('Product mapping not yet implemented. Please implement actual product database queries.');
+  private static async resolveSellerNames(
+    sellerIds: string[]
+  ): Promise<Map<string, string>> {
+    const names = new Map<string, string>();
+    const unique = [...new Set(sellerIds.filter(Boolean))];
+    if (unique.length === 0) return names;
+
+    try {
+      const { data, error } = await supabase
+        .from('seller_details')
+        .select('user_id, business_name, owner_name')
+        .in('user_id', unique);
+
+      if (error) {
+        console.warn('[EnhancedOCR] Could not resolve seller names:', error.message);
+        return names;
+      }
+
+      for (const row of data || []) {
+        names.set(row.user_id, row.business_name || row.owner_name || 'Seller');
+      }
+    } catch (error) {
+      console.warn('[EnhancedOCR] Seller name lookup failed:', error);
+    }
+
+    return names;
   }
 
   /**
-   * Search for products based on query
+   * Turn a search_products_ranked row into a ProductMatch.
+   *
+   * `distance` is reported as 0 because this service has no user location: the
+   * ranked search is scored on relevance, not proximity. Callers that need
+   * distance should scope the search to in-range sellers and compute it there,
+   * rather than having a number invented here.
+   */
+  private static toProductMatch(
+    row: any,
+    originalItem: string,
+    sellerNames: Map<string, string>
+  ): ProductMatch {
+    const stock = Number(row.stock_available ?? 0);
+
+    return {
+      id: row.id,
+      name: row.name || 'Unknown product',
+      category: row.category || row.subcategory || 'Uncategorised',
+      price: Number(row.price) || 0,
+      wholesaler: {
+        id: row.seller_id,
+        name: sellerNames.get(row.seller_id) || 'Seller',
+        distance: 0,
+        inStock: stock > 0,
+      },
+      // search_products_ranked sums weighted signals; the observed ceiling is
+      // ~5.1 (subcategory 2.0 + category 1.2 + name 1.0 + brand 0.4 + substring
+      // 0.5). Normalising against that keeps confidence inside 0..1 without
+      // claiming more precision than the ranking actually has.
+      confidence: Math.max(0, Math.min(1, Number(row.rank) / 5)),
+      originalItem,
+    };
+  }
+
+  /**
+   * Run one ranked search and return the rows.
+   *
+   * Uses the search_products_ranked RPC — the same ranking the in-app search
+   * uses — so an OCR'd "rice" resolves the way typing "rice" does, instead of
+   * this service inventing a second, divergent notion of relevance.
+   */
+  private static async runRankedSearch(term: string, limit: number): Promise<any[]> {
+    const query = term.trim();
+    if (!query) return [];
+
+    const { data, error } = await supabase.rpc('search_products_ranked', {
+      p_query: query,
+      p_seller_ids: null,
+      p_limit: limit,
+    });
+
+    if (error) {
+      console.warn(`[EnhancedOCR] Search failed for "${query}":`, error.message);
+      return [];
+    }
+
+    return data || [];
+  }
+
+  /**
+   * Map extracted items to actual products.
+   *
+   * Previously threw 'Product mapping not yet implemented', which meant every
+   * advertised OCR-to-cart flow failed at step 4 — the feature could not succeed
+   * for any input.
+   *
+   * Returns at most one match per extracted item: the best-ranked product above a
+   * minimum confidence. Items with no acceptable match are simply absent from the
+   * result, which is what the caller diffs against to build `unavailableItems`.
+   */
+  private static async mapItemsToProducts(items: string[]): Promise<ProductMatch[]> {
+    // Below this, a "match" is noise. An unmatched item shown as unavailable is
+    // honest; a wrong product silently added to a cart is not.
+    const MIN_CONFIDENCE = 0.2;
+
+    const cleaned = items.map(item => item.trim()).filter(item => item.length > 1);
+    if (cleaned.length === 0) return [];
+
+    try {
+      // One search per item, issued together. Each returns a handful of rows, and
+      // only the best is kept.
+      const searches = await Promise.all(
+        cleaned.map(async item => ({
+          item,
+          rows: await this.runRankedSearch(item, 3),
+        }))
+      );
+
+      const sellerIds = searches.flatMap(s => s.rows.map((r: any) => r.seller_id));
+      const sellerNames = await this.resolveSellerNames(sellerIds);
+
+      const matches: ProductMatch[] = [];
+      for (const { item, rows } of searches) {
+        if (rows.length === 0) continue;
+
+        // The RPC already orders by rank descending.
+        const best = this.toProductMatch(rows[0], item, sellerNames);
+        if (best.confidence >= MIN_CONFIDENCE) {
+          matches.push(best);
+        }
+      }
+
+      return matches;
+    } catch (error) {
+      console.error('[EnhancedOCR] mapItemsToProducts failed:', error);
+      return [];
+    }
+  }
+
+  /**
+   * Search for products based on a free-text query.
+   *
+   * Previously threw 'Product search not yet implemented', so the single-product
+   * OCR lookup could never return a suggestion.
    */
   private static async searchProducts(query: string): Promise<ProductMatch[]> {
-    // TODO: Implement actual product search API
-    // For now, throw an error to indicate this needs real implementation
-    throw new Error('Product search not yet implemented. Please implement actual product search API.');
+    try {
+      const rows = await this.runRankedSearch(query, 10);
+      if (rows.length === 0) return [];
+
+      const sellerNames = await this.resolveSellerNames(
+        rows.map((r: any) => r.seller_id)
+      );
+
+      return rows.map((row: any) => this.toProductMatch(row, query, sellerNames));
+    } catch (error) {
+      console.error('[EnhancedOCR] searchProducts failed:', error);
+      return [];
+    }
   }
 
 

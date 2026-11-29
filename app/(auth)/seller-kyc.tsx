@@ -1,18 +1,19 @@
 import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, ScrollView, Platform, Dimensions, Pressable } from 'react-native';
-import { Text, Button, TextInput, HelperText, SegmentedButtons, Surface } from 'react-native-paper';
+import { View, StyleSheet, ScrollView, Pressable, Alert, Text } from 'react-native';
 import { useRouter } from 'expo-router';
 import { SystemStatusBar } from '../../components/SystemStatusBar';
 import { DocumentUpload } from '../../components/kyc/DocumentUpload';
-import { BusinessForm } from '../../components/kyc/BusinessForm';
+import { KycTextField } from '../../components/kyc/KycTextField';
+import { KycButton } from '../../components/kyc/KycButton';
 import { supabase } from '../../services/supabase/supabase';
 import { useAuthStore } from '../../store/auth';
-import { useLanguage } from '../../contexts/LanguageContext';
-import { translationService } from '../../services/translationService';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { userFacingError } from '../../utils/userFacingError';
+import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
+import { DisplayText } from '../../components/shopfront/DisplayText';
+import { tapHaptic, warningHaptic } from '../../utils/haptics';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { WHOLESALER_COLORS } from '../../constants/colors';
-import { LinearGradient } from 'expo-linear-gradient';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { SimpleAuthLoader } from '../../services/auth/SimpleAuthLoader';
 
@@ -35,75 +36,55 @@ interface SellerKYCForm {
   imageUrl?: string;
 }
 
+// Original English text. Bundled in constants/translations/auth.ts.
+const SELLER_KYC_TEXTS = {
+  businessDetails: 'Business Details',
+  provideWholesaleDetails: 'Provide your wholesale business details',
+  businessName: 'Business Name',
+  ownerName: 'Owner Name',
+  typeOfSeller: 'Type of Seller',
+  wholesaler: 'Wholesaler',
+  manufacturer: 'Manufacturer',
+  yearsInBusiness: 'Years in Business',
+  registrationNumber: 'Registration Number',
+  gstNumber: 'GST Number',
+  businessDescription: 'Business Description',
+  businessDescriptionPlaceholder: 'Brief description of what your business specializes in',
+  businessAddress: 'Business Address',
+  streetAddress: 'Street Address',
+  city: 'City',
+  state: 'State',
+  pincode: 'Pincode',
+  shopPhoto: 'Shop Photo',
+  shopPhotoDescription: 'Upload a clear photo of your shop\'s front',
+  takePhoto: 'Take Photo',
+  chooseFile: 'Choose File',
+  submit: 'Submit',
+  businessNameRequired: 'Business name is required',
+  ownerNameRequired: 'Owner name is required',
+  yearsInBusinessRequired: 'Years in business is required',
+  registrationNumberRequired: 'Registration number is required',
+  gstNumberRequired: 'GST number is required',
+  validGstNumber: 'Enter a valid GST number',
+  allAddressFieldsRequired: 'All address fields are required',
+  validPincode: 'Enter a valid 6-digit pincode',
+  shopPhotoRequired: 'Shop photo is required',
+  submitKycError: 'Failed to submit KYC details. Please try again.',
+  changeRole: 'Change Role',
+  changeRoleTitle: 'Change role?',
+  changeRoleMessage: 'You will be logged out and will need to log in again with your mobile number.',
+  cancel: 'Cancel',
+  seller: 'Seller',
+  fixFieldsAbove: 'Please fix the highlighted fields above.',
+};
+
 export default function SellerKYC() {
   const router = useRouter();
   const user = useAuthStore((state) => state.user);
-  const { currentLanguage } = useLanguage();
   const setUser = useAuthStore((state) => state.setUser);
   const setSession = useAuthStore((state) => state.setSession);
 
-  const originalTexts = {
-    businessDetails: 'Business Details',
-    provideWholesaleDetails: 'Provide your wholesale business details',
-    businessName: 'Business Name',
-    ownerName: 'Owner Name',
-    typeOfSeller: 'Type of Seller',
-    wholesaler: 'Wholesaler',
-    manufacturer: 'Manufacturer',
-    yearsInBusiness: 'Years in Business',
-    registrationNumber: 'Registration Number',
-    gstNumber: 'GST Number',
-    businessDescription: 'Business Description',
-    businessDescriptionPlaceholder: 'Brief description of what your business specializes in',
-    businessAddress: 'Business Address',
-    streetAddress: 'Street Address',
-    city: 'City',
-    state: 'State',
-    pincode: 'Pincode',
-    shopPhoto: 'Shop Photo',
-    shopPhotoDescription: 'Upload a clear photo of your shop\'s front',
-    takePhoto: 'Take Photo',
-    chooseFile: 'Choose File',
-    submit: 'Submit',
-    businessNameRequired: 'Business name is required',
-    ownerNameRequired: 'Owner name is required',
-    yearsInBusinessRequired: 'Years in business is required',
-    registrationNumberRequired: 'Registration number is required',
-    gstNumberRequired: 'GST number is required',
-    validGstNumber: 'Enter a valid GST number',
-    allAddressFieldsRequired: 'All address fields are required',
-    validPincode: 'Enter a valid 6-digit pincode',
-    shopPhotoRequired: 'Shop photo is required',
-    submitKycError: 'Failed to submit KYC details. Please try again.'
-  };
-
-  const [translations, setTranslations] = useState<any>(originalTexts);
-
-  useEffect(() => {
-    const loadTranslations = async () => {
-      try {
-        if (!currentLanguage || currentLanguage === 'en') {
-          setTranslations(originalTexts);
-          return;
-        }
-
-        // Translate each text individually using translateText method
-        const translationPromises = Object.entries(originalTexts).map(async ([key, value]) => {
-          const translated = await translationService.translateText(value, currentLanguage);
-          return [key, translated.translatedText];
-        });
-
-        const translatedEntries = await Promise.all(translationPromises);
-        const newTranslations = Object.fromEntries(translatedEntries);
-        setTranslations(newTranslations);
-      } catch (error) {
-        console.error('Error loading translations:', error);
-        setTranslations(originalTexts); // Fallback to original texts
-      }
-    };
-
-    loadTranslations();
-  }, [currentLanguage]);
+  const { t: translations } = useInstantTranslation(SELLER_KYC_TEXTS);
 
   const [form, setForm] = useState<SellerKYCForm>({
     businessName: '',
@@ -125,9 +106,25 @@ export default function SellerKYC() {
   const [errors, setErrors] = useState<Partial<Record<keyof SellerKYCForm | 'address', string>>>({});
   const [loading, setLoading] = useState(false);
   const [imageUploaded, setImageUploaded] = useState(false);
+  // Shown in the banner right above the sticky Submit button.
+  const [submitError, setSubmitError] = useState('');
+  const insets = useSafeAreaInsets();
+
+  // A short warning buzz when the banner shows a problem.
+  useEffect(() => {
+    if (submitError) warningHaptic();
+  }, [submitError]);
+
+  // Changing role signs the user out, so confirm first.
+  const handleChangeRole = () => {
+    Alert.alert(translations.changeRoleTitle, translations.changeRoleMessage, [
+      { text: translations.cancel, style: 'cancel' },
+      { text: translations.changeRole, style: 'destructive', onPress: doChangeRole },
+    ]);
+  };
 
   // Handle role change - update database and navigate to login
-  const handleChangeRole = async () => {
+  const doChangeRole = async () => {
     try {
       if (user?.id) {
         console.log('Changing role for user:', user.id);
@@ -204,7 +201,11 @@ export default function SellerKYC() {
   };
 
   const handleSubmit = async () => {
-    if (!validateForm()) return;
+    setSubmitError('');
+    if (!validateForm()) {
+      setSubmitError(translations.fixFieldsAbove);
+      return;
+    }
 
     setLoading(true);
     try {
@@ -304,7 +305,7 @@ export default function SellerKYC() {
 
     } catch (error) {
       console.error('Error in seller KYC:', error);
-      setErrors({ businessName: translations.submitKycError });
+      setSubmitError(userFacingError(error, 'Failed to submit KYC details. Please try again.'));
     } finally {
       setLoading(false);
     }
@@ -312,180 +313,142 @@ export default function SellerKYC() {
 
   return (
     <View style={styles.container}>
-      <SystemStatusBar style="light" backgroundColor={WHOLESALER_COLORS.headerBg} />
+      <SystemStatusBar style="dark" />
 
-      <View style={styles.headerContainer}>
-        <LinearGradient
-          colors={[WHOLESALER_COLORS.headerBg, '#1E2738']}
-          style={styles.headerGradient}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
+      {/* Task header. Back = change role (asks first: it logs the user out). */}
+      <View style={[styles.header, { paddingTop: insets.top + SPACE.xs }]}>
+        <Pressable
+          style={styles.backButton}
+          android_ripple={{ color: SF.cream2, borderless: true }}
+          onPress={handleChangeRole}
+          accessibilityRole="button"
+          accessibilityLabel={translations.changeRole}
         >
-          <SafeAreaView edges={['top', 'left', 'right']}>
-            {/* Back Button Row */}
-            <View style={styles.backButtonRow}>
-              <Pressable
-                style={styles.backButton}
-                onPress={handleChangeRole}
-              >
-                <MaterialCommunityIcons name="arrow-left" size={24} color="#fff" />
-                <Text style={styles.backButtonText}>Change Role</Text>
-              </Pressable>
-              <View style={styles.roleBanner}>
-                <MaterialCommunityIcons name="store" size={14} color={WHOLESALER_COLORS.secondary} />
-                <Text style={styles.roleBannerText}>SELLER</Text>
-              </View>
-            </View>
-
-            <View style={styles.headerContent}>
-              <View style={styles.iconContainer}>
-                <MaterialCommunityIcons name="store-cog" size={32} color={WHOLESALER_COLORS.secondary} />
-              </View>
-              <View>
-                <Text variant="headlineSmall" style={styles.title}>
-                  {translations.businessDetails}
-                </Text>
-                <Text variant="bodyMedium" style={styles.subtitle}>
-                  {translations.provideWholesaleDetails}
-                </Text>
-              </View>
-            </View>
-          </SafeAreaView>
-        </LinearGradient>
+          <MaterialCommunityIcons name="arrow-left" size={26} color={SF.cocoa} />
+        </Pressable>
+        <DisplayText style={styles.headerTitle} numberOfLines={2} accessibilityRole="header">
+          {translations.businessDetails}
+        </DisplayText>
       </View>
 
       <ScrollView
         style={styles.scrollView}
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
       >
-        <Surface style={styles.formCard} elevation={2}>
-          <View style={styles.sectionHeader}>
-            <Text style={styles.sectionTitle}>{translations.businessName}</Text>
+        <View style={styles.intro}>
+          <Text style={styles.introText}>{translations.provideWholesaleDetails}</Text>
+          <View style={styles.roleRow}>
+            <View style={styles.rolePill}>
+              <MaterialCommunityIcons name="truck-outline" size={18} color={SF.awning} />
+              <Text style={styles.rolePillText}>{translations.seller}</Text>
+            </View>
+            <Pressable
+              style={styles.roleChange}
+              android_ripple={{ color: SF.cream2 }}
+              onPress={handleChangeRole}
+              accessibilityRole="button"
+              accessibilityLabel={translations.changeRole}
+            >
+              <Text style={styles.roleChangeText}>{translations.changeRole}</Text>
+            </Pressable>
           </View>
+        </View>
 
-          <TextInput
-            mode="outlined"
+        <View style={styles.section}>
+          <DisplayText style={styles.sectionTitle} accessibilityRole="header">{translations.businessName}</DisplayText>
+
+          <KycTextField
             label={translations.businessName}
             value={form.businessName}
             onChangeText={(value) => setForm({ ...form, businessName: value })}
-            error={!!errors.businessName}
-            style={styles.input}
-            outlineStyle={styles.inputOutline}
-            activeOutlineColor={WHOLESALER_COLORS.primary}
+            error={errors.businessName}
+            icon="storefront-outline"
           />
-          {errors.businessName && (
-            <HelperText type="error">{errors.businessName}</HelperText>
-          )}
 
-          <TextInput
-            mode="outlined"
+          <KycTextField
             label={translations.ownerName}
             value={form.ownerName}
             onChangeText={(value) => setForm({ ...form, ownerName: value })}
-            error={!!errors.ownerName}
-            style={styles.input}
-            outlineStyle={styles.inputOutline}
-            activeOutlineColor={WHOLESALER_COLORS.primary}
-            left={<TextInput.Icon icon="account" color={WHOLESALER_COLORS.mediumGrey} />}
+            error={errors.ownerName}
+            icon="account-outline"
           />
-          {errors.ownerName && (
-            <HelperText type="error">{errors.ownerName}</HelperText>
-          )}
 
           <Text style={styles.label}>{translations.typeOfSeller}</Text>
-          <SegmentedButtons
-            value={form.sellerType}
-            onValueChange={(value) => setForm({ ...form, sellerType: value as SellerType })}
-            buttons={[
-              {
-                value: 'wholesaler',
-                label: translations.wholesaler,
-                icon: 'warehouse',
-                style: form.sellerType === 'wholesaler' ? { backgroundColor: WHOLESALER_COLORS.selected } : {}
-              },
-              {
-                value: 'manufacturer',
-                label: translations.manufacturer,
-                icon: 'factory',
-                style: form.sellerType === 'manufacturer' ? { backgroundColor: WHOLESALER_COLORS.selected } : {}
-              },
-            ]}
-            style={styles.sellerType}
-            density="medium"
-          />
-
-          <View style={styles.row}>
-            <View style={styles.halfInput}>
-              <TextInput
-                mode="outlined"
-                label={translations.yearsInBusiness}
-                value={form.yearsInBusiness}
-                onChangeText={(value) => setForm({ ...form, yearsInBusiness: value.replace(/[^0-9]/g, '') })}
-                keyboardType="number-pad"
-                error={!!errors.yearsInBusiness}
-                style={styles.input}
-                outlineStyle={styles.inputOutline}
-                activeOutlineColor={WHOLESALER_COLORS.primary}
-              />
-              {errors.yearsInBusiness && (
-                <HelperText type="error">{errors.yearsInBusiness}</HelperText>
-              )}
-            </View>
+          <View style={styles.sellerType} accessibilityRole="radiogroup">
+            {([
+              { value: 'wholesaler', label: translations.wholesaler, icon: 'warehouse' },
+              { value: 'manufacturer', label: translations.manufacturer, icon: 'factory' },
+            ] as const).map((option) => {
+              const selected = form.sellerType === option.value;
+              return (
+                <Pressable
+                  key={option.value}
+                  style={[styles.typeOption, selected ? styles.typeOptionSelected : styles.typeOptionIdle]}
+                  android_ripple={{ color: SF.cream2 }}
+                  onPress={() => {
+                    if (!selected) tapHaptic();
+                    setForm({ ...form, sellerType: option.value as SellerType });
+                  }}
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected, checked: selected }}
+                  accessibilityLabel={option.label}
+                >
+                  <MaterialCommunityIcons name={option.icon} size={22} color={SF.awning} />
+                  <Text style={styles.typeOptionText}>{option.label}</Text>
+                  <MaterialCommunityIcons
+                    name={selected ? 'radiobox-marked' : 'radiobox-blank'}
+                    size={22}
+                    color={selected ? SF.awning : SF.ink2}
+                  />
+                </Pressable>
+              );
+            })}
           </View>
 
-          <TextInput
-            mode="outlined"
+          <KycTextField
+            label={translations.yearsInBusiness}
+            value={form.yearsInBusiness}
+            onChangeText={(value) => setForm({ ...form, yearsInBusiness: value.replace(/[^0-9]/g, '') })}
+            keyboardType="number-pad"
+            error={errors.yearsInBusiness}
+            icon="calendar-outline"
+          />
+
+          <KycTextField
             label={translations.registrationNumber}
             value={form.registrationNumber}
             onChangeText={(value) => setForm({ ...form, registrationNumber: value })}
-            error={!!errors.registrationNumber}
-            style={styles.input}
-            outlineStyle={styles.inputOutline}
-            activeOutlineColor={WHOLESALER_COLORS.primary}
-            left={<TextInput.Icon icon="file-certificate" color={WHOLESALER_COLORS.mediumGrey} />}
+            error={errors.registrationNumber}
+            icon="file-certificate-outline"
           />
-          {errors.registrationNumber && (
-            <HelperText type="error">{errors.registrationNumber}</HelperText>
-          )}
 
-          <TextInput
-            mode="outlined"
+          <KycTextField
             label={translations.gstNumber}
             value={form.gstNumber}
             onChangeText={(value) => setForm({ ...form, gstNumber: value.toUpperCase() })}
-            error={!!errors.gstNumber}
+            error={errors.gstNumber}
             autoCapitalize="characters"
-            style={styles.input}
-            outlineStyle={styles.inputOutline}
-            activeOutlineColor={WHOLESALER_COLORS.primary}
-            left={<TextInput.Icon icon="bank" color={WHOLESALER_COLORS.mediumGrey} />}
+            icon="bank-outline"
           />
-          {errors.gstNumber && (
-            <HelperText type="error">{errors.gstNumber}</HelperText>
-          )}
 
-          <TextInput
-            mode="outlined"
+          <KycTextField
             label={translations.businessDescription}
             value={form.description}
             onChangeText={(value) => setForm({ ...form, description: value })}
             placeholder={translations.businessDescriptionPlaceholder}
             multiline
             numberOfLines={3}
-            style={[styles.input, styles.textArea]}
-            outlineStyle={styles.inputOutline}
-            activeOutlineColor={WHOLESALER_COLORS.primary}
           />
-        </Surface>
+        </View>
 
-        <Surface style={styles.formCard} elevation={2}>
-          <View style={styles.sectionHeader}>
-            <Text style={styles.sectionTitle}>{translations.businessAddress}</Text>
-          </View>
+        <View style={styles.separator} />
 
-          <TextInput
-            mode="outlined"
+        <View style={styles.section}>
+          <DisplayText style={styles.sectionTitle} accessibilityRole="header">{translations.businessAddress}</DisplayText>
+
+          <KycTextField
             label={translations.streetAddress}
             value={form.address.street}
             onChangeText={(value) => setForm({
@@ -494,45 +457,31 @@ export default function SellerKYC() {
             })}
             multiline
             numberOfLines={2}
-            style={styles.input}
-            outlineStyle={styles.inputOutline}
-            activeOutlineColor={WHOLESALER_COLORS.primary}
-            left={<TextInput.Icon icon="map-marker" color={WHOLESALER_COLORS.mediumGrey} />}
+            icon="map-marker-outline"
           />
 
           <View style={styles.row}>
-            <View style={styles.halfInput}>
-              <TextInput
-                mode="outlined"
-                label={translations.city}
-                value={form.address.city}
-                onChangeText={(value) => setForm({
-                  ...form,
-                  address: { ...form.address, city: value }
-                })}
-                style={styles.input}
-                outlineStyle={styles.inputOutline}
-                activeOutlineColor={WHOLESALER_COLORS.primary}
-              />
-            </View>
-            <View style={styles.halfInput}>
-              <TextInput
-                mode="outlined"
-                label={translations.state}
-                value={form.address.state}
-                onChangeText={(value) => setForm({
-                  ...form,
-                  address: { ...form.address, state: value }
-                })}
-                style={styles.input}
-                outlineStyle={styles.inputOutline}
-                activeOutlineColor={WHOLESALER_COLORS.primary}
-              />
-            </View>
+            <KycTextField
+              label={translations.city}
+              value={form.address.city}
+              onChangeText={(value) => setForm({
+                ...form,
+                address: { ...form.address, city: value }
+              })}
+              containerStyle={styles.halfInput}
+            />
+            <KycTextField
+              label={translations.state}
+              value={form.address.state}
+              onChangeText={(value) => setForm({
+                ...form,
+                address: { ...form.address, state: value }
+              })}
+              containerStyle={styles.halfInput}
+            />
           </View>
 
-          <TextInput
-            mode="outlined"
+          <KycTextField
             label={translations.pincode}
             value={form.address.pincode}
             onChangeText={(value) => setForm({
@@ -541,17 +490,14 @@ export default function SellerKYC() {
             })}
             keyboardType="number-pad"
             maxLength={6}
-            style={styles.input}
-            outlineStyle={styles.inputOutline}
-            activeOutlineColor={WHOLESALER_COLORS.primary}
-            left={<TextInput.Icon icon="pin" color={WHOLESALER_COLORS.mediumGrey} />}
+            error={errors.address}
+            icon="mailbox-outline"
           />
-          {errors.address && (
-            <HelperText type="error">{errors.address}</HelperText>
-          )}
-        </Surface>
+        </View>
 
-        <Surface style={styles.formCard} elevation={2}>
+        <View style={styles.separator} />
+
+        <View style={styles.section}>
           <DocumentUpload
             type="shop_photo"
             title={translations.shopPhoto}
@@ -559,7 +505,6 @@ export default function SellerKYC() {
             takePhotoText={translations.takePhoto}
             chooseFileText={translations.chooseFile}
             required
-            style={styles.documentUpload}
             onUpload={async (doc) => {
               try {
                 console.log('Document uploaded:', doc);
@@ -578,24 +523,28 @@ export default function SellerKYC() {
               }
             }}
           />
-          {errors.imageUrl && (
-            <HelperText type="error">{errors.imageUrl}</HelperText>
-          )}
-        </Surface>
+          {errors.imageUrl ? (
+            <Text style={styles.fieldError} accessibilityLiveRegion="polite">{errors.imageUrl}</Text>
+          ) : null}
+        </View>
+      </ScrollView>
 
-        <Button
-          mode="contained"
+      {/* Sticky Submit, with the error banner right above it. */}
+      <View style={[styles.bottomBar, { paddingBottom: insets.bottom + SPACE.md }]}>
+        {submitError ? (
+          <View style={styles.submitErrorBanner} accessibilityLiveRegion="polite">
+            <MaterialCommunityIcons name="alert-circle-outline" size={22} color={SF.danger} style={styles.bannerIcon} />
+            <Text style={styles.submitErrorText}>{submitError}</Text>
+          </View>
+        ) : null}
+        <KycButton
+          label={translations.submit}
           onPress={handleSubmit}
           loading={loading}
           disabled={loading}
           style={styles.submitButton}
-          contentStyle={styles.submitButtonContent}
-          labelStyle={styles.submitButtonLabel}
-          buttonColor={WHOLESALER_COLORS.primary}
-        >
-          {translations.submit}
-        </Button>
-      </ScrollView>
+        />
+      </View>
     </View>
   );
 }
@@ -603,147 +552,174 @@ export default function SellerKYC() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: WHOLESALER_COLORS.surface,
+    backgroundColor: SF.paper,
   },
-  headerContainer: {
-    backgroundColor: WHOLESALER_COLORS.headerBg,
-    borderBottomLeftRadius: 24,
-    borderBottomRightRadius: 24,
-    overflow: 'hidden',
-    elevation: 4,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.2,
-    shadowRadius: 4,
-    zIndex: 1,
-  },
-  headerGradient: {
-    paddingBottom: 24,
-    paddingHorizontal: 20,
-    paddingTop: Platform.OS === 'android' ? 10 : 0,
-  },
-  headerContent: {
+  header: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 16,
-    marginTop: 10,
+    paddingHorizontal: SPACE.xs,
+    paddingBottom: SPACE.xs,
+    backgroundColor: SF.paper,
+    borderBottomWidth: 1,
+    borderBottomColor: SF.line,
   },
-  iconContainer: {
-    width: 48,
-    height: 48,
-    borderRadius: 12,
-    backgroundColor: 'rgba(255, 255, 255, 0.1)',
-    justifyContent: 'center',
+  backButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
     alignItems: 'center',
+    justifyContent: 'center',
   },
-  title: {
-    color: '#fff',
-    fontWeight: 'bold',
-  },
-  subtitle: {
-    color: 'rgba(255, 255, 255, 0.8)',
+  headerTitle: {
+    flex: 1,
+    fontSize: 21,
+    lineHeight: 27,
+    color: SF.cocoa,
+    marginLeft: SPACE.xs,
+    marginRight: SPACE.lg,
   },
   scrollView: {
     flex: 1,
   },
   scrollContent: {
-    padding: 16,
-    paddingBottom: 40,
+    paddingBottom: SPACE.xl,
   },
-  formCard: {
-    backgroundColor: '#fff',
-    borderRadius: 16,
-    padding: 20,
-    marginBottom: 16,
+  intro: {
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.lg,
+    paddingBottom: SPACE.xs,
   },
-  sectionHeader: {
-    marginBottom: 16,
+  introText: {
+    ...TYPE.body,
+    color: SF.ink,
+  },
+  roleRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexWrap: 'wrap',
+    marginTop: SPACE.sm,
+    gap: SPACE.sm,
+  },
+  rolePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: SF.cream,
+    borderRadius: RADIUS.pill,
+    paddingHorizontal: SPACE.md,
+    paddingVertical: 6,
+  },
+  rolePillText: {
+    ...TYPE.label,
+    color: SF.cocoa,
+  },
+  roleChange: {
+    minHeight: MIN_TOUCH,
+    justifyContent: 'center',
+    paddingHorizontal: SPACE.sm,
+    borderRadius: RADIUS.md,
+    overflow: 'hidden',
+  },
+  roleChangeText: {
+    fontSize: 16,
+    lineHeight: 22,
+    fontWeight: '700',
+    color: SF.awning,
+  },
+  section: {
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.lg,
+    paddingBottom: SPACE.sm,
+  },
+  separator: {
+    height: 6,
+    backgroundColor: SF.wash,
   },
   sectionTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: WHOLESALER_COLORS.primary,
-  },
-  input: {
-    marginBottom: 12,
-    backgroundColor: '#fff',
-    fontSize: 15,
-  },
-  textArea: {
-    minHeight: 80,
-  },
-  inputOutline: {
-    borderRadius: 8,
-    borderColor: '#E0E0E0',
+    fontSize: 18,
+    lineHeight: 24,
+    color: SF.cocoa,
+    marginBottom: SPACE.md,
   },
   label: {
-    fontSize: 14,
-    fontWeight: '500',
-    color: '#666',
-    marginTop: 8,
-    marginBottom: 8,
+    ...TYPE.label,
+    color: SF.cocoa,
+    marginBottom: 6,
   },
   sellerType: {
-    marginBottom: 16,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: SPACE.sm,
+    marginBottom: SPACE.lg,
+  },
+  typeOption: {
+    flexGrow: 1,
+    flexBasis: 140,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACE.sm,
+    minHeight: 56,
+    paddingHorizontal: SPACE.md,
+    paddingVertical: SPACE.sm,
+    borderRadius: RADIUS.lg,
+    overflow: 'hidden',
+  },
+  typeOptionIdle: {
+    backgroundColor: SF.paper,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+  },
+  typeOptionSelected: {
+    backgroundColor: SF.cream,
+    borderWidth: 2,
+    borderColor: SF.awning,
+  },
+  typeOptionText: {
+    flex: 1,
+    fontSize: 16,
+    lineHeight: 21,
+    fontWeight: '600',
+    color: SF.cocoa,
   },
   row: {
     flexDirection: 'row',
-    gap: 12,
+    gap: SPACE.md,
   },
   halfInput: {
     flex: 1,
   },
-  documentUpload: {
-    marginTop: 0,
+  fieldError: {
+    fontSize: 14,
+    lineHeight: 19,
+    color: SF.danger,
+    marginTop: SPACE.xs,
+  },
+  bottomBar: {
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.md,
+    backgroundColor: SF.paper,
+    borderTopWidth: 1,
+    borderTopColor: SF.line,
+  },
+  submitErrorBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    backgroundColor: SF.cream,
+    borderRadius: RADIUS.md,
+    padding: SPACE.md,
+    marginBottom: SPACE.md,
+  },
+  bannerIcon: {
+    marginRight: SPACE.sm,
+    marginTop: 1,
+  },
+  submitErrorText: {
+    flex: 1,
+    fontSize: 15,
+    lineHeight: 21,
+    color: SF.danger,
   },
   submitButton: {
-    marginTop: 8,
-    marginBottom: 20,
-    borderRadius: 12,
-    elevation: 4,
-  },
-  submitButtonContent: {
-    height: 50,
-  },
-  submitButtonLabel: {
-    fontSize: 16,
-    fontWeight: 'bold',
-    letterSpacing: 0.5,
-  },
-  backButtonRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 12,
-    paddingHorizontal: 4,
-  },
-  backButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingVertical: 8,
-    paddingHorizontal: 4,
-  },
-  backButtonText: {
-    color: '#fff',
-    fontSize: 14,
-    fontWeight: '500',
-  },
-  roleBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: 'rgba(255, 255, 255, 0.15)',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 16,
-  },
-  roleBannerText: {
-    color: '#fff',
-    fontSize: 12,
-    fontWeight: 'bold',
-    letterSpacing: 1,
+    minHeight: 56,
   },
 });

@@ -35,15 +35,18 @@ def projectRoot = rootDir.getAbsoluteFile().getParentFile().getAbsolutePath()
  * By default you don't need to apply any configuration, just uncomment the lines you need.
  */
 react {
-    entryFile = file(["node", "-e", "require('expo/scripts/resolveAppEntry')", projectRoot, "android", "absolute"].execute(null, rootDir).text.trim())
-    reactNativeDir = new File(["node", "--print", "require.resolve('react-native/package.json')"].execute(null, rootDir).text.trim()).getParentFile().getAbsoluteFile()
-    hermesCommand = new File(["node", "--print", "require.resolve('react-native/package.json')"].execute(null, rootDir).text.trim()).getParentFile().getAbsolutePath() + "/sdks/hermesc/%OS-BIN%/hermesc"
-    codegenDir = new File(["node", "--print", "require.resolve('@react-native/codegen/package.json', { paths: [require.resolve('react-native/package.json')] })"].execute(null, rootDir).text.trim()).getParentFile().getAbsoluteFile()
+    def nodeExecutable = ["/usr/local/bin/node", "/opt/homebrew/bin/node"].find { new File(it).exists() } ?: "node"
+    entryFile = file([nodeExecutable, "-e", "require('expo/scripts/resolveAppEntry')", projectRoot, "android", "absolute"].execute(null, rootDir).text.trim())
+    reactNativeDir = new File([nodeExecutable, "--print", "require.resolve('react-native/package.json')"].execute(null, rootDir).text.trim()).getParentFile().getAbsoluteFile()
+    hermesCommand = new File([nodeExecutable, "--print", "require.resolve('react-native/package.json')"].execute(null, rootDir).text.trim()).getParentFile().getAbsolutePath() + "/sdks/hermesc/%OS-BIN%/hermesc"
+    codegenDir = new File([nodeExecutable, "--print", "require.resolve('@react-native/codegen/package.json', { paths: [require.resolve('react-native/package.json')] })"].execute(null, rootDir).text.trim()).getParentFile().getAbsoluteFile()
 
     // Use Expo CLI to bundle the app, this ensures the Metro config
     // works correctly with Expo projects.
-    cliFile = new File(["node", "--print", "require.resolve('@expo/cli', { paths: [require.resolve('expo/package.json')] })"].execute(null, rootDir).text.trim())
+    cliFile = new File([nodeExecutable, "--print", "require.resolve('@expo/cli', { paths: [require.resolve('expo/package.json')] })"].execute(null, rootDir).text.trim())
     bundleCommand = "export:embed"
+
+    nodeExecutableAndArgs = [nodeExecutable]
 
     /* Folders */
      //   The root of your project, i.e. where "package.json" lives. Default is '../..'
@@ -130,6 +133,67 @@ configurations.all {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Build-time secret resolution
+//
+// This project builds from the committed android/ directory rather than running
+// `expo prebuild`, so app.config.js — and the dotenv call inside it — never runs
+// as part of a Gradle build. Anything the native build needs must therefore be
+// resolved by Gradle itself.
+//
+// Resolution order, most explicit first:
+//   1. Gradle property   — ~/.gradle/gradle.properties, outside the repo
+//   2. Environment var   — how CI supplies it, from AWS Secrets Manager
+//   3. .env              — local-development convenience only, so the same file
+//                          app.config.js reads keeps working. .env is gitignored
+//                          and is absent on CI.
+//
+// Returns '' when unset. Callers that must not build without a value are
+// validated in the release check at the bottom of this file, so a missing value
+// fails the build instead of silently shipping a broken feature.
+// ---------------------------------------------------------------------------
+def dotenvValues = null
+
+def resolveBuildSecret = { String name ->
+    def fromProperty = findProperty(name)
+    if (fromProperty != null && !fromProperty.toString().trim().isEmpty()) {
+        return fromProperty.toString().trim()
+    }
+
+    def fromEnvironment = System.getenv(name)
+    if (fromEnvironment != null && !fromEnvironment.trim().isEmpty()) {
+        return fromEnvironment.trim()
+    }
+
+    if (dotenvValues == null) {
+        dotenvValues = [:]
+        def dotenvFile = new File(projectRoot, '.env')
+        if (dotenvFile.exists()) {
+            dotenvFile.eachLine { rawLine ->
+                def line = rawLine.trim()
+                if (line.isEmpty() || line.startsWith('#')) {
+                    return
+                }
+                def separator = line.indexOf('=')
+                if (separator <= 0) {
+                    return
+                }
+                def key = line.substring(0, separator).trim()
+                def value = line.substring(separator + 1).trim()
+                // Strip a single layer of matching quotes, as dotenv does.
+                if (value.length() >= 2 &&
+                    ((value.startsWith('"') && value.endsWith('"')) ||
+                     (value.startsWith("'") && value.endsWith("'")))) {
+                    value = value.substring(1, value.length() - 1)
+                }
+                dotenvValues[key] = value
+            }
+        }
+    }
+
+    return dotenvValues.containsKey(name) ? dotenvValues[name] : ''
+}
+
 android {
     ndkVersion rootProject.ext.ndkVersion
 
@@ -143,7 +207,20 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 52
         versionName "1.0.0"
-        
+
+        // The Google Maps key is substituted into AndroidManifest.xml at build
+        // time rather than committed there as a literal.
+        //
+        // Note this key is *not* a secret that hiding protects: a Maps key must
+        // ship inside the APK for the SDK to use it, so it is always extractable.
+        // The control that actually matters is restricting the key in the Google
+        // Cloud console to this package name (com.sixn8.dukaaon) plus the release
+        // signing SHA-1, and to only the Maps APIs it needs. Keeping it out of git
+        // is hygiene on top of that, not a substitute for it.
+        manifestPlaceholders = [
+            GOOGLE_MAPS_API_KEY: resolveBuildSecret('GOOGLE_MAPS_API_KEY')
+        ]
+
         // 16 KB page size support - NDK 26 workaround
         externalNativeBuild {
             cmake {
@@ -190,18 +267,22 @@ android {
             def keyPass = findProperty('KEY_PASSWORD') ?: System.getenv('KEY_PASSWORD')
             def keystoreFile = file('../../credentials/android/dukaaon_upload_new.jks')
             
-            if (!keystoreFile.exists()) {
-                throw new GradleException("Keystore file not found at: ${keystoreFile.absolutePath}")
+            if (keystoreFile.exists() && keystorePass && keyPass) {
+                storeFile keystoreFile
+                storePassword keystorePass
+                keyAlias 'dukaaon_upload'
+                keyPassword keyPass
+            } else {
+                // Placeholder only, so that configuring a debug-only invocation
+                // (e.g. assembleDebug) still succeeds when the upload keystore is
+                // absent. Any *release* build that reaches this branch is failed
+                // by the task-graph check at the bottom of this file — a release
+                // artifact must never be signed with the debug key.
+                storeFile file('debug.keystore')
+                storePassword 'android'
+                keyAlias 'androiddebugkey'
+                keyPassword 'android'
             }
-            
-            if (!keystorePass || !keyPass) {
-                throw new GradleException("Keystore passwords not found. Please set KEYSTORE_PASSWORD and KEY_PASSWORD in gradle.properties")
-            }
-            
-            storeFile keystoreFile
-            storePassword keystorePass
-            keyAlias 'dukaaon_upload'
-            keyPassword keyPass
         }
     }
     buildTypes {
@@ -293,3 +374,64 @@ dependencies {
 }
 
 apply plugin: 'com.google.gms.google-services'
+
+// ---------------------------------------------------------------------------
+// Release signing validation
+//
+// The `release` signingConfig above falls back to debug.keystore when the upload
+// keystore or its passwords are missing. That fallback exists so debug-only
+// invocations can still be configured, but on its own it means a release build
+// with unset credentials silently produces a *debug-signed* AAB. Locally that
+// wastes an upload round-trip; on CI it is worse, because the build reports
+// success and the failure only surfaces at the Play Console.
+//
+// This check fails the build at task-graph resolution instead, before any
+// compilation happens, and names exactly what is missing.
+//
+// Note: `gradle.taskGraph.whenReady` is incompatible with Gradle's configuration
+// cache. This project sets `org.gradle.configuration-cache=false` in
+// gradle.properties, so it is safe here. If configuration cache is ever enabled,
+// convert this into a task-level doFirst validation on the bundle/assemble tasks.
+// ---------------------------------------------------------------------------
+gradle.taskGraph.whenReady { graph ->
+    def buildingRelease = graph.allTasks.any { t ->
+        t.project == project && t.name ==~ /(?i)^(assemble|bundle).*Release$/
+    }
+    if (!buildingRelease) {
+        return
+    }
+
+    def keystorePass = findProperty('KEYSTORE_PASSWORD') ?: System.getenv('KEYSTORE_PASSWORD')
+    def keyPass = findProperty('KEY_PASSWORD') ?: System.getenv('KEY_PASSWORD')
+    def keystoreFile = file('../../credentials/android/dukaaon_upload_new.jks')
+
+    def problems = []
+    if (!keystoreFile.exists()) {
+        problems << "upload keystore not found at ${keystoreFile.canonicalPath}"
+    }
+    if (!keystorePass) {
+        problems << 'KEYSTORE_PASSWORD is not set (no Gradle property and no environment variable)'
+    }
+    if (!keyPass) {
+        problems << 'KEY_PASSWORD is not set (no Gradle property and no environment variable)'
+    }
+
+    // The Maps key is a manifest placeholder. An unset placeholder resolves to an
+    // empty string, which builds and installs cleanly and then fails at runtime
+    // with a blank map — a failure mode that is easy to ship and annoying to
+    // diagnose. Treat it as a release blocker instead.
+    if (!resolveBuildSecret('GOOGLE_MAPS_API_KEY')) {
+        problems << 'GOOGLE_MAPS_API_KEY is not set, so the maps in this build would not load'
+    }
+
+    if (!problems.isEmpty()) {
+        throw new GradleException(
+            'Refusing to produce this release build.\n' +
+            problems.collect { "  - ${it}" }.join('\n') + '\n\n' +
+            'Supply these out-of-band — they are deliberately not committed:\n' +
+            '  local : ~/.gradle/gradle.properties (outside the repo), or .env\n' +
+            '  CI    : environment variables sourced from AWS Secrets Manager\n' +
+            'See the keystore note in the root gradle.properties for details.'
+        )
+    }
+}

@@ -75,17 +75,26 @@ export function useInfiniteProducts(options: UseInfiniteProductsOptions): UseInf
 
     try {
       const batchSize = getBatchSize();
-      
-      if (batchSize === 0) {
+      const isOffline = batchSize === 0;
+
+      if (isOffline) {
         // Offline mode - try to get from cache only
         setError('You are offline. Showing cached products.');
       }
+
+      // The cache key includes the limit, so asking for `limit: 0` while offline
+      // built a key ("...lim_0_off_0") that no online fetch had ever written —
+      // the offline read could not hit the cache it was supposed to be reading.
+      // Offline is signalled through networkQuality, which is what
+      // ProductCacheService actually branches on; the limit stays at the value
+      // the online path would have used so the keys line up.
+      const effectiveLimit = isOffline ? (options.initialLimit || 50) : batchSize;
 
       const queryOptions: ProductQueryOptions = {
         categoryId: options.categoryId,
         sellerId: options.sellerId,
         searchTerm: options.searchTerm,
-        limit: batchSize,
+        limit: effectiveLimit,
         offset: offsetRef.current,
         networkQuality: networkQuality,
       };
@@ -105,7 +114,7 @@ export function useInfiniteProducts(options: UseInfiniteProductsOptions): UseInf
       // Register for background updates
       const cacheKey = ProductCacheService.getCacheKey(queryOptions);
       const unsubscribe = ProductCacheService.onCacheUpdate(cacheKey, (updatedResult) => {
-        if (isRefresh || offsetRef.current <= batchSize) {
+        if (isRefresh || offsetRef.current <= effectiveLimit) {
           setProducts(updatedResult.products);
           setTotalCount(updatedResult.totalCount);
         }

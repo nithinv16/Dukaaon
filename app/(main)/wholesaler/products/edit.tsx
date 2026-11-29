@@ -25,12 +25,20 @@ interface ProductForm {
   description: string;
   category: string;
   price: string;
+  /** Maximum Retail Price. Optional - blank means "not specified" and stores NULL. */
+  mrp: string;
   minOrderQuantity: string;
   availableQuantity: string;
   minStockAlert: string;
   unit: string;
-  status: 'active' | 'inactive';
+  // Active = 'available' (what retailer screens show), Inactive = 'inactive'.
+  status: 'available' | 'inactive';
 }
+
+// Older rows were saved as 'active'; both mean Active in the form.
+const toFormStatus = (status?: string | null): ProductForm['status'] =>
+  ['available', 'active'].includes(String(status || '').toLowerCase()) ? 'available' : 'inactive';
+const KNOWN_FORM_STATUSES = ['available', 'active', 'inactive'];
 
 export default function EditProduct() {
   const { currentLanguage } = useLanguage();
@@ -44,12 +52,15 @@ export default function EditProduct() {
     description: '',
     category: '',
     price: '',
+    mrp: '',
     minOrderQuantity: '',
     availableQuantity: '',
     minStockAlert: '',
     unit: 'pieces',
-    status: 'active',
+    status: 'available',
   });
+  // Status as loaded, so an untouched unusual value (e.g. 'out_of_stock') is kept.
+  const [loadedStatus, setLoadedStatus] = useState<string | null>(null);
   const [image, setImage] = useState<string | null>(null);
   const [imageChanged, setImageChanged] = useState(false);
   const [imageBase64, setImageBase64] = useState<string | null>(null);
@@ -65,9 +76,13 @@ export default function EditProduct() {
     description: 'Description',
     category: 'Category',
     priceInr: 'Price (INR)',
+    mrpInr: 'MRP (INR)',
+    mrpHint: 'Optional. Retailers see their margin per unit calculated from this.',
+    validationValidMrp: 'MRP must be a valid number',
+    validationMrpBelowPrice: 'MRP cannot be less than your selling price',
     minOrderQty: 'Min Order Qty',
     availableQty: 'Available Qty',
-    minStockAlert: 'Min Stock Alert',
+    minStockAlert: 'Minimum order (for shops)',
     status: 'Status',
     active: 'Active',
     inactive: 'Inactive',
@@ -96,7 +111,7 @@ export default function EditProduct() {
           translationService.translateText('Price (INR)', currentLanguage),
           translationService.translateText('Min Order Qty', currentLanguage),
           translationService.translateText('Available Qty', currentLanguage),
-          translationService.translateText('Min Stock Alert', currentLanguage),
+          translationService.translateText('Minimum order (for shops)', currentLanguage),
           translationService.translateText('Status', currentLanguage),
           translationService.translateText('Active', currentLanguage),
           translationService.translateText('Inactive', currentLanguage),
@@ -108,7 +123,13 @@ export default function EditProduct() {
           translationService.translateText('Valid available quantity is required', currentLanguage),
           translationService.translateText('Valid minimum stock alert is required', currentLanguage),
           translationService.translateText('Product image is required', currentLanguage),
-          translationService.translateText('Camera permission is required', currentLanguage)
+          translationService.translateText('Camera permission is required', currentLanguage),
+          // Appended at the end deliberately: the mapping below is positional,
+          // so inserting mid-array would silently shift every later key.
+          translationService.translateText('MRP (INR)', currentLanguage),
+          translationService.translateText('Optional. Retailers see their margin per unit calculated from this.', currentLanguage),
+          translationService.translateText('MRP must be a valid number', currentLanguage),
+          translationService.translateText('MRP cannot be less than your selling price', currentLanguage)
         ]);
         
         setTranslations({
@@ -133,7 +154,11 @@ export default function EditProduct() {
           validationValidAvailableQtyRequired: results[18].translatedText,
           validationValidMinStockAlertRequired: results[19].translatedText,
           validationProductImageRequired: results[20].translatedText,
-          cameraPermissionRequired: results[21].translatedText
+          cameraPermissionRequired: results[21].translatedText,
+          mrpInr: results[22].translatedText,
+          mrpHint: results[23].translatedText,
+          validationValidMrp: results[24].translatedText,
+          validationMrpBelowPrice: results[25].translatedText
         });
       } catch (error) {
         console.error('Translation loading error:', error);
@@ -163,12 +188,16 @@ export default function EditProduct() {
           description: product.description || '',
           category: product.category,
           price: product.price.toString(),
+          // mrp is nullable, so guard before toString() - an existing product
+          // saved before MRP was collected has no value here.
+          mrp: product.mrp != null ? product.mrp.toString() : '',
           minOrderQuantity: product.min_order_quantity.toString(),
           availableQuantity: product.stock_available.toString(),
           minStockAlert: product.min_quantity.toString(),
           unit: product.unit,
-          status: product.status,
+          status: toFormStatus(product.status),
         });
+        setLoadedStatus(product.status ?? null);
 
         // Ensure image URL is using HTTPS
         if (product.image_url) {
@@ -200,8 +229,14 @@ export default function EditProduct() {
     if (!form.price || isNaN(Number(form.price))) {
       newErrors.price = translations.validationValidPriceRequired;
     }
-    if (!form.minOrderQuantity || isNaN(Number(form.minOrderQuantity))) {
-      newErrors.minOrderQuantity = translations.validationValidMinOrderQtyRequired;
+    // MRP is optional. Only validate when a value is present, so clearing the
+    // field is a legitimate way to remove a previously recorded MRP.
+    if (form.mrp.trim()) {
+      if (isNaN(Number(form.mrp))) {
+        newErrors.mrp = translations.validationValidMrp;
+      } else if (!isNaN(Number(form.price)) && Number(form.mrp) < Number(form.price)) {
+        newErrors.mrp = translations.validationMrpBelowPrice;
+      }
     }
     if (!form.availableQuantity || isNaN(Number(form.availableQuantity))) {
       newErrors.availableQuantity = translations.validationValidAvailableQtyRequired;
@@ -378,6 +413,16 @@ export default function EditProduct() {
         imageUrl = await uploadImage(imageBase64);
       }
 
+      // Saving Active also turns legacy 'active' rows into 'available' so
+      // retailers see them. A status the form cannot show is kept unless the
+      // seller changed the toggle.
+      const keepLoadedStatus =
+        loadedStatus != null &&
+        !KNOWN_FORM_STATUSES.includes(loadedStatus.toLowerCase()) &&
+        form.status === toFormStatus(loadedStatus);
+      const statusUpdate = keepLoadedStatus
+        ? { status: loadedStatus }
+        : { status: form.status, is_active: form.status === 'available' };
       const { error } = await supabase
         .from('products')
         .update({
@@ -385,11 +430,15 @@ export default function EditProduct() {
           description: form.description,
           category: form.category,
           price: Number(form.price),
-          min_order_quantity: Number(form.minOrderQuantity),
+          // NULL rather than 0 when blank, so clearing the field genuinely
+          // removes the MRP instead of leaving a bogus margin on display.
+          mrp: form.mrp.trim() ? Number(form.mrp) : null,
+          // One meaning for both columns: the smallest quantity a shop can order.
+          min_order_quantity: Math.max(1, Number(form.minStockAlert) || 1),
           stock_available: Number(form.availableQuantity),
-          min_quantity: Number(form.minStockAlert),
+          min_quantity: Math.max(1, Number(form.minStockAlert) || 1),
           unit: form.unit,
-          status: form.status,
+          ...statusUpdate,
           image_url: imageUrl,
           updated_at: new Date().toISOString(),
         })
@@ -564,16 +613,21 @@ export default function EditProduct() {
             <HelperText type="error">{errors.price}</HelperText>
           )}
 
+          {/* MRP - optional. Full width so the explanatory hint has room. */}
+          <TextInput
+            mode="outlined"
+            label={translations.mrpInr}
+            value={form.mrp}
+            onChangeText={(text) => setForm({ ...form, mrp: text })}
+            keyboardType="numeric"
+            error={!!errors.mrp}
+            style={styles.input}
+          />
+          <HelperText type={errors.mrp ? 'error' : 'info'}>
+            {errors.mrp || translations.mrpHint}
+          </HelperText>
+
           <View style={styles.row}>
-            <TextInput
-              mode="outlined"
-              label={translations.minOrderQty}
-              value={form.minOrderQuantity}
-              onChangeText={(text) => setForm({ ...form, minOrderQuantity: text })}
-              keyboardType="numeric"
-              error={!!errors.minOrderQuantity}
-              style={[styles.input, styles.halfInput]}
-            />
             <TextInput
               mode="outlined"
               label={translations.availableQty}
@@ -581,13 +635,11 @@ export default function EditProduct() {
               onChangeText={(text) => setForm({ ...form, availableQuantity: text })}
               keyboardType="numeric"
               error={!!errors.availableQuantity}
-              style={[styles.input, styles.halfInput]}
+              style={styles.input}
             />
           </View>
-          {(errors.minOrderQuantity || errors.availableQuantity) && (
-            <HelperText type="error">
-              {errors.minOrderQuantity || errors.availableQuantity}
-            </HelperText>
+          {errors.availableQuantity && (
+            <HelperText type="error">{errors.availableQuantity}</HelperText>
           )}
 
           <TextInput
@@ -599,16 +651,16 @@ export default function EditProduct() {
             error={!!errors.minStockAlert}
             style={styles.input}
           />
-          {errors.minStockAlert && (
-            <HelperText type="error">{errors.minStockAlert}</HelperText>
-          )}
+          <HelperText type={errors.minStockAlert ? 'error' : 'info'}>
+            {errors.minStockAlert || 'Shops must order at least this many. Use 1 for no minimum.'}
+          </HelperText>
 
           <Text variant="bodyMedium" style={styles.label}>{translations.status}</Text>
           <SegmentedButtons
             value={form.status}
-            onValueChange={(value) => setForm({ ...form, status: value as 'active' | 'inactive' })}
+            onValueChange={(value) => setForm({ ...form, status: value as 'available' | 'inactive' })}
             buttons={[
-              { value: 'active', label: translations.active },
+              { value: 'available', label: translations.active },
               { value: 'inactive', label: translations.inactive },
             ]}
             style={styles.segmentedButtons}

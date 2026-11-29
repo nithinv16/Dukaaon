@@ -3,6 +3,7 @@ import { View, StyleSheet, ScrollView, BackHandler } from 'react-native';
 import { Text, Card, Button } from 'react-native-paper';
 import { useRouter } from 'expo-router';
 import { SystemStatusBar } from '../../../components/SystemStatusBar';
+import { callSupport, whatsappSupport } from '../../../constants/support';
 
 export default function LoanScreen() {
   const router = useRouter();
@@ -35,8 +36,24 @@ export default function LoanScreen() {
       <ScrollView style={styles.content}>
         <Card style={styles.card}>
           <Card.Content>
-            <Text variant="titleMedium">Available Loan Options</Text>
-            {/* Add loan options here */}
+            {/* There is no seller loan product in the app yet. Rather than an
+                empty card, say so and connect the seller to the team. */}
+            <Text variant="titleMedium">Working capital for your business</Text>
+            <Text variant="bodyLarge" style={styles.body}>
+              Need money to buy stock or give credit to shops? Talk to our team about a business loan.
+              We check your orders on Dukaaon and call you back.
+            </Text>
+            <Button mode="contained" icon="phone" onPress={() => callSupport()} style={styles.button}>
+              Call us
+            </Button>
+            <Button
+              mode="outlined"
+              icon="whatsapp"
+              onPress={() => whatsappSupport('Hello, I am a seller on Dukaaon and want to know about business loans.')}
+              style={styles.button}
+            >
+              WhatsApp us
+            </Button>
           </Card.Content>
         </Card>
       </ScrollView>
@@ -62,5 +79,12 @@ const styles = StyleSheet.create({
   },
   card: {
     marginBottom: 16,
+  },
+  body: {
+    marginTop: 8,
+    marginBottom: 16,
+  },
+  button: {
+    marginTop: 8,
   },
 });

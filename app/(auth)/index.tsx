@@ -3,11 +3,18 @@ import { View, ActivityIndicator, Text } from 'react-native';
 import { useRouter } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useAuthStore } from '../../store/auth';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { SF } from '../../constants/shopfront';
+// Bundled in constants/translations/auth.ts.
+const TEXTS = {
+  checking: 'Checking authentication...',
+};
 
 export default function AuthIndex() {
   const router = useRouter();
   const session = useAuthStore((state: any) => state.session);
   const [isChecking, setIsChecking] = useState(true);
+  const { t } = useInstantTranslation(TEXTS);
 
   useEffect(() => {
     const checkAuthFlow = async () => {
@@ -53,19 +60,20 @@ export default function AuthIndex() {
   // Show loading while checking auth flow
   if (isChecking) {
     return (
-      <View style={{ 
-        flex: 1, 
-        justifyContent: 'center', 
+      <View style={{
+        flex: 1,
+        justifyContent: 'center',
         alignItems: 'center',
-        backgroundColor: '#FF7D00'
+        backgroundColor: SF.saffron
       }}>
-        <ActivityIndicator size="large" color="#FFFFFF" />
-        <Text style={{ 
-          marginTop: 10, 
-          color: '#FFFFFF',
-          fontSize: 16
+        <ActivityIndicator size="large" color={SF.cocoa} />
+        <Text style={{
+          marginTop: 10,
+          color: SF.cocoa,
+          fontSize: 17,
+          lineHeight: 22,
         }}>
-          Checking authentication...
+          {t.checking}
         </Text>
       </View>
     );

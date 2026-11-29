@@ -1,31 +1,57 @@
-import React, { useState, useEffect } from 'react';
-import {
-  View,
-  StyleSheet,
-  ScrollView,
-  TouchableOpacity,
-  Image,
-  Dimensions,
-} from 'react-native';
-import { Text, Card, ActivityIndicator } from 'react-native-paper';
+import React, { useState, useEffect, useMemo } from 'react';
+import { View, StyleSheet, ScrollView, Pressable, Text } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { userFacingError, withTimeout } from '../../utils/userFacingError';
 import { supabase } from '../../services/supabase/supabase';
-import { useAuthStore } from '../../store/auth';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { translationService } from '../../services/translationService';
+import { useLocationStore } from '../../store/location';
+import { getNearbySellerIds } from '../../services/nearbySellers';
+import { calculateDistance } from '../../utils/distanceCalculation';
+import { PackTile } from '../shopfront/PackTile';
+import { pictogramFor } from '../shopfront/Pictogram';
+import { DisplayText } from '../shopfront/DisplayText';
+import { SectionHeader } from './SectionHeader';
+import { useHomeCart } from './useHomeCart';
+import { MIN_TOUCH, RADIUS, SF, SPACE } from '../../constants/shopfront';
 
-const { width } = Dimensions.get('window');
-const CARD_WIDTH = width * 0.45;
+const TEXTS = {
+  seeAll: 'See all',
+  retry: 'Retry',
+  noNearby: 'No products from shops near you yet. Try a bigger distance below.',
+  km: 'km',
+};
+
+const TILE_WIDTH = 300;
+const PRODUCT_COLUMNS =
+  'id, name, price, mrp, image_url, category, subcategory, brand, unit, min_quantity, stock_available, stock_quantity, seller_id, created_at';
 
 interface Product {
   id: string;
   name: string;
   price: number;
+  mrp?: number | null;
   image_url?: string;
   category: string;
+  subcategory?: string | null;
   brand?: string;
+  unit?: string | null;
+  min_quantity?: number | null;
+  stock_available?: number | null;
+  stock_quantity?: number | null;
   seller_id?: string;
   seller_name?: string;
+}
+
+// Set to false for the session once the server says get_trending_products is
+// missing, so Home stops asking for it until the app restarts.
+let trendingSupported: boolean | null = null;
+
+interface SellerInfo {
+  name: string;
+  distanceKm: number | null;
 }
 
 interface ProductCarouselProps {
@@ -36,78 +62,52 @@ interface ProductCarouselProps {
   userId?: string;
 }
 
+/** Seller names and distances for a product row. Optional: the row works without them. */
+async function fetchSellerInfo(
+  sellerIds: string[],
+  userLat?: number,
+  userLng?: number
+): Promise<Record<string, SellerInfo>> {
+  if (sellerIds.length === 0) return {};
+  try {
+    const { data, error } = await withTimeout(
+      supabase.from('seller_details').select('user_id, business_name, latitude, longitude').in('user_id', sellerIds),
+      10000
+    );
+    if (error || !data) return {};
+    const map: Record<string, SellerInfo> = {};
+    for (const row of data as any[]) {
+      const lat = Number(row.latitude);
+      const lng = Number(row.longitude);
+      const known = typeof userLat === 'number' && typeof userLng === 'number' && isFinite(lat) && isFinite(lng) && (lat !== 0 || lng !== 0);
+      map[row.user_id] = {
+        name: row.business_name || '',
+        distanceKm: known ? calculateDistance(userLat as number, userLng as number, lat, lng) : null,
+      };
+    }
+    return map;
+  } catch (error) {
+    console.warn('[ProductCarousel] seller info lookup failed (non-critical):', error);
+    return {};
+  }
+}
+
 export function ProductCarousel({
   title = 'Featured Products',
   filter = 'all',
   categoryId,
   limit = 10,
   userId,
-  autoScroll = true, // Default to true based on user request
-}: ProductCarouselProps & { autoScroll?: boolean }) {
+}: ProductCarouselProps) {
   const router = useRouter();
-  const user = useAuthStore((state) => state.user);
   const { currentLanguage } = useLanguage();
   const [products, setProducts] = useState<Product[]>([]);
+  const [sellers, setSellers] = useState<Record<string, SellerInfo>>({});
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [translatedTitle, setTranslatedTitle] = useState(title);
-
-  // Auto-scroll refs
-  const scrollRef = React.useRef<ScrollView>(null);
-  const scrollX = React.useRef(0);
-  const isAutoScrolling = React.useRef(autoScroll);
-  const scrollInterval = React.useRef<NodeJS.Timeout | null>(null);
-  const contentWidth = React.useRef(0);
-
-  // Filter out invalid products and create infinite loop data
-  // We duplicate the data twice to ensure we always have content to scroll into
-  // Only duplicate if we have enough items to scroll
-  const displayProducts = React.useMemo(() => {
-    if (!products.length) return [];
-    if (!autoScroll || products.length < 3) return products;
-    return [...products, ...products, ...products]; // Triple buffer for smoother infinite feel
-  }, [products, autoScroll]);
-
-  const startAutoScroll = () => {
-    if (!autoScroll || !scrollRef.current || products.length < 3) return;
-
-    if (scrollInterval.current) clearInterval(scrollInterval.current);
-
-    scrollInterval.current = setInterval(() => {
-      if (!contentWidth.current) return;
-
-      // Move slowly (train effect)
-      scrollX.current += 1.5; // Adjust speed here
-
-      // The simplified infinite scroll logic:
-      // Real width of one set of products
-      const singleSetWidth = contentWidth.current / 3;
-
-      // If we've scrolled past the first set, reset to 0 (seamlessly)
-      // Since the second set is identical, the user won't notice the jump
-      if (scrollX.current >= singleSetWidth) {
-        scrollX.current = 0;
-      }
-
-      if (scrollRef.current) {
-        scrollRef.current.scrollTo({ x: scrollX.current, animated: false });
-      }
-    }, 50); // 20fps for performance balance
-  };
-
-  const stopAutoScroll = () => {
-    if (scrollInterval.current) {
-      clearInterval(scrollInterval.current);
-      scrollInterval.current = null;
-    }
-  };
-
-  useEffect(() => {
-    if (products.length > 0 && autoScroll) {
-      // Small delay to allow layout
-      setTimeout(startAutoScroll, 1000);
-    }
-    return () => stopAutoScroll();
-  }, [products, autoScroll]);
+  const { t } = useInstantTranslation(TEXTS);
+  const cart = useHomeCart();
 
   // Translate title (non-blocking, cache-first)
   useEffect(() => {
@@ -129,35 +129,66 @@ export function ProductCarousel({
   // Store original (English) products for re-translation when language changes
   const [originalProducts, setOriginalProducts] = React.useState<Product[]>([]);
 
-  // Fetch products ONCE - do NOT depend on currentLanguage
+  // Only show products from sellers within the buyer's distance setting, so
+  // everything on Home can actually be ordered (the server rejects far sellers).
+  const userLat = useLocationStore((s) => s.userLocation?.latitude);
+  const userLng = useLocationStore((s) => s.userLocation?.longitude);
+  const distanceKm = useLocationStore((s) => s.distanceFilter);
+  const [noNearby, setNoNearby] = useState(false);
+  // Fetch products ONCE per filter/location - do NOT depend on currentLanguage
   useEffect(() => {
     fetchProducts();
-  }, [filter, categoryId, userId]);
+  }, [filter, categoryId, userId, userLat, userLng, distanceKm]);
 
   const fetchProducts = async () => {
     try {
       setLoading(true);
+      setLoadError(null);
+      setNoNearby(false);
       let productsData: Product[] = [];
+      // Seller scope: null = location unknown (no filter possible); [] = nobody nearby.
+      let sellerIds: string[] | null = null;
+      if (typeof userLat === 'number' && typeof userLng === 'number') {
+        const nearby = await getNearbySellerIds(userLat, userLng, distanceKm);
+        if (!nearby.ok) throw new Error('Nearby seller lookup failed');
+        sellerIds = nearby.ids;
+        if (sellerIds.length === 0) {
+          setOriginalProducts([]);
+          setProducts([]);
+          setNoNearby(true);
+          setLoading(false);
+          return;
+        }
+      }
 
       if (filter === 'personalized' && userId) {
         // Get personalized recommendations
-        productsData = await getPersonalizedProducts(userId);
+        productsData = await getPersonalizedProducts(userId, sellerIds);
         if (productsData.length === 0) {
           // Fallback to trending if no recommendations
-          const { data } = await supabase
+          let fallback = supabase
             .from('products')
-            .select('id, name, price, image_url, category, brand, seller_id, created_at')
-            .eq('status', 'available')
-            .order('created_at', { ascending: false })
-            .limit(limit);
-          productsData = data || [];
+            .select(PRODUCT_COLUMNS)
+            .eq('status', 'available');
+          if (sellerIds) fallback = fallback.in('seller_id', sellerIds);
+          const { data, error } = await withTimeout(
+            fallback.order('created_at', { ascending: false }).limit(limit),
+            15000
+          );
+          if (error) throw error;
+          productsData = (data || []) as any[];
         }
+      } else if (filter === 'trending' && (trendingSupported ?? true)) {
+        // Ranked by what retailers near this shop have ordered recently
+        // (get_trending_products). An empty result hides the row, so it never
+        // repeats New Arrivals.
+        productsData = await getTrendingProducts(sellerIds);
       } else {
         let query = supabase
           .from('products')
-          .select('id, name, price, image_url, category, brand, seller_id, created_at')
+          .select(PRODUCT_COLUMNS)
           .eq('status', 'available');
-
+        if (sellerIds) query = query.in('seller_id', sellerIds);
         // Apply filters
         if (filter === 'trending' || filter === 'new') {
           query = query.order('created_at', { ascending: false });
@@ -166,16 +197,10 @@ export function ProductCarousel({
         }
 
         query = query.limit(limit);
-        const { data, error } = await query;
+        const { data, error } = await withTimeout(query, 15000);
 
-        if (error) {
-          console.error('Error fetching products:', error);
-          setProducts([]);
-          setOriginalProducts([]);
-          setLoading(false);
-          return;
-        }
-        productsData = data || [];
+        if (error) throw error;
+        productsData = (data || []) as any[];
       }
 
       // Store original products for re-translation
@@ -184,10 +209,15 @@ export function ProductCarousel({
       // Show products immediately (in English)
       setProducts(productsData);
       setLoading(false);
+
+      // Seller names and distances fill in when they arrive.
+      const ids = [...new Set(productsData.map((p) => p.seller_id).filter((id): id is string => !!id))];
+      fetchSellerInfo(ids, userLat, userLng).then(setSellers);
     } catch (error) {
       console.error('Error in fetchProducts:', error);
       setProducts([]);
       setOriginalProducts([]);
+      setLoadError(userFacingError(error, 'Could not load products. Please try again.'));
       setLoading(false);
     }
   };
@@ -222,27 +252,69 @@ export function ProductCarousel({
     };
   }, [currentLanguage, originalProducts]);
 
-  const getPersonalizedProducts = async (userId: string): Promise<Product[]> => {
+  const getTrendingProducts = async (sellerIds: string[] | null): Promise<Product[]> => {
+    const { data: ranked, error } = await withTimeout(
+      supabase.rpc('get_trending_products', {
+        p_lat: typeof userLat === 'number' ? userLat : null,
+        p_lng: typeof userLng === 'number' ? userLng : null,
+        p_radius_km: distanceKm,
+        p_limit: limit,
+      }),
+      15000
+    );
+    if (error) {
+      // Function not installed yet (PGRST202 / 42883): use the old newest-first list.
+      if (error.code === 'PGRST202' || error.code === '42883') {
+        trendingSupported = false;
+        let fallback = supabase.from('products').select(PRODUCT_COLUMNS).eq('status', 'available');
+        if (sellerIds) fallback = fallback.in('seller_id', sellerIds);
+        const { data, error: fallbackError } = await withTimeout(
+          fallback.order('created_at', { ascending: false }).limit(limit),
+          15000
+        );
+        if (fallbackError) throw fallbackError;
+        return (data || []) as any[];
+      }
+      throw error;
+    }
+    const ids = ((ranked || []) as { product_id: string }[]).map((r) => r.product_id).filter(Boolean);
+    if (ids.length === 0) return [];
+    let query = supabase.from('products').select(PRODUCT_COLUMNS).eq('status', 'available').in('id', ids);
+    if (sellerIds) query = query.in('seller_id', sellerIds);
+    const { data, error: productError } = await withTimeout(query, 15000);
+    if (productError) throw productError;
+    const rank = new Map(ids.map((id, i) => [id, i]));
+    return ((data || []) as any[])
+      .sort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0))
+      .slice(0, limit);
+  };
+
+  const getPersonalizedProducts = async (userId: string, sellerIds: string[] | null): Promise<Product[]> => {
     try {
       // Get user's purchase history
-      const { data: purchases, error: purchaseError } = await supabase
-        .from('purchase_history')
-        .select('product_id, count')
-        .eq('retailer_id', userId)
-        .order('count', { ascending: false })
-        .limit(limit);
+      const { data: purchases, error: purchaseError } = await withTimeout(
+        supabase
+          .from('purchase_history')
+          .select('product_id, count')
+          .eq('retailer_id', userId)
+          .order('count', { ascending: false })
+          .limit(limit),
+        15000
+      );
 
       if (purchaseError || !purchases || purchases.length === 0) {
         return [];
       }
 
       // Get product details for purchased items
-      const productIds = purchases.map((p) => p.product_id);
-      const { data: products, error: productsError } = await supabase
+      const productIds = purchases.map((p: any) => p.product_id);
+      let productQuery = supabase
         .from('products')
         .select('*')
         .in('id', productIds)
         .eq('status', 'available');
+      if (sellerIds) productQuery = productQuery.in('seller_id', sellerIds);
+      const { data: products, error: productsError } = await withTimeout(productQuery, 15000);
 
       if (productsError || !products) {
         return [];
@@ -261,196 +333,235 @@ export function ProductCarousel({
       return products;
     }
 
-    try {
-      // Use batch translation for efficiency
-      const names = products.map(p => p.name);
-      const results = await translationService.translateBatch(names, currentLanguage);
-
-      return products.map((product, i) => ({
-        ...product,
-        name: results[i]?.translatedText || product.name,
-      }));
-    } catch (error) {
-      console.error('Error in translateProducts:', error);
-      return products;
-    }
+    // Product names are proper nouns (brand + pack): shown as the seller typed them.
+    return products;
   };
 
   const handleProductPress = (productId: string) => {
     router.push(`/(main)/screens/product/${productId}`);
   };
 
-  // Show minimal skeleton while loading (title + small indicator)
-  // This provides visual feedback without blocking the entire UI
+  // Pictograms come from the English category/name (translated names don't match).
+  const englishById = useMemo(() => {
+    const map: Record<string, Product> = {};
+    for (const p of originalProducts) map[p.id] = p;
+    return map;
+  }, [originalProducts]);
+  const pictograms = useMemo(
+    () => products.map((p) => {
+      const en = englishById[p.id] ?? p;
+      return pictogramFor(`${en.category || ''} ${en.subcategory || ''} ${en.name || ''}`);
+    }),
+    [products, englishById]
+  );
+  // DESIGN.md: drop the pictogram when every tile in the row would show the same one.
+  const showPictogram = pictograms.length < 2 || new Set(pictograms).size > 1;
+
+  const sellerLine = (product: Product): string | null => {
+    const info = product.seller_id ? sellers[product.seller_id] : undefined;
+    if (!info?.name) return null;
+    if (info.distanceKm === null) return info.name;
+    return `${info.name}, ${info.distanceKm < 10 ? info.distanceKm.toFixed(1) : Math.round(info.distanceKm)} ${t.km}`;
+  };
+
+  const header = (
+    <SectionHeader
+      title={translatedTitle}
+      actionLabel={t.seeAll}
+      onAction={() => router.push('/(main)/screens/categories')}
+    />
+  );
+
   if (products.length === 0) {
     if (loading) {
+      // Quiet placeholder in the tiles' shape: no spinner, nothing moves.
       return (
         <View style={styles.container}>
-          <View style={styles.header}>
-            <Text variant="titleLarge" style={styles.title}>
-              {translatedTitle}
-            </Text>
+          <View style={styles.titleOnly}>
+            <DisplayText style={styles.title}>{translatedTitle}</DisplayText>
           </View>
-          <View style={styles.loadingContainer}>
-            <ActivityIndicator size="small" color="#FF7D00" />
+          <View style={styles.placeholderRow} accessible={false} importantForAccessibility="no-hide-descendants">
+            {[0, 1, 2].map((i) => (
+              <View key={i} style={styles.placeholderTile}>
+                <View style={styles.placeholderPanel} />
+                <View style={styles.placeholderLine} />
+                <View style={[styles.placeholderLine, styles.placeholderLineShort]} />
+              </View>
+            ))}
           </View>
         </View>
       );
     }
-    return null; // No products and not loading - hide completely
+    if (loadError) {
+      // Network failure is not "no products": say so and offer Retry.
+      return (
+        <View style={styles.container}>
+          {header}
+          <View style={styles.messageBox}>
+            <MaterialCommunityIcons name="wifi-off" size={28} color={SF.ink2} />
+            <Text style={styles.messageText}>{loadError}</Text>
+            <Pressable
+              onPress={fetchProducts}
+              android_ripple={{ color: SF.cream2 }}
+              style={styles.retryButton}
+              accessibilityRole="button"
+            >
+              <DisplayText style={styles.retryText}>{t.retry}</DisplayText>
+            </Pressable>
+          </View>
+        </View>
+      );
+    }
+    if (noNearby && filter !== 'personalized') {
+      // Say why the row is empty instead of silently hiding it.
+      return (
+        <View style={styles.container}>
+          {header}
+          <View style={styles.messageBox}>
+            <MaterialCommunityIcons name="map-marker-distance" size={28} color={SF.ink2} />
+            <Text style={styles.messageText}>{t.noNearby}</Text>
+          </View>
+        </View>
+      );
+    }
+    return null; // Loaded fine but nothing to show - hide the row
   }
 
   return (
     <View style={styles.container}>
-      <View style={styles.header}>
-        <Text variant="titleLarge" style={styles.title}>
-          {translatedTitle}
-        </Text>
-        {products.length >= limit && (
-          <TouchableOpacity
-            onPress={() => router.push('/(main)/screens/categories')}
-          >
-            <Text style={styles.seeAll}>See All</Text>
-          </TouchableOpacity>
-        )}
-      </View>
-
+      {header}
       <ScrollView
-        ref={scrollRef}
         horizontal
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.scrollContent}
-        scrollEventThrottle={16}
-        onContentSizeChange={(w) => {
-          contentWidth.current = w;
-        }}
-        // Pause scrolling when user touches the list
-        onTouchStart={stopAutoScroll}
-        // Resume scrolling when user releases (optional, or just stop it)
-        onTouchEnd={() => setTimeout(startAutoScroll, 2000)}
-        onMomentumScrollEnd={() => setTimeout(startAutoScroll, 2000)}
       >
-        {displayProducts.map((product, index) => (
-          <TouchableOpacity
-            key={`${product.id}-${index}`} // Unique key for duplicates
-            onPress={() => handleProductPress(product.id)}
-            activeOpacity={0.7}
-          >
-            <Card style={styles.card}>
-              <Image
-                source={{
-                  uri:
-                    product.image_url
-                      ? product.image_url
-                      : 'https://via.placeholder.com/200x200?text=No+Image',
-                }}
-                style={styles.productImage}
-                resizeMode="cover"
-              />
-              <Card.Content style={styles.cardContent}>
-                <Text
-                  variant="bodyMedium"
-                  numberOfLines={2}
-                  style={styles.productName}
-                >
-                  {product.name}
-                </Text>
-                <Text variant="titleMedium" style={styles.productPrice}>
-                  ₹{product.price.toFixed(2)}
-                </Text>
-                {product.brand && (
-                  <Text
-                    variant="bodySmall"
-                    numberOfLines={1}
-                    style={styles.productBrand}
-                  >
-                    {product.brand}
-                  </Text>
-                )}
-              </Card.Content>
-            </Card>
-          </TouchableOpacity>
-        ))}
+        {products.map((product, index) => {
+          const en = englishById[product.id] ?? product;
+          const rawStock = product.stock_available ?? product.stock_quantity;
+          const stock = rawStock === null || rawStock === undefined ? null : Number(rawStock);
+          const min = Math.max(1, Number(product.min_quantity) || 1);
+          const unavailable = stock !== null && !isNaN(stock) && stock < min;
+          const price = Number(product.price || 0);
+          const mrp = product.mrp === null || product.mrp === undefined ? null : Number(product.mrp);
+          return (
+            <PackTile
+              key={product.id}
+              width={TILE_WIDTH}
+              style={index > 0 ? styles.tileGap : undefined}
+              name={product.name}
+              packSizeFrom={en.name}
+              price={price}
+              mrp={mrp}
+              unit={en.unit}
+              sellerLine={sellerLine(product)}
+              minQuantity={min}
+              imageUrl={product.image_url}
+              pictogram={pictograms[index]}
+              showPictogram={showPictogram}
+              quantity={cart.quantityOf(product.id)}
+              unavailable={unavailable}
+              onPress={() => handleProductPress(product.id)}
+              onAdd={() =>
+                cart.add({
+                  id: product.id,
+                  name: product.name,
+                  price,
+                  image_url: product.image_url,
+                  unit: product.unit,
+                  seller_id: product.seller_id,
+                  category: en.category,
+                  subcategory: en.subcategory,
+                  min_quantity: min,
+                })
+              }
+              onIncrement={() => cart.step(product.id, 1)}
+              onDecrement={() => cart.step(product.id, -1)}
+            />
+          );
+        })}
       </ScrollView>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  // Section heads are 48dp tall (touch target for "See all"), so the visible
+  // gap between sections is this margin plus about 11dp: ~24dp.
   container: {
-    marginVertical: 16,
+    marginTop: 14,
   },
-  header: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingHorizontal: 20,
-    marginBottom: 16,
+  titleOnly: {
+    paddingHorizontal: SPACE.lg,
+    minHeight: MIN_TOUCH,
+    justifyContent: 'center',
+    marginBottom: 2,
   },
   title: {
-    fontWeight: '700',
-    fontSize: 22,
-    color: '#1A1A1A',
-    letterSpacing: -0.5,
-    marginBottom: 4,
-  },
-  seeAll: {
-    color: '#FF7D00',
-    fontSize: 14,
-    fontWeight: '600',
+    fontSize: 21,
+    lineHeight: 26,
+    color: SF.cocoa,
   },
   scrollContent: {
-    paddingHorizontal: 12,
-    paddingBottom: 20, // Space for shadow
+    paddingHorizontal: SPACE.lg,
+    paddingTop: 6,
   },
-  card: {
-    width: CARD_WIDTH,
-    marginHorizontal: 10, // Increased spacing
-    elevation: 2, // Minimal floating effect
-    borderRadius: 20, // Modern large radius
-    backgroundColor: '#fff',
-    shadowColor: '#1A1A1A',
-    shadowOffset: { width: 0, height: 8 }, // Deeper soft shadow
-    shadowOpacity: 0.06,
-    shadowRadius: 16,
-    borderWidth: 0,
+  tileGap: {
+    marginLeft: 12,
   },
-  productImage: {
-    width: CARD_WIDTH,
-    height: CARD_WIDTH,
-    backgroundColor: '#F8F9FA',
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
-  },
-  cardContent: {
-    padding: 12,
-    minHeight: 88,
-    justifyContent: 'space-between',
-  },
-  productName: {
-    fontWeight: '600',
-    marginBottom: 8,
-    height: 40,
-    fontSize: 14,
-    color: '#333',
-    lineHeight: 20,
-    letterSpacing: 0.1,
-  },
-  productPrice: {
-    color: '#FF7D00',
-    fontWeight: '800',
-    fontSize: 17,
-    marginBottom: 4,
-  },
-  productBrand: {
-    color: '#888',
-    fontSize: 12,
-    marginTop: 2,
-  },
-  loadingContainer: {
-    height: 200,
-    justifyContent: 'center',
+  messageBox: {
+    marginHorizontal: SPACE.lg,
+    paddingVertical: SPACE.lg,
+    paddingHorizontal: SPACE.lg,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.wash,
     alignItems: 'center',
   },
+  messageText: {
+    fontSize: 15,
+    lineHeight: 21,
+    color: SF.ink,
+    textAlign: 'center',
+    marginVertical: SPACE.sm,
+  },
+  retryButton: {
+    minHeight: MIN_TOUCH,
+    minWidth: 140,
+    paddingHorizontal: 20,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.awning,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  retryText: {
+    fontSize: 17,
+    lineHeight: 22,
+    color: SF.paper,
+  },
+  placeholderRow: {
+    flexDirection: 'row',
+    paddingHorizontal: SPACE.lg,
+    paddingTop: 6,
+    gap: 12,
+    overflow: 'hidden',
+  },
+  placeholderTile: {
+    width: TILE_WIDTH,
+  },
+  placeholderPanel: {
+    height: 108,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.wash,
+  },
+  placeholderLine: {
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: SF.wash,
+    marginTop: 24,
+    width: '80%',
+  },
+  placeholderLineShort: {
+    marginTop: 8,
+    width: '50%',
+  },
 });
-

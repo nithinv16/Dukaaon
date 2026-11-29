@@ -4,6 +4,7 @@ import { useAuthStore } from '../../store/auth';
 import { View, ActivityIndicator } from 'react-native';
 import { Text } from 'react-native-paper';
 import { supabase } from '../../services/supabase/supabase';
+import { translateNow } from '../../utils/userFacingError';
 
 /**
  * Main index route that conditionally redirects based on user role
@@ -64,8 +65,8 @@ export default function MainIndex() {
   if (!user) {
     return (
       <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
-        <ActivityIndicator size="large" color="#FF7D00" />
-        <Text style={{ marginTop: 10 }}>Loading...</Text>
+        <ActivityIndicator size="large" color="#B35400" />
+        <Text style={{ marginTop: 10, fontSize: 16 }}>{translateNow('Loading...')}</Text>
       </View>
     );
   }

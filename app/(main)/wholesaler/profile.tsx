@@ -19,6 +19,7 @@ import { SystemStatusBar } from '../../../components/SystemStatusBar';
 import { useAuthStore } from '../../../store/auth';
 import { supabase } from '../../../services/supabase/supabase';
 import * as Location from 'expo-location';
+import { requestLocationWithFallbacks } from '../../../utils/location';
 import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -638,14 +639,13 @@ export default function WholesalerProfile() {
 
   const confirmLocation = async () => {
     try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') {
-        alert(translations.locationPermissionRequired);
+      const coords = await requestLocationWithFallbacks({ maximumAge: 60000 });
+      if (!coords) {
+        Alert.alert('Error', 'Failed to detect current location. Please check location settings and try again.');
         return;
       }
 
-      const location = await Location.getCurrentPositionAsync({});
-      const { latitude, longitude } = location.coords;
+      const { latitude, longitude } = coords;
 
       // Submit location change for approval
       const { error } = await supabase

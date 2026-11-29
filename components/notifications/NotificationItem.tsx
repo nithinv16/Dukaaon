@@ -1,7 +1,16 @@
 import React from 'react';
-import { View, StyleSheet, Pressable } from 'react-native';
-import { Text, Avatar, IconButton } from 'react-native-paper';
+import { View, StyleSheet, Pressable, Text } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
+const TEXTS = {
+  daysAgo: 'days ago',
+  hoursAgo: 'hours ago',
+  minutesAgo: 'minutes ago',
+  justNow: 'just now',
+  notification: 'Notification',
+};
 
 export interface Notification {
   id: string;
@@ -22,7 +31,7 @@ interface NotificationItemProps {
   onMarkAsRead: (id: string) => void;
 }
 
-const getTimeAgo = (date: string) => {
+const getTimeAgo = (date: string, t: typeof TEXTS) => {
   const now = new Date().getTime();
   const past = new Date(date).getTime();
   const diff = now - past;
@@ -31,15 +40,15 @@ const getTimeAgo = (date: string) => {
   const hours = Math.floor(minutes / 60);
   const days = Math.floor(hours / 24);
 
-  if (days > 0) return `${days}d ago`;
-  if (hours > 0) return `${hours}h ago`;
-  if (minutes > 0) return `${minutes}m ago`;
-  return 'just now';
+  if (days > 0) return `${days} ${t.daysAgo}`;
+  if (hours > 0) return `${hours} ${t.hoursAgo}`;
+  if (minutes > 0) return `${minutes} ${t.minutesAgo}`;
+  return t.justNow;
 };
 
 export function NotificationItem({ notification, onMarkAsRead }: NotificationItemProps) {
   const router = useRouter();
-
+  const { t } = useInstantTranslation(TEXTS);
   const handlePress = () => {
     onMarkAsRead(notification.id);
     
@@ -55,39 +64,37 @@ export function NotificationItem({ notification, onMarkAsRead }: NotificationIte
           router.push('/(main)/payment/methods');
         }
         break;
-      case 'promotion':
-        if (notification.data?.promotionId) {
-          router.push(`/(main)/promotions/${notification.data.promotionId}`);
-        }
-        break;
+      // Promotions have no detail screen (there is no /promotions route), so
+      // tapping one only marks it read instead of opening an error screen.
     }
   };
 
-  const getIcon = () => {
+  const getIcon = (): React.ComponentProps<typeof MaterialCommunityIcons>['name'] => {
     switch (notification.type) {
       case 'order': return 'package-variant';
       case 'payment': return 'cash';
-      case 'promotion': return 'tag';
-      default: return 'bell';
+      case 'promotion': return 'tag-outline';
+      default: return 'bell-outline';
     }
   };
 
+  const title = notification?.title || t.notification;
+  const timeAgo = getTimeAgo(notification.created_at, t);
   return (
-    <Pressable 
-      style={[styles.container, !notification.read && styles.unread]} 
+    <Pressable
+      style={[styles.container, !notification.read && styles.unread]}
       onPress={handlePress}
+      android_ripple={{ color: SF.cream2 }}
+      accessibilityRole="button"
+      accessibilityLabel={[title, notification?.message, timeAgo].filter(Boolean).join(', ')}
     >
-      <Avatar.Icon 
-        size={40} 
-        icon={getIcon()} 
-        style={styles.icon} 
-      />
+      <View style={[styles.iconWell, !notification.read && styles.iconWellOnCream]}>
+        <MaterialCommunityIcons name={getIcon()} size={24} color={SF.awning} />
+      </View>
       <View style={styles.content}>
-        <Text variant="bodyMedium" style={styles.title}>{notification?.title || 'Notification'}</Text>
-        <Text variant="bodySmall" style={styles.message}>{notification?.message || ''}</Text>
-        <Text variant="labelSmall" style={styles.time}>
-          {getTimeAgo(notification.created_at)}
-        </Text>
+        <Text style={styles.title}>{title}</Text>
+        {!!notification?.message && <Text style={styles.message}>{notification.message}</Text>}
+        <Text style={styles.time}>{timeAgo}</Text>
       </View>
       {!notification.read && <View style={styles.unreadDot} />}
     </Pressable>
@@ -95,40 +102,57 @@ export function NotificationItem({ notification, onMarkAsRead }: NotificationIte
 }
 
 const styles = StyleSheet.create({
+  // Hairline-separated rows; unread rows sit on cream.
   container: {
     flexDirection: 'row',
-    padding: 12,
-    backgroundColor: '#fff',
+    alignItems: 'flex-start',
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.md + 2,
+    backgroundColor: SF.paper,
     borderBottomWidth: 1,
-    borderBottomColor: '#e0e0e0',
+    borderBottomColor: SF.line,
   },
   unread: {
-    backgroundColor: '#f0f9ff',
+    backgroundColor: SF.cream,
   },
-  icon: {
-    backgroundColor: '#2196F3',
+  iconWell: {
+    width: 44,
+    height: 44,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  // Keeps the well visible when the row itself is cream.
+  iconWellOnCream: {
+    backgroundColor: SF.paper,
   },
   content: {
     flex: 1,
-    marginLeft: 12,
+    marginLeft: SPACE.md,
   },
   title: {
-    fontWeight: '600',
-    marginBottom: 2,
+    ...TYPE.bodyStrong,
+    color: SF.cocoa,
   },
   message: {
-    color: '#666',
-    marginBottom: 4,
+    fontSize: 15,
+    lineHeight: 21,
+    color: SF.ink,
+    marginTop: 2,
   },
   time: {
-    color: '#999',
+    fontSize: 13.5,
+    lineHeight: 18,
+    color: SF.ink2,
+    marginTop: SPACE.xs,
   },
   unreadDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: '#2196F3',
-    marginLeft: 8,
-    alignSelf: 'center',
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: SF.awning,
+    marginLeft: SPACE.sm,
+    marginTop: 6,
   },
 });

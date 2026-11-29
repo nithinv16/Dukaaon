@@ -1,19 +1,72 @@
 // Supabase Edge Function: WhatsApp Webhook Handler
-// Receives incoming messages from Authkey.io and processes them
+// Receives incoming WhatsApp messages from the provider (MSG91 Webhook (New);
+// legacy AuthKey payloads still parse) and processes them.
+//
+// SECURITY CONTRACT
+// ----------------
+// This endpoint runs with `verify_jwt = false` because Authkey does not present a
+// Supabase JWT, and it holds the service-role key so it can act on orders. That
+// combination means the ONLY thing standing between the public internet and
+// privileged order mutation is the checks in this file. Previously there were
+// none: anyone who knew the URL could post a body claiming to be any seller's
+// phone number and move that seller's most recent order.
+//
+// Every request must now satisfy, in order:
+//   1. A shared secret, compared in constant time. Absent config = fail closed.
+//   2. An optional HMAC over the raw body plus a freshness window, when a signing
+//      secret is configured.
+//   3. Deduplication on the provider message id, so a captured request cannot be
+//      replayed to repeat a state change.
+//   4. The sender must resolve to a real profile, and the profile's role must be
+//      allowed to issue the command (seller commands require a seller).
+//   5. The targeted order must belong to that sender and already be in the exact
+//      status the transition expects.
+//
+// Configure in Supabase secrets:
+//   WHATSAPP_WEBHOOK_SECRET          required; shared with the Authkey webhook config
+//   WHATSAPP_WEBHOOK_SIGNING_SECRET  optional; enables HMAC verification
+//   WHATSAPP_WEBHOOK_ALLOW_UNSIGNED  optional; 'true' keeps accepting unsigned bodies
+//                                    while a signing secret is being rolled out
+//
+// Authkey can pass the secret either as a header (`x-webhook-secret`) or, if only
+// a URL can be configured, as `?token=` on the webhook URL.
 
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { getWhatsAppProvider, toMobile10 } from '../_shared/whatsappProvider.ts';
 
 // CORS headers for the webhook
 const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-webhook-secret, x-authkey-signature, x-authkey-timestamp',
 };
 
 // Initialize Supabase client
 const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
 const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
-const authkeyApiKey = Deno.env.get('AUTHKEY_API_KEY') ?? '';
+const provider = getWhatsAppProvider();
+
+// Authentication configuration
+const WEBHOOK_SECRET = Deno.env.get('WHATSAPP_WEBHOOK_SECRET') ?? '';
+const WEBHOOK_SIGNING_SECRET = Deno.env.get('WHATSAPP_WEBHOOK_SIGNING_SECRET') ?? '';
+const ALLOW_UNSIGNED = Deno.env.get('WHATSAPP_WEBHOOK_ALLOW_UNSIGNED') === 'true';
+
+// How far out of date a signed request may be before it is treated as a replay.
+const SIGNATURE_MAX_AGE_MS = 5 * 60 * 1000;
+
+// Roles permitted to act on the supply side of an order.
+const SELLER_ROLES = ['wholesaler', 'manufacturer', 'seller'];
+
+// Commands that change order state. These require a seller role and a matching
+// order; everything else is read-only or conversational.
+const SELLER_MUTATING_INTENTS = [
+    'confirm_order',
+    'reject_order',
+    'ready_for_pickup',
+    'delay_delivery',
+    'out_of_stock',
+];
 
 // Seller command patterns
 const COMMAND_PATTERNS = {
@@ -49,6 +102,110 @@ interface ParsedMessage {
     reason?: string;
     items?: string[];
     delayMinutes?: number;
+}
+
+/**
+ * Constant-time string comparison. A length-sensitive early return would leak the
+ * secret's length, and a plain `===` leaks a prefix through timing.
+ */
+function secureEquals(a: string, b: string): boolean {
+    const encoder = new TextEncoder();
+    const left = encoder.encode(a);
+    const right = encoder.encode(b);
+    if (left.length !== right.length) return false;
+    return timingSafeEqual(left, right);
+}
+
+/**
+ * Never put a full phone number in logs. Enough to correlate, not enough to be a
+ * contact list if the logs are ever exposed.
+ */
+function maskPhone(phone: string): string {
+    const digits = String(phone).replace(/\D/g, '');
+    return digits.length <= 4 ? '***' : `***${digits.slice(-4)}`;
+}
+
+/**
+ * Authenticate the request. Returns null when the caller is allowed, or a
+ * Response when it is not.
+ *
+ * Fails closed on missing configuration: an unconfigured secret used to mean
+ * "accept everything", which is the state this endpoint was actually deployed in.
+ */
+function authenticateRequest(req: Request, rawBody: string): Response | null {
+    const deny = (status: number, message: string, detail: Record<string, unknown> = {}) => {
+        console.warn('[whatsapp-webhook] rejected request', { reason: message, ...detail });
+        return new Response(
+            JSON.stringify({ error: message }),
+            { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+    };
+
+    if (!WEBHOOK_SECRET) {
+        return deny(
+            503,
+            'Webhook is not configured. Set WHATSAPP_WEBHOOK_SECRET before enabling it.'
+        );
+    }
+
+    const url = new URL(req.url);
+    const presented =
+        req.headers.get('x-webhook-secret') ??
+        req.headers.get('x-authkey-token') ??
+        url.searchParams.get('token') ??
+        '';
+
+    if (!presented || !secureEquals(presented, WEBHOOK_SECRET)) {
+        return deny(401, 'Unauthorized');
+    }
+
+    if (!WEBHOOK_SIGNING_SECRET) {
+        // Shared secret only. Acceptable while HMAC is being rolled out, but it
+        // cannot detect a replayed request, which is why dedupe is enforced below.
+        return null;
+    }
+
+    const signature = req.headers.get('x-authkey-signature') ?? '';
+    const timestamp = req.headers.get('x-authkey-timestamp') ?? '';
+
+    if (!signature) {
+        if (ALLOW_UNSIGNED) return null;
+        return deny(401, 'Missing request signature');
+    }
+
+    // A signature with no freshness bound is replayable forever.
+    if (timestamp) {
+        const parsed = Number(timestamp);
+        const millis = Number.isFinite(parsed)
+            ? (parsed > 1e12 ? parsed : parsed * 1000)
+            : Date.parse(timestamp);
+
+        if (!Number.isFinite(millis)) {
+            return deny(401, 'Invalid request timestamp');
+        }
+        if (Math.abs(Date.now() - millis) > SIGNATURE_MAX_AGE_MS) {
+            return deny(401, 'Request timestamp is outside the accepted window');
+        }
+    } else if (!ALLOW_UNSIGNED) {
+        return deny(401, 'Missing request timestamp');
+    }
+
+    const expected = createHmac('sha256', WEBHOOK_SIGNING_SECRET)
+        .update(timestamp ? `${timestamp}.${rawBody}` : rawBody)
+        .digest('hex');
+
+    // Accept a bare-body signature too: providers differ on whether the timestamp
+    // is part of the signed payload.
+    const expectedBodyOnly = createHmac('sha256', WEBHOOK_SIGNING_SECRET)
+        .update(rawBody)
+        .digest('hex');
+
+    const normalized = signature.trim().replace(/^sha256=/i, '').toLowerCase();
+    if (!secureEquals(normalized, expected) && !secureEquals(normalized, expectedBodyOnly)) {
+        return deny(401, 'Invalid request signature');
+    }
+
+    return null;
 }
 
 // Parse incoming message to determine intent
@@ -181,26 +338,92 @@ serve(async (req: Request) => {
         return new Response('ok', { headers: corsHeaders });
     }
 
+    if (req.method !== 'POST') {
+        return new Response(
+            JSON.stringify({ error: 'Only POST is supported' }),
+            { status: 405, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+    }
+
     try {
+        // Read the body as text first: an HMAC must be computed over the exact
+        // bytes received, not over a re-serialized object.
+        const rawBody = await req.text();
+
+        const denied = authenticateRequest(req, rawBody);
+        if (denied) return denied;
+
         const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-        // Parse incoming webhook payload
-        const payload = await req.json();
-        console.log('Received webhook:', JSON.stringify(payload));
-
-        // Extract message details from Authkey webhook format
-        // Note: Adjust these field names based on actual Authkey webhook format
-        const phoneNumber = payload.mobile || payload.from || payload.phone;
-        const messageContent = payload.message || payload.text || payload.content || '';
-        const messageId = payload.msgid || payload.message_id;
-        const timestamp = payload.timestamp || new Date().toISOString();
-
-        if (!phoneNumber || !messageContent) {
-            console.error('Missing required fields:', { phoneNumber, messageContent });
+        let payload: any;
+        try {
+            payload = JSON.parse(rawBody || '{}');
+        } catch {
             return new Response(
-                JSON.stringify({ error: 'Missing phone number or message content' }),
+                JSON.stringify({ error: 'Malformed JSON body' }),
                 { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
             );
+        }
+
+        // MSG91 "Webhook (New)" sends one JSON event per message. direction "0" is
+        // a customer's message to us; direction "1" is a report about a message we
+        // sent (sent/delivered/read/failed), which needs no action here.
+        // MSG91 pauses a webhook that answers 4xx, so events we ignore get 200.
+        // The legacy AuthKey fields (mobile/message/msgid) are still accepted.
+        const ack = (extra: Record<string, unknown>) =>
+            new Response(JSON.stringify({ success: true, ...extra }), {
+                status: 200,
+                headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+            });
+        if (String(payload.direction ?? '') === '1') {
+            return ack({ ignored: 'outbound report' });
+        }
+        let msg91Text = '';
+        if (typeof payload.text === 'string' && payload.text) {
+            msg91Text = payload.text;
+        } else if (typeof payload.content === 'string' && payload.content.startsWith('{')) {
+            try { msg91Text = JSON.parse(payload.content)?.text ?? ''; } catch { /* not JSON */ }
+        } else if (typeof payload.button === 'string' && payload.button.startsWith('{')) {
+            try { msg91Text = JSON.parse(payload.button)?.text ?? ''; } catch { /* not JSON */ }
+        }
+        // Profiles store bare 10-digit numbers; MSG91 sends 91XXXXXXXXXX.
+        const phoneNumber = toMobile10(payload.customerNumber ?? payload.mobile ?? payload.from ?? payload.phone);
+        const messageContent = msg91Text || payload.message || (typeof payload.content === 'string' && !payload.content.startsWith('{') ? payload.content : '') || '';
+        const messageId = payload.uuid || payload.msgid || payload.message_id;
+
+        // Log shape, not content: the body carries a customer's phone number and
+        // message text.
+        console.log('[whatsapp-webhook] received', {
+            phone: phoneNumber ? maskPhone(phoneNumber) : 'absent',
+            hasContent: !!messageContent,
+            hasMessageId: !!messageId,
+        });
+
+        if (!phoneNumber || !messageContent) {
+            // Media, reactions, location etc.: nothing to answer automatically.
+            return ack({ ignored: 'no text message' });
+        }
+
+        // Replay guard. A shared secret proves who sent the request but not that it
+        // is new, so an intercepted request could otherwise be resent to repeat a
+        // state change. The provider message id is unique per inbound message.
+        if (messageId) {
+            const { data: seen } = await supabase
+                .from('whatsapp_messages')
+                .select('id')
+                .eq('authkey_message_id', messageId)
+                .eq('direction', 'inbound')
+                .maybeSingle();
+
+            if (seen) {
+                console.log('[whatsapp-webhook] duplicate message ignored', {
+                    phone: maskPhone(phoneNumber),
+                });
+                return new Response(
+                    JSON.stringify({ success: true, duplicate: true }),
+                    { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+                );
+            }
         }
 
         // Look up user by phone number
@@ -212,7 +435,6 @@ serve(async (req: Request) => {
 
         // Parse the message intent
         const parsedMessage = parseMessage(messageContent);
-        console.log('Parsed message:', parsedMessage);
 
         // Store the incoming message
         const { data: storedMessage, error: storeError } = await supabase
@@ -233,7 +455,48 @@ serve(async (req: Request) => {
             .single();
 
         if (storeError) {
-            console.error('Error storing message:', storeError);
+            // A unique-violation here means a concurrent duplicate won the race.
+            if ((storeError as any).code === '23505') {
+                return new Response(
+                    JSON.stringify({ success: true, duplicate: true }),
+                    { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+                );
+            }
+            console.error('[whatsapp-webhook] error storing message', {
+                code: (storeError as any).code,
+            });
+        }
+
+        // An unrecognised number gets help text and nothing else. It must never
+        // reach an order mutation, because the phone number in the body is the only
+        // claim of identity this endpoint has.
+        if (!userProfile) {
+            const reply = getHelpMessage(detectLanguage(messageContent));
+            await sendWhatsAppResponse(phoneNumber, reply);
+            return new Response(
+                JSON.stringify({ success: true, intent: 'unknown_sender' }),
+                { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+            );
+        }
+
+        const role = String(userProfile.role ?? '').toLowerCase();
+        const isSeller = SELLER_ROLES.includes(role);
+
+        // Role gate: a retailer account must not be able to confirm or reject
+        // orders, whatever it types.
+        if (SELLER_MUTATING_INTENTS.includes(parsedMessage.intent) && !isSeller) {
+            const reply = '❌ These commands are only available to seller accounts.';
+            await sendWhatsAppResponse(phoneNumber, reply);
+            if (storedMessage) {
+                await supabase
+                    .from('whatsapp_messages')
+                    .update({ status: 'processed', processed_at: new Date().toISOString(), ai_response: reply })
+                    .eq('id', storedMessage.id);
+            }
+            return new Response(
+                JSON.stringify({ success: true, intent: parsedMessage.intent, rejected: 'role' }),
+                { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+            );
         }
 
         // Get conversation context
@@ -401,6 +664,38 @@ function detectLanguage(text: string): string {
     return 'en';
 }
 
+/**
+ * Resolve the order a seller command applies to.
+ *
+ * Always scoped to `seller_id = <the resolved profile>` and to the exact status
+ * the transition expects, so a command can only ever move an order that this
+ * seller owns and that is genuinely in the right state. An explicit order number
+ * is honoured when the seller supplies one.
+ */
+async function findSellerOrder(
+    supabase: any,
+    sellerId: string,
+    statuses: string[],
+    orderNumber?: string
+): Promise<any | null> {
+    if (!sellerId) return null;
+
+    let query = supabase
+        .from('orders')
+        .select('id, order_number, user_id, total_amount, items, status, estimated_delivery')
+        .eq('seller_id', sellerId)
+        .in('status', statuses)
+        .order('created_at', { ascending: false })
+        .limit(1);
+
+    if (orderNumber) {
+        query = query.eq('order_number', orderNumber);
+    }
+
+    const { data } = await query.maybeSingle();
+    return data ?? null;
+}
+
 // Handler functions for different intents
 async function handleOrderConfirmation(
     supabase: any,
@@ -408,31 +703,27 @@ async function handleOrderConfirmation(
     userProfile: any,
     conversation: any
 ): Promise<string> {
-    // Find pending order for this seller
-    const { data: pendingOrder } = await supabase
-        .from('orders')
-        .select('id, order_number, user_id, total_amount, items')
-        .eq('seller_id', userProfile?.id)
-        .eq('status', 'pending')
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .single();
+    const pendingOrder = await findSellerOrder(supabase, userProfile?.id, ['pending']);
 
     if (!pendingOrder) {
         return '❌ No pending orders found to confirm. If you have a specific order number, please share it.';
     }
 
-    // Update order status
-    const { error: updateError } = await supabase
+    // Update order status. Re-asserting seller_id and status makes this a
+    // compare-and-set: a concurrent change means zero rows and no false success.
+    const { data: updated, error: updateError } = await supabase
         .from('orders')
         .update({
             status: 'confirmed',
             confirmed_at: new Date().toISOString()
         })
-        .eq('id', pendingOrder.id);
+        .eq('id', pendingOrder.id)
+        .eq('seller_id', userProfile.id)
+        .eq('status', 'pending')
+        .select('id');
 
-    if (updateError) {
-        console.error('Error confirming order:', updateError);
+    if (updateError || !updated || updated.length === 0) {
+        console.error('[whatsapp-webhook] confirm failed', { code: (updateError as any)?.code });
         return '❌ Could not confirm order. Please try again or use the app.';
     }
 
@@ -460,29 +751,25 @@ async function handleOrderRejection(
     reason: string,
     conversation: any
 ): Promise<string> {
-    const { data: pendingOrder } = await supabase
-        .from('orders')
-        .select('id, order_number, user_id')
-        .eq('seller_id', userProfile?.id)
-        .eq('status', 'pending')
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .single();
+    const pendingOrder = await findSellerOrder(supabase, userProfile?.id, ['pending']);
 
     if (!pendingOrder) {
         return '❌ No pending orders found to reject.';
     }
 
-    const { error: updateError } = await supabase
+    const { data: updated, error: updateError } = await supabase
         .from('orders')
         .update({
             status: 'rejected',
             rejection_reason: reason,
             rejected_at: new Date().toISOString()
         })
-        .eq('id', pendingOrder.id);
+        .eq('id', pendingOrder.id)
+        .eq('seller_id', userProfile.id)
+        .eq('status', 'pending')
+        .select('id');
 
-    if (updateError) {
+    if (updateError || !updated || updated.length === 0) {
         return '❌ Could not reject order. Please try again.';
     }
 
@@ -507,26 +794,26 @@ async function handleOrderReady(
     userProfile: any,
     conversation: any
 ): Promise<string> {
-    const { data: confirmedOrder } = await supabase
-        .from('orders')
-        .select('id, order_number')
-        .eq('seller_id', userProfile?.id)
-        .eq('status', 'confirmed')
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .single();
+    const confirmedOrder = await findSellerOrder(supabase, userProfile?.id, ['confirmed']);
 
     if (!confirmedOrder) {
         return '❌ No confirmed orders found to mark as ready.';
     }
 
-    await supabase
+    const { data: updated } = await supabase
         .from('orders')
         .update({
             status: 'ready_for_pickup',
             ready_at: new Date().toISOString()
         })
-        .eq('id', confirmedOrder.id);
+        .eq('id', confirmedOrder.id)
+        .eq('seller_id', userProfile.id)
+        .eq('status', 'confirmed')
+        .select('id');
+
+    if (!updated || updated.length === 0) {
+        return '❌ Could not update the order. Please try again or use the app.';
+    }
 
     await supabase
         .from('whatsapp_order_responses')
@@ -549,14 +836,11 @@ async function handleDeliveryDelay(
     delayMinutes: number,
     conversation: any
 ): Promise<string> {
-    const { data: activeOrder } = await supabase
-        .from('orders')
-        .select('id, order_number, estimated_delivery')
-        .eq('seller_id', userProfile?.id)
-        .in('status', ['confirmed', 'ready_for_pickup', 'in_transit'])
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .single();
+    const activeOrder = await findSellerOrder(
+        supabase,
+        userProfile?.id,
+        ['confirmed', 'ready_for_pickup', 'in_transit']
+    );
 
     if (!activeOrder) {
         return '❌ No active orders found to update.';
@@ -565,12 +849,18 @@ async function handleDeliveryDelay(
     const newEta = new Date();
     newEta.setMinutes(newEta.getMinutes() + delayMinutes);
 
-    await supabase
+    const { data: updated } = await supabase
         .from('orders')
         .update({
             estimated_delivery: newEta.toISOString()
         })
-        .eq('id', activeOrder.id);
+        .eq('id', activeOrder.id)
+        .eq('seller_id', userProfile.id)
+        .select('id');
+
+    if (!updated || updated.length === 0) {
+        return '❌ Could not update the delivery time. Please try again or use the app.';
+    }
 
     await supabase
         .from('whatsapp_order_responses')
@@ -595,14 +885,7 @@ async function handleOutOfStock(
     items: string[],
     conversation: any
 ): Promise<string> {
-    const { data: pendingOrder } = await supabase
-        .from('orders')
-        .select('id, order_number, items')
-        .eq('seller_id', userProfile?.id)
-        .eq('status', 'pending')
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .single();
+    const pendingOrder = await findSellerOrder(supabase, userProfile?.id, ['pending']);
 
     if (!pendingOrder) {
         return '❌ No pending orders found.';
@@ -666,25 +949,19 @@ async function handleTrackOrder(
     return `📦 *Your Recent Orders*\n\n${orderLines.join('\n\n')}`;
 }
 
-// Send response via Authkey
+// Send a free-text reply through the configured provider. Allowed because the
+// customer just messaged us (WhatsApp's 24-hour reply window).
 async function sendWhatsAppResponse(phoneNumber: string, message: string): Promise<void> {
+    const mobile10 = toMobile10(phoneNumber);
+    if (!mobile10) return;
     try {
-        const response = await fetch('https://console.authkey.io/restapi/requestjson.php', {
-            method: 'POST',
-            headers: {
-                'Authorization': `Basic ${authkeyApiKey}`,
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-                country_code: '91',
-                mobile: phoneNumber.replace(/^\+?91/, ''),
-                message: message,
-                type: 'text',
-            }),
+        const result = await provider.sendText(mobile10, message);
+        // Status only: the provider echoes the message body and recipient number.
+        console.log('[whatsapp-webhook] reply dispatched', {
+            provider: provider.name,
+            ok: result.ok,
+            error: result.ok ? undefined : result.error,
         });
-
-        const result = await response.json();
-        console.log('Authkey response:', result);
     } catch (error) {
         console.error('Error sending WhatsApp response:', error);
     }

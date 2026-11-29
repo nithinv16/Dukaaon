@@ -23,6 +23,7 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { SF } from '../../constants/shopfront';
 
 export interface CategoryCount {
   category: string;
@@ -174,7 +175,7 @@ const CategorySidebar: React.FC<CategorySidebarProps> = ({
       <View style={styles.container}>
         <Text style={styles.title}>Categories</Text>
         <View style={styles.errorContainer}>
-          <Ionicons name="alert-circle-outline" size={24} color="#E53935" />
+          <Ionicons name="alert-circle-outline" size={24} color={SF.danger} />
           <Text style={styles.errorText}>{error}</Text>
           {onRetry && (
             <TouchableOpacity style={styles.retryButton} onPress={onRetry}>
@@ -207,7 +208,7 @@ const CategorySidebar: React.FC<CategorySidebarProps> = ({
             <Ionicons 
               name="grid-outline" 
               size={18} 
-              color={isAllSelected ? '#4CAF50' : '#666'} 
+              color={isAllSelected ? SF.awning : SF.ink2} 
             />
             <Text style={[
               styles.categoryText,
@@ -251,7 +252,7 @@ const CategorySidebar: React.FC<CategorySidebarProps> = ({
                     <Ionicons
                       name={isExpanded ? 'chevron-down' : 'chevron-forward'}
                       size={16}
-                      color={isSelected ? '#4CAF50' : '#999'}
+                      color={isSelected ? SF.awning : SF.ink2}
                       style={styles.expandIcon}
                     />
                   )}
@@ -327,7 +328,7 @@ const CategorySidebar: React.FC<CategorySidebarProps> = ({
         {/* Loading indicator for background refresh */}
         {isLoading && categories.length > 0 && (
           <View style={styles.refreshIndicator}>
-            <ActivityIndicator size="small" color="#4CAF50" />
+            <ActivityIndicator size="small" color={SF.awning} />
           </View>
         )}
       </ScrollView>
@@ -337,15 +338,15 @@ const CategorySidebar: React.FC<CategorySidebarProps> = ({
 
 const styles = StyleSheet.create({
   container: {
-    backgroundColor: '#fff',
+    backgroundColor: SF.paper,
     borderRightWidth: 1,
-    borderRightColor: '#e0e0e0',
+    borderRightColor: SF.line,
     paddingVertical: 12,
   },
   title: {
     fontSize: 16,
     fontWeight: '600',
-    color: '#333',
+    color: SF.ink,
     paddingHorizontal: 12,
     marginBottom: 8,
   },
@@ -362,8 +363,8 @@ const styles = StyleSheet.create({
     borderLeftColor: 'transparent',
   },
   categoryItemSelected: {
-    backgroundColor: '#E8F5E9',
-    borderLeftColor: '#4CAF50',
+    backgroundColor: SF.cream,
+    borderLeftColor: SF.awning,
   },
   categoryContent: {
     flexDirection: 'row',
@@ -375,18 +376,18 @@ const styles = StyleSheet.create({
   },
   categoryText: {
     fontSize: 14,
-    color: '#333',
+    color: SF.ink,
     flex: 1,
   },
   categoryTextSelected: {
-    color: '#4CAF50',
+    color: SF.awning,
     fontWeight: '500',
   },
   categoryTextNoExpand: {
     marginLeft: 20,
   },
   countBadge: {
-    backgroundColor: '#f0f0f0',
+    backgroundColor: SF.wash,
     borderRadius: 10,
     paddingHorizontal: 8,
     paddingVertical: 2,
@@ -394,20 +395,20 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   countBadgeSelected: {
-    backgroundColor: '#4CAF50',
+    backgroundColor: SF.awning,
   },
   countText: {
     fontSize: 12,
-    color: '#666',
+    color: SF.ink2,
     fontWeight: '500',
   },
   countTextSelected: {
-    color: '#fff',
+    color: SF.paper,
   },
   subcategoryContainer: {
-    backgroundColor: '#fafafa',
+    backgroundColor: SF.wash,
     borderLeftWidth: 3,
-    borderLeftColor: '#e0e0e0',
+    borderLeftColor: SF.line,
     marginLeft: 12,
   },
   subcategoryItem: {
@@ -419,19 +420,19 @@ const styles = StyleSheet.create({
     paddingLeft: 24,
   },
   subcategoryItemSelected: {
-    backgroundColor: '#E8F5E9',
+    backgroundColor: SF.cream,
   },
   subcategoryText: {
     fontSize: 13,
-    color: '#666',
+    color: SF.ink2,
     flex: 1,
   },
   subcategoryTextSelected: {
-    color: '#4CAF50',
+    color: SF.awning,
     fontWeight: '500',
   },
   subcountBadge: {
-    backgroundColor: '#e8e8e8',
+    backgroundColor: SF.wash,
     borderRadius: 8,
     paddingHorizontal: 6,
     paddingVertical: 1,
@@ -439,15 +440,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   subcountBadgeSelected: {
-    backgroundColor: '#81C784',
+    backgroundColor: SF.awning,
   },
   subcountText: {
     fontSize: 11,
-    color: '#888',
+    color: SF.ink2,
     fontWeight: '500',
   },
   subcountTextSelected: {
-    color: '#fff',
+    color: SF.paper,
   },
   skeletonContainer: {
     paddingHorizontal: 12,
@@ -460,12 +461,12 @@ const styles = StyleSheet.create({
   },
   skeletonText: {
     height: 14,
-    backgroundColor: '#e0e0e0',
+    backgroundColor: SF.line,
     borderRadius: 4,
   },
   skeletonBadge: {
     height: 20,
-    backgroundColor: '#e0e0e0',
+    backgroundColor: SF.line,
     borderRadius: 10,
   },
   errorContainer: {
@@ -474,7 +475,7 @@ const styles = StyleSheet.create({
   },
   errorText: {
     fontSize: 13,
-    color: '#666',
+    color: SF.ink2,
     textAlign: 'center',
     marginTop: 8,
   },
@@ -482,11 +483,11 @@ const styles = StyleSheet.create({
     marginTop: 12,
     paddingHorizontal: 16,
     paddingVertical: 8,
-    backgroundColor: '#4CAF50',
+    backgroundColor: SF.awning,
     borderRadius: 4,
   },
   retryText: {
-    color: '#fff',
+    color: SF.paper,
     fontSize: 13,
     fontWeight: '500',
   },

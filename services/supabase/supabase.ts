@@ -134,6 +134,9 @@ export const refreshTokenInBackground = async (): Promise<boolean> => {
   }
 };
 
+// Generous: only meant to end requests that are truly stuck.
+const DEFAULT_FETCH_TIMEOUT_MS = 30000;
+
 // Custom fetch that adds auth headers - uses cached token for speed
 const customFetch = async (url: RequestInfo | URL, options?: RequestInit): Promise<Response> => {
   // Use cached token first (fast path)
@@ -162,8 +165,23 @@ const customFetch = async (url: RequestInfo | URL, options?: RequestInit): Promi
     options = { ...options, headers };
   }
 
-  return fetch(url, options);
+  // Default timeout so a stalled mobile connection cannot leave a request (and
+  // the spinner waiting on it) pending forever. Skipped when the caller already
+  // manages cancellation (functions.invoke({ timeout }) passes a signal) and for
+  // storage requests, where a large photo upload on a slow link can take longer.
+  const urlString = typeof url === 'string' ? url : ((url as any)?.url ?? String(url));
+  if (options?.signal || urlString.includes('/storage/v1/')) {
+    return fetch(url, options);
+  }
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), DEFAULT_FETCH_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timeoutId);
+  }
 };
+
 
 // Flag to track if session is initialized
 let sessionInitialized = false;

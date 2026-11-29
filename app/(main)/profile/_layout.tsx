@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { View, Text, ActivityIndicator, StyleSheet } from 'react-native';
 import { Stack as ExpoStack } from 'expo-router';
+import { SF } from '../../../constants/shopfront';
 
 // Error fallback component
 function ErrorFallback({ error }) {
@@ -58,7 +59,7 @@ export default function ProfileLayout() {
   if (!isReady) {
     return (
       <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color="#FF7D00" />
+        <ActivityIndicator size="large" color={SF.awning} />
         <Text>Loading profile...</Text>
       </View>
     );
@@ -82,22 +83,23 @@ const styles = StyleSheet.create({
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    backgroundColor: '#fff',
+    backgroundColor: SF.paper,
   },
   errorContainer: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
     padding: 20,
-    backgroundColor: '#fff',
+    backgroundColor: SF.paper,
   },
   errorText: {
     fontSize: 18,
     fontWeight: 'bold',
+    color: SF.cocoa,
     marginBottom: 10,
   },
   errorMessage: {
-    color: 'red',
+    color: SF.danger,
     textAlign: 'center',
   }
 });

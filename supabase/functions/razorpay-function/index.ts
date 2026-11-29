@@ -1,126 +1,235 @@
-// Supabase Edge Function to create Razorpay orders
-// This function uses the Razorpay key secret server-side to create orders
+// Supabase Edge Function to create Razorpay orders.
+//
+// The amount is NEVER taken from the caller. It is computed inside the database
+// by create_payment_intent() from the order row itself, and the resulting
+// Razorpay order id is bound to that intent. Settlement later resolves the
+// internal order from the Razorpay order id, so a caller can neither choose the
+// amount it pays nor the order a payment is applied to.
+//
+// Contract:
+//   POST { order_id }         -> single-seller `orders` row
+//   POST { master_order_id }  -> multi-seller `master_orders` row
+//   Exactly one of the two. `amount` and `receipt` are rejected outright: a
+//   client that still sends them is an old build whose payments must not
+//   succeed, and failing loudly is safer than silently ignoring them.
 
-// Follow this setup guide to integrate the Deno language server with your editor:
-// https://deno.land/manual/getting_started/setup_your_environment
-
-// Setup type definitions for built-in Supabase Runtime APIs
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
 const RAZORPAY_KEY_ID = Deno.env.get("RAZORPAY_KEY_ID") || "";
 const RAZORPAY_KEY_SECRET = Deno.env.get("RAZORPAY_KEY_SECRET") || "";
 
-interface RazorpayOrderRequest {
-  amount: number; // Amount in INR (will be converted to paise)
-  currency?: string;
-  receipt: string;
+interface CreateOrderRequest {
+  order_id?: string;
+  master_order_id?: string;
   notes?: Record<string, string>;
+  // Rejected if present — see contract above.
+  amount?: unknown;
+  receipt?: unknown;
 }
 
+interface PaymentIntent {
+  intent_id: string;
+  amount_paise: number;
+  currency: string;
+  razorpay_order_id: string | null;
+  order_id: string | null;
+  master_order_id: string | null;
+}
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type",
+};
+
+const json = (body: unknown, status: number) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...corsHeaders },
+  });
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 Deno.serve(async (req) => {
-  // Handle CORS
   if (req.method === "OPTIONS") {
-    return new Response("ok", {
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "POST",
-        "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-      },
-    });
+    return new Response("ok", { headers: corsHeaders });
   }
 
   try {
-    // Verify authentication
     const authHeader = req.headers.get("Authorization");
     if (!authHeader) {
-      return new Response(
-        JSON.stringify({ error: "Missing authorization header" }),
-        { status: 401, headers: { "Content-Type": "application/json" } }
+      return json({ error: "Missing authorization header" }, 401);
+    }
+
+    if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
+      console.error("Razorpay credentials missing", {
+        hasKeyId: !!RAZORPAY_KEY_ID,
+        hasKeySecret: !!RAZORPAY_KEY_SECRET,
+      });
+      return json(
+        {
+          error: "Razorpay credentials not configured",
+          message:
+            "Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Supabase secrets",
+        },
+        500,
       );
     }
 
-    // Create Supabase client
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+    if (!serviceRoleKey) {
+      console.error("SUPABASE_SERVICE_ROLE_KEY not configured");
+      return json(
+        {
+          error: "Server configuration error",
+          message: "Cannot determine the amount owed without service role access",
+        },
+        500,
+      );
+    }
+
+    // Caller identity comes from the JWT, never from the body.
     const supabaseClient = createClient(
       Deno.env.get("SUPABASE_URL") ?? "",
       Deno.env.get("SUPABASE_ANON_KEY") ?? "",
-      {
-        global: {
-          headers: { Authorization: authHeader },
-        },
-      }
+      { global: { headers: { Authorization: authHeader } } },
     );
 
-    // Verify user is authenticated
     const {
       data: { user },
       error: userError,
     } = await supabaseClient.auth.getUser();
 
     if (userError || !user) {
-      return new Response(
-        JSON.stringify({ error: "Unauthorized" }),
-        { status: 401, headers: { "Content-Type": "application/json" } }
+      return json({ error: "Unauthorized" }, 401);
+    }
+
+    const body: CreateOrderRequest = await req.json();
+    const { order_id, master_order_id, notes } = body;
+
+    // An old client that still proposes its own amount must not be able to pay.
+    if (body.amount !== undefined || body.receipt !== undefined) {
+      return json(
+        {
+          error: "Client-supplied amount is not accepted",
+          code: "CLIENT_AMOUNT_REJECTED",
+          message:
+            "The payable amount is computed server-side from the order. Send only order_id or master_order_id. Please update the app.",
+        },
+        400,
       );
     }
 
-    // Parse request body
-    const body: RazorpayOrderRequest = await req.json();
-    const { amount, currency = "INR", receipt, notes } = body;
-
-    // Validate inputs
-    if (!amount || amount <= 0) {
-      return new Response(
-        JSON.stringify({ error: "Invalid amount" }),
-        { status: 400, headers: { "Content-Type": "application/json" } }
+    if (!order_id && !master_order_id) {
+      return json(
+        { error: "Either order_id or master_order_id must be provided" },
+        400,
       );
     }
 
-    if (!receipt) {
-      return new Response(
-        JSON.stringify({ error: "Receipt is required" }),
-        { status: 400, headers: { "Content-Type": "application/json" } }
+    if (order_id && master_order_id) {
+      return json(
+        { error: "Only one of order_id or master_order_id should be provided" },
+        400,
       );
     }
 
-    // Check if Razorpay credentials are configured
-    if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
-      console.error("Razorpay credentials missing:", {
-        hasKeyId: !!RAZORPAY_KEY_ID,
-        hasKeySecret: !!RAZORPAY_KEY_SECRET,
+    const internalId = order_id ?? master_order_id!;
+    if (!UUID_RE.test(internalId)) {
+      return json({ error: "Order id must be a UUID" }, 400);
+    }
+
+    const supabaseServiceClient = createClient(
+      Deno.env.get("SUPABASE_URL") ?? "",
+      serviceRoleKey,
+    );
+
+    // The database computes the amount from the order row, verifies that the
+    // order belongs to this user, and refuses orders already paid.
+    const { data: intentData, error: intentError } = await supabaseServiceClient
+      .rpc("create_payment_intent", {
+        p_user_id: user.id,
+        p_order_id: order_id ?? null,
+        p_master_order_id: master_order_id ?? null,
       });
-      return new Response(
-        JSON.stringify({ 
-          error: "Razorpay credentials not configured",
-          message: "Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Supabase secrets"
-        }),
-        { status: 500, headers: { "Content-Type": "application/json" } }
+
+    if (intentError || !intentData) {
+      console.error("create_payment_intent failed:", intentError);
+      // 42501 = insufficient_privilege (not the caller's order),
+      // P0002 = no_data_found (unknown order).
+      const status = intentError?.code === "42501"
+        ? 403
+        : intentError?.code === "P0002"
+        ? 404
+        : 400;
+      return json(
+        {
+          error: "Could not start payment for this order",
+          code: "PAYMENT_INTENT_FAILED",
+          message: intentError?.message ?? "No payment intent returned",
+        },
+        status,
       );
     }
 
-    // Convert amount to paise (smallest currency unit)
-    const amountInPaise = Math.round(amount * 100);
+    const intent = intentData as PaymentIntent;
+    const amountInPaise = Number(intent.amount_paise);
+    const currency = intent.currency || "INR";
 
-    // Create Razorpay order via API
-    const razorpayOrderData = {
-      amount: amountInPaise,
-      currency: currency,
-      receipt: receipt.substring(0, 40), // Max 40 chars
-      notes: notes || {},
-    };
+    if (!Number.isInteger(amountInPaise) || amountInPaise <= 0) {
+      console.error("Payment intent returned an unusable amount", {
+        intentId: intent.intent_id,
+      });
+      return json(
+        { error: "Order amount is not payable", code: "INVALID_ORDER_AMOUNT" },
+        400,
+      );
+    }
 
-    // Call Razorpay API to create order
+    // A retry reuses the Razorpay order already bound to this intent, so one
+    // cart never produces several independently collectable Razorpay orders.
+    if (intent.razorpay_order_id) {
+      return json(
+        {
+          success: true,
+          order_id: intent.razorpay_order_id,
+          amount: amountInPaise,
+          currency,
+          intent_id: intent.intent_id,
+          reused: true,
+        },
+        200,
+      );
+    }
+
     const razorpayResponse = await fetch("https://api.razorpay.com/v1/orders", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Basic ${btoa(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`)}`,
       },
-      body: JSON.stringify(razorpayOrderData),
+      body: JSON.stringify({
+        amount: amountInPaise,
+        currency,
+        // The intent id is the receipt, so a Razorpay order is traceable back to
+        // exactly one internal order. Caller-supplied receipts are not accepted.
+        receipt: intent.intent_id,
+        notes: {
+          ...(notes ?? {}),
+          intent_id: intent.intent_id,
+          ...(intent.order_id ? { internal_order_id: intent.order_id } : {}),
+          ...(intent.master_order_id
+            ? { internal_master_order_id: intent.master_order_id }
+            : {}),
+        },
+      }),
     });
 
     if (!razorpayResponse.ok) {
-      let errorData;
+      let errorData: any;
       try {
         errorData = await razorpayResponse.json();
       } catch {
@@ -128,48 +237,78 @@ Deno.serve(async (req) => {
       }
       console.error("Razorpay API error:", {
         status: razorpayResponse.status,
-        statusText: razorpayResponse.statusText,
-        error: errorData,
+        intentId: intent.intent_id,
       });
-      return new Response(
-        JSON.stringify({ 
+      return json(
+        {
           error: "Failed to create Razorpay order",
-          message: errorData.error?.description || errorData.message || "Unknown error",
-          details: errorData 
-        }),
-        { status: razorpayResponse.status, headers: { "Content-Type": "application/json" } }
+          message: errorData?.error?.description || errorData?.message ||
+            "Unknown error",
+        },
+        razorpayResponse.status,
       );
     }
 
     const razorpayOrder = await razorpayResponse.json();
 
-    // Return the order details
-    return new Response(
-      JSON.stringify({
+    // Razorpay must have created the order for the amount we asked for.
+    if (
+      Number(razorpayOrder.amount) !== amountInPaise ||
+      String(razorpayOrder.currency).toUpperCase() !== currency.toUpperCase()
+    ) {
+      console.error("Razorpay order does not match the requested amount", {
+        intentId: intent.intent_id,
+        requested: amountInPaise,
+        returned: razorpayOrder.amount,
+      });
+      return json(
+        {
+          error: "Razorpay order does not match the amount owed",
+          code: "AMOUNT_MISMATCH",
+        },
+        502,
+      );
+    }
+
+    // Bind before returning: an unbound Razorpay order can never be settled, so
+    // this must succeed for the payment to be completable.
+    const { error: attachError } = await supabaseServiceClient
+      .rpc("attach_razorpay_order", {
+        p_intent_id: intent.intent_id,
+        p_razorpay_order_id: razorpayOrder.id,
+      });
+
+    if (attachError) {
+      console.error("attach_razorpay_order failed:", attachError);
+      return json(
+        {
+          error: "Could not bind the payment to this order — please retry",
+          code: "PAYMENT_BINDING_FAILED",
+        },
+        500,
+      );
+    }
+
+    return json(
+      {
         success: true,
         order_id: razorpayOrder.id,
         amount: razorpayOrder.amount,
         currency: razorpayOrder.currency,
         receipt: razorpayOrder.receipt,
         status: razorpayOrder.status,
-      }),
-      {
-        status: 200,
-        headers: {
-          "Content-Type": "application/json",
-          "Access-Control-Allow-Origin": "*",
-        },
-      }
+        intent_id: intent.intent_id,
+      },
+      200,
     );
   } catch (error) {
     console.error("Error creating Razorpay order:", error);
-    return new Response(
-      JSON.stringify({ 
+    return json(
+      {
         error: "Internal server error",
-        message: error instanceof Error ? error.message : "Unknown error"
-      }),
-      { status: 500, headers: { "Content-Type": "application/json" } }
+        message: error instanceof Error ? error.message : "Unknown error",
+      },
+      500,
     );
   }
 });
-

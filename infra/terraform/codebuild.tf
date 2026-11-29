@@ -234,9 +234,18 @@ data "aws_iam_policy_document" "codebuild_ota" {
     resources = [aws_cloudfront_distribution.updates.arn]
   }
 
-  # Explicitly NOT granted: secretsmanager access to the code signing private key.
-  # Signing happens in the manifest Lambda, so even a full compromise of this role
-  # cannot produce an update that clients will accept.
+  # Explicitly NOT granted, and both exclusions matter:
+  #
+  #   1. The code signing private key. Signing happens in the manifest Lambda.
+  #   2. The release approval secret (aws_secretsmanager_secret.release_approval).
+  #
+  # Exclusion 1 alone was not enough, and the previous comment here overstated the
+  # protection it gave. This role can write latest.json, and the Lambda used to
+  # sign whatever latest.json contained — so holding this role was equivalent to
+  # holding the signing key: write malicious bytes, then let our own endpoint sign
+  # them. Requiring an approval MAC that this role cannot compute is what actually
+  # makes the claim true. Grant the approval secret to a human approver or a
+  # separate approval pipeline, never to this role.
 }
 
 resource "aws_iam_role_policy" "codebuild_ota" {
@@ -252,7 +261,7 @@ resource "aws_cloudwatch_log_group" "codebuild_ota" {
 
 resource "aws_codebuild_project" "ota_publish" {
   name          = "${local.name_prefix}-ota-publish"
-  description   = "Publish an over-the-air JS update. Cannot sign: signing happens in the manifest Lambda."
+  description   = "Publish an over-the-air JS update. Cannot sign and cannot approve: signing happens in the manifest Lambda, and approval requires a secret this role has no access to. A published update stays invisible to clients until it is approved with scripts/approve-update.mjs."
   service_role  = aws_iam_role.codebuild_ota.arn
   build_timeout = 30
 

@@ -1,17 +1,121 @@
 import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, FlatList, RefreshControl, ActivityIndicator, Platform, ScrollView, TouchableOpacity } from 'react-native';
-import { Text, Card, Button, IconButton, Chip, Searchbar, Menu, Portal, Modal, Snackbar, SegmentedButtons } from 'react-native-paper';
+import { View, StyleSheet, FlatList, RefreshControl, ActivityIndicator, Platform, ScrollView, TouchableOpacity, Alert } from 'react-native';
+import { Text, Card, Button, IconButton, Searchbar, Portal, Snackbar, SegmentedButtons } from 'react-native-paper';
 import { useRouter } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
 import { SystemStatusBar } from '../../../../components/SystemStatusBar';
 import { supabase } from '../../../../services/supabase/supabase';
 import { useAuthStore } from '../../../../store/auth';
 import { Order } from '../../../../types/orders';
-import { useLanguage } from '../../../../contexts/LanguageContext';
-import { translationService } from '../../../../services/translationService';
+import { useInstantTranslation } from '../../../../hooks/useInstantTranslation';
+import { orderStatusLabel, isOnlinePaymentMethod } from '../../../../constants/orderStatus';
+import { userFacingError, translateNow } from '../../../../utils/userFacingError';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 
-type FilterStatus = 'all' | 'pending' | 'confirmed' | 'shipped' | 'delivered';
+type FilterStatus = 'all' | 'pending' | 'confirmed' | 'shipped' | 'delivered' | 'cancelled';
+
+// Each tab covers every status code that means the same thing to a seller
+// (orders_status_check allows all of these).
+const STATUS_GROUPS: Record<Exclude<FilterStatus, 'all'>, string[]> = {
+  pending: ['pending', 'placed'],
+  confirmed: ['confirmed', 'accepted', 'processing'],
+  shipped: ['picked_up', 'in_transit', 'out_for_delivery', 'shipped'],
+  delivered: ['delivered', 'completed'],
+  cancelled: ['cancelled', 'rejected'],
+};
+// Cart COD orders start 'pending', Checkout orders start 'placed'.
+const ACTIONABLE_STATUSES = ['pending', 'placed'];
+
+// orders.status / payment_status are wider than the shared Order type, and
+// delivery_address is jsonb (a string, or an object such as {}).
+type SellerOrder = Omit<Order, 'status' | 'payment_status' | 'delivery_address'> & {
+  status: string;
+  payment_status?: string | null;
+  delivery_address?: unknown;
+};
+
+const isActionable = (order: SellerOrder) => ACTIONABLE_STATUSES.includes(String(order.status));
+// A paid online order has no refund path from the app, so it cannot be rejected here.
+const isPaidOnline = (order: SellerOrder) =>
+  order.payment_status === 'paid' && isOnlinePaymentMethod(order.payment_method);
+
+/** Readable text for a jsonb address that may be a string, {} or an object. */
+const addressText = (value: unknown): string => {
+  if (typeof value === 'string') return value.trim();
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const v = value as Record<string, unknown>;
+    for (const key of ['address', 'full_address', 'formatted_address', 'location_address']) {
+      if (typeof v[key] === 'string' && (v[key] as string).trim()) return (v[key] as string).trim();
+    }
+    return ['line1', 'address_line1', 'street', 'area', 'city', 'pincode']
+      .map(key => v[key])
+      .filter((part): part is string | number => (typeof part === 'string' && part.trim() !== '') || typeof part === 'number')
+      .join(', ');
+  }
+  return '';
+};
+const orderAddress = (order: SellerOrder): string => {
+  const fromOrder = addressText(order.delivery_address);
+  if (fromOrder.length > 5) return fromOrder;
+  return addressText(order.buyer?.business_details?.address) || fromOrder;
+};
+
+// In-app notices for the buyer. The insert is allowed by RLS (policy
+// notifications_seller_all: seller_id = auth.uid(), and seller_id defaults to
+// auth.uid()), but it stays OFF for now: store/notifications.ts reads every
+// row without a user_id filter and the "Authenticated users can read all
+// notifications" policy is USING (true), so every retailer would see these.
+// Turn on once the retailer list filters by user_id.
+// store/notifications.ts now reads only the signed-in user's rows, so a notice
+// written for the buyer is seen by that buyer only.
+const NOTIFY_BUYER_ENABLED = true;
+type BuyerNotice = 'confirmed' | 'rejected';
+const notifyBuyer = async (order: SellerOrder, kind: BuyerNotice) => {
+  if (!NOTIFY_BUYER_ENABLED || !order.user_id) return;
+  try {
+    const ref = typeof order.order_number === 'string' && order.order_number ? ` #${order.order_number}` : '';
+    const content = kind === 'confirmed'
+      ? { title: 'Order confirmed', message: `Your order${ref} was confirmed by the seller.` }
+      : { title: 'Order rejected', message: `The seller could not take your order${ref}.` };
+    const { error } = await supabase.from('notifications').insert({
+      user_id: order.user_id,
+      title: content.title,
+      message: content.message,
+      type: 'order_update',
+      category: 'order',
+      reference_type: 'order',
+      reference_id: order.id,
+      data: { order_id: order.id, order_number: order.order_number ?? null, status: kind },
+    });
+    if (error) console.warn('notifyBuyer failed:', error.message);
+  } catch (e) {
+    console.warn('notifyBuyer failed:', e);
+  }
+};
+
+const TEXTS = {
+  orders: 'Orders',
+  searchOrders: 'Search orders',
+  all: 'All',
+  pending: 'Pending',
+  confirmed: 'Confirmed',
+  shipped: 'Shipped',
+  delivered: 'Delivered',
+  cancelled: 'Cancelled',
+  accept: 'Accept',
+  reject: 'Reject',
+  viewDetails: 'View Details',
+  items: 'Items',
+  totalAmount: 'Total Amount',
+  noOrders: 'No orders found',
+  noOrdersHint: 'New orders will appear here',
+  shop: 'Shop',
+  noAddress: 'No address available',
+  cancel: 'Cancel',
+  rejectTitle: 'Reject this order?',
+  rejectBody: 'The shop will be told that you rejected this order. This cannot be undone.',
+  rejectOrder: 'Reject order',
+};
 
 // --- Wholesaler Premium Theme ---
 // --- Wholesaler Premium Theme (Navy/Teal) ---
@@ -34,93 +138,55 @@ const StatusBadge = ({ status }: { status: string }) => {
   let color = THEME.primary;
   let icon: any = 'circle-outline';
 
-  switch (status) {
-    case 'pending':
-      color = THEME.warning;
-      icon = 'clock-outline';
-      break;
-    case 'confirmed':
-      color = THEME.secondary;
-      icon = 'check-circle-outline';
-      break;
-    case 'shipped':
-      color = '#707EAE';
-      icon = 'truck-delivery-outline';
-      break;
-    case 'delivered':
-      color = THEME.success;
-      icon = 'check-decagram';
-      break;
-    case 'cancelled':
-      color = THEME.error;
-      icon = 'close-circle-outline';
-      break;
+  const code = String(status ?? '').toLowerCase();
+
+  if (STATUS_GROUPS.pending.includes(code)) {
+    color = THEME.warning;
+    icon = 'clock-outline';
+  } else if (STATUS_GROUPS.confirmed.includes(code)) {
+    color = THEME.secondary;
+    icon = 'check-circle-outline';
+  } else if (STATUS_GROUPS.shipped.includes(code)) {
+    color = '#707EAE';
+    icon = 'truck-delivery-outline';
+  } else if (STATUS_GROUPS.delivered.includes(code)) {
+    color = THEME.success;
+    icon = 'check-decagram';
+  } else if (STATUS_GROUPS.cancelled.includes(code)) {
+    color = THEME.error;
+    icon = 'close-circle-outline';
   }
 
   return (
     <View style={[styles.statusBadge, { backgroundColor: color + '15' }]}>
       <MaterialCommunityIcons name={icon} size={14} color={color} />
       <Text style={[styles.statusText, { color: color }]}>
-        {status.charAt(0).toUpperCase() + status.slice(1)}
+        {translateNow(orderStatusLabel(code))}
       </Text>
     </View>
   );
 };
 
 export default function OrderManagement() {
-  const { currentLanguage } = useLanguage();
+  const { t } = useInstantTranslation(TEXTS);
   const router = useRouter();
   const user = useAuthStore((state) => state.user);
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [loading, setLoading] = useState(false); // Start false - will be true only when actually fetching
+  const [orders, setOrders] = useState<SellerOrder[]>([]);
+  // Start in the loading state: starting false showed "No orders found" for a
+  // moment before the first fetch began.
+  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [filterStatus, setFilterStatus] = useState<FilterStatus>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
-  const [menuVisible, setMenuVisible] = useState(false);
-  const [statusModalVisible, setStatusModalVisible] = useState(false);
   const [snackbarVisible, setSnackbarVisible] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState('');
-  const [translations, setTranslations] = useState({
-    viewDetails: 'View Details',
-    updateStatus: 'Update Status',
-    updateOrderStatus: 'Update Order Status',
-    confirmed: 'Confirmed',
-    shipped: 'Shipped',
-    delivered: 'Delivered',
-    cancelled: 'Cancelled'
-  });
+  // Order currently being accepted/rejected, to block double taps.
+  const [actingOrderId, setActingOrderId] = useState<string | null>(null);
 
-  // Load translations
-  useEffect(() => {
-    const loadTranslations = async () => {
-      try {
-        const results = await Promise.all([
-          translationService.translateText('View Details', currentLanguage),
-          translationService.translateText('Update Status', currentLanguage),
-          translationService.translateText('Update Order Status', currentLanguage),
-          translationService.translateText('Confirmed', currentLanguage),
-          translationService.translateText('Shipped', currentLanguage),
-          translationService.translateText('Delivered', currentLanguage),
-          translationService.translateText('Cancelled', currentLanguage)
-        ]);
-
-        setTranslations({
-          viewDetails: results[0].translatedText,
-          updateStatus: results[1].translatedText,
-          updateOrderStatus: results[2].translatedText,
-          confirmed: results[3].translatedText,
-          shipped: results[4].translatedText,
-          delivered: results[5].translatedText,
-          cancelled: results[6].translatedText
-        });
-      } catch (error) {
-        console.error('Translation loading error:', error);
-      }
-    };
-
-    loadTranslations();
-  }, [currentLanguage]);
+  const showMessage = (message: string) => {
+    setSnackbarMessage(message);
+    setSnackbarVisible(true);
+  };
 
   useEffect(() => {
     // CRITICAL: Don't fetch until we have a valid user ID
@@ -148,12 +214,22 @@ export default function OrderManagement() {
 
           // Handle different types of changes
           switch (payload.eventType) {
-            case 'INSERT':
-              setOrders(current => [payload.new as Order, ...current]);
-              setSnackbarMessage('New order received');
-              setSnackbarVisible(true);
+            case 'INSERT': {
+              const row: any = payload.new;
+              const method = String(row?.payment_method ?? 'cod').toLowerCase().trim();
+              // Unpaid online orders appear once payment_status becomes 'paid' (UPDATE below).
+              if (!['cod', 'cash', 'credit'].includes(method) && row?.payment_status !== 'paid') break;
+              setOrders(current => [row as SellerOrder, ...current]);
+              showMessage(translateNow('New order received'));
               break;
+            }
             case 'UPDATE':
+              // An online order that was just paid becomes visible now.
+              if ((payload.new as any)?.payment_status === 'paid' && (payload.old as any)?.payment_status !== 'paid') {
+                setOrders(current =>
+                  current.some(o => o.id === (payload.new as any).id) ? current : [payload.new as SellerOrder, ...current]
+                );
+              }
               setOrders(current =>
                 current.map(order =>
                   order.id === payload.new.id
@@ -191,7 +267,7 @@ export default function OrderManagement() {
         .order('created_at', { ascending: false }); // Sort by latest first
 
       if (currentStatus !== 'all') {
-        query = query.eq('status', currentStatus);
+        query = query.in('status', STATUS_GROUPS[currentStatus]);
       }
 
       const { data: ordersData, error } = await query;
@@ -201,11 +277,19 @@ export default function OrderManagement() {
       }
 
       console.log('fetchOrders: Fetched', ordersData?.length || 0, 'orders');
+      // Online orders exist before the buyer pays (the row is created before
+      // Razorpay opens). The seller should only see them once paid; abandoned
+      // ones are cancelled or removed by the server's cleanup.
+      const PAY_LATER = ['cod', 'cash', 'credit'];
+      const visibleOrders = (ordersData || []).filter((o: any) => {
+        const method = String(o.payment_method ?? 'cod').toLowerCase().trim();
+        return PAY_LATER.includes(method) || o.payment_status === 'paid';
+      });
 
       // Fetch buyer details for each order separately
-      if (ordersData && ordersData.length > 0) {
+      if (visibleOrders.length > 0) {
         const ordersWithBuyers = await Promise.all(
-          ordersData.map(async (order) => {
+          visibleOrders.map(async (order: any) => {
             try {
               const { data: buyerData, error: buyerError } = await supabase
                 .from('profiles')
@@ -236,7 +320,8 @@ export default function OrderManagement() {
         setOrders([]);
       }
     } catch (error) {
-      console.error('Error fetching orders:', error);
+      console.warn('Error fetching orders:', error);
+      showMessage(userFacingError(error, 'Could not load orders. Pull down to try again.'));
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -248,56 +333,58 @@ export default function OrderManagement() {
     fetchOrders();
   };
 
-  const updateOrderStatus = async (orderId: string, newStatus: Order['status']) => {
+  // Accept or reject. Only changes the order while it is still actionable
+  // (the buyer may have cancelled or edited it after this list loaded).
+  const runSellerAction = async (order: SellerOrder, action: 'accept' | 'reject') => {
+    if (actingOrderId || !user?.id) return;
+    setActingOrderId(order.id);
+    const now = new Date().toISOString();
+    const changes = action === 'accept'
+      ? { status: 'confirmed', updated_at: now }
+      : { status: 'rejected', cancellation_reason: 'Rejected by seller', updated_at: now };
     try {
-      // First verify the order exists
-      const { data: orderData, error: orderError } = await supabase
-        .from('orders')
-        .select('id, status')
-        .eq('id', orderId)
-        .single();
-
-      if (orderError) throw orderError;
-
-      // Then update the status
       const { data, error } = await supabase
         .from('orders')
-        .update({
-          status: newStatus,
-          updated_at: new Date().toISOString()
-        })
-        .eq('id', orderId)
-        .select();
+        .update(changes)
+        .eq('id', order.id)
+        .eq('seller_id', user.id)
+        .in('status', ACTIONABLE_STATUSES)
+        .select('id');
 
       if (error) throw error;
 
-      // Update local state
-      setOrders(currentOrders =>
-        currentOrders.map(order =>
-          order.id === orderId
-            ? { ...order, status: newStatus }
-            : order
-        )
+      if (!data || data.length === 0) {
+        showMessage(translateNow('This order was already cancelled or changed. Refreshing.'));
+        fetchOrders();
+        return;
+      }
+
+      setOrders(current =>
+        current.map(o => (o.id === order.id ? { ...o, ...changes } : o))
       );
-
-      // Show success message
-      setSnackbarMessage(newStatus === 'confirmed' ? 'Order accepted successfully' : 'Order rejected successfully');
-      setSnackbarVisible(true);
-
-      // Refresh orders
+      showMessage(translateNow(action === 'accept' ? 'Order accepted' : 'Order rejected'));
+      notifyBuyer(order, action === 'accept' ? 'confirmed' : 'rejected');
       fetchOrders();
     } catch (error) {
-      console.error('Error updating order status:', error);
-      setSnackbarMessage('Failed to update order status');
-      setSnackbarVisible(true);
+      console.warn('Error updating order status:', error);
+      showMessage(userFacingError(error, 'Could not update the order. Please try again.'));
+    } finally {
+      setActingOrderId(null);
     }
+  };
+
+  const confirmReject = (order: SellerOrder) => {
+    Alert.alert(t.rejectTitle, t.rejectBody, [
+      { text: t.cancel, style: 'cancel' },
+      { text: t.rejectOrder, style: 'destructive', onPress: () => runSellerAction(order, 'reject') },
+    ]);
   };
 
   const handleViewDetails = (orderId: string) => {
     router.push(`/wholesaler/orders/details?id=${orderId}`);
   };
 
-  const renderOrder = ({ item: order }: { item: Order }) => (
+  const renderOrder = ({ item: order }: { item: SellerOrder }) => (
     <Card style={styles.orderCard}>
       <Card.Content style={styles.cardContent}>
         <View style={styles.orderHeader}>
@@ -316,14 +403,12 @@ export default function OrderManagement() {
           </View>
           <View style={styles.buyerDetails}>
             <Text style={styles.shopName} numberOfLines={1}>
-              {typeof order?.buyer?.business_details?.shopName === 'string' ? order.buyer.business_details.shopName : 'Shop name not available'}
+              {typeof order?.buyer?.business_details?.shopName === 'string' && order.buyer.business_details.shopName.trim()
+                ? order.buyer.business_details.shopName
+                : t.shop}
             </Text>
             <Text style={styles.address} numberOfLines={1}>
-              {(typeof order?.delivery_address === 'string' && order.delivery_address.length > 5)
-                ? order.delivery_address
-                : (typeof order?.buyer?.business_details?.address === 'string' && order.buyer.business_details.address.length > 0
-                  ? order.buyer.business_details.address
-                  : 'No address available')}
+              {orderAddress(order) || t.noAddress}
             </Text>
           </View>
         </View>
@@ -332,33 +417,38 @@ export default function OrderManagement() {
 
         <View style={styles.orderDetails}>
           <View style={styles.detailItem}>
-            <Text style={styles.detailLabel}>Items</Text>
+            <Text style={styles.detailLabel}>{t.items}</Text>
             <Text style={styles.detailValue}>{Array.isArray(order?.items) ? order.items.length : 0}</Text>
           </View>
           <View style={styles.detailItem}>
-            <Text style={styles.detailLabel}>Total Amount</Text>
-            <Text style={styles.detailValueHighlight}>₹{typeof order?.total_amount === 'number' ? order.total_amount.toFixed(2) : '0.00'}</Text>
+            <Text style={styles.detailLabel}>{t.totalAmount}</Text>
+            <Text style={styles.detailValueHighlight}>₹{(Number(order?.total_amount) || 0).toFixed(2)}</Text>
           </View>
         </View>
 
         <View style={styles.actionButtons}>
-          {order.status === 'pending' ? (
+          {isActionable(order) ? (
             <>
-              <Button
-                mode="outlined"
-                onPress={() => updateOrderStatus(order.id, 'cancelled')}
-                style={styles.rejectButton}
-                labelStyle={styles.rejectButtonLabel}
-              >
-                Reject
-              </Button>
+              {!isPaidOnline(order) && (
+                <Button
+                  mode="outlined"
+                  onPress={() => confirmReject(order)}
+                  disabled={actingOrderId !== null}
+                  style={styles.rejectButton}
+                  labelStyle={styles.rejectButtonLabel}
+                >
+                  {t.reject}
+                </Button>
+              )}
               <Button
                 mode="contained"
-                onPress={() => updateOrderStatus(order.id, 'confirmed')}
+                onPress={() => runSellerAction(order, 'accept')}
+                loading={actingOrderId === order.id}
+                disabled={actingOrderId !== null}
                 style={styles.acceptButton}
                 labelStyle={styles.acceptButtonLabel}
               >
-                Accept
+                {t.accept}
               </Button>
             </>
           ) : (
@@ -370,7 +460,7 @@ export default function OrderManagement() {
               icon="arrow-right"
               contentStyle={{ flexDirection: 'row-reverse' }}
             >
-              View Details
+              {t.viewDetails}
             </Button>
           )}
         </View>
@@ -424,12 +514,12 @@ export default function OrderManagement() {
               style={{ margin: 0 }}
             />
           </TouchableOpacity>
-          <Text style={styles.headerTitle}>Orders</Text>
+          <Text style={styles.headerTitle}>{t.orders}</Text>
           <View style={{ width: 40 }} />
         </View>
 
         <Searchbar
-          placeholder="Search orders"
+          placeholder={t.searchOrders}
           onChangeText={setSearchQuery}
           value={searchQuery}
           style={styles.searchBar}
@@ -447,11 +537,12 @@ export default function OrderManagement() {
               fetchOrders(newStatus);
             }}
             buttons={[
-              { value: 'all', label: 'All' },
-              { value: 'pending', label: 'Pending' },
-              { value: 'confirmed', label: 'Confirmed' },
-              { value: 'shipped', label: 'Shipped' },
-              { value: 'delivered', label: 'Delivered' },
+              { value: 'all', label: t.all },
+              { value: 'pending', label: t.pending },
+              { value: 'confirmed', label: t.confirmed },
+              { value: 'shipped', label: t.shipped },
+              { value: 'delivered', label: t.delivered },
+              { value: 'cancelled', label: t.cancelled },
             ]}
             style={styles.segmentedButtons}
             density="small"
@@ -467,17 +558,23 @@ export default function OrderManagement() {
       ) : orders.length === 0 ? (
         <View style={styles.centerContent}>
           <MaterialCommunityIcons name="clipboard-text-outline" size={64} color={THEME.textSecondary} style={{ opacity: 0.5 }} />
-          <Text style={styles.emptyTitle}>No orders found</Text>
+          <Text style={styles.emptyTitle}>{t.noOrders}</Text>
           <Text style={styles.emptyText}>
-            New orders will appear here
+            {t.noOrdersHint}
           </Text>
         </View>
       ) : (
         <FlatList
-          data={orders.filter(order =>
-            order.order_number.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            order.delivery_address.toLowerCase().includes(searchQuery.toLowerCase())
-          )}
+          data={orders.filter(order => {
+            const query = searchQuery.trim().toLowerCase();
+            if (!query) return true;
+            const shopName = order.buyer?.business_details?.shopName;
+            return [
+              typeof order.order_number === 'string' ? order.order_number : '',
+              orderAddress(order),
+              typeof shopName === 'string' ? shopName : '',
+            ].some(text => text.toLowerCase().includes(query));
+          })}
           renderItem={renderOrder}
           keyExtractor={item => item.id}
           contentContainerStyle={styles.list}
@@ -492,29 +589,6 @@ export default function OrderManagement() {
       )}
 
       <Portal>
-        <Modal
-          visible={statusModalVisible}
-          onDismiss={() => setStatusModalVisible(false)}
-          contentContainerStyle={styles.modalContent}
-        >
-          <Text variant="titleMedium" style={styles.modalTitle}>
-            {translations.updateOrderStatus}
-          </Text>
-          <View style={styles.statusButtons}>
-            {['confirmed', 'shipped', 'delivered', 'cancelled'].map((status) => (
-              <Button
-                key={status}
-                mode="outlined"
-                onPress={() => updateOrderStatus(selectedOrder?.id || '', status as Order['status'])}
-                style={styles.statusButtonModal}
-                textColor={THEME.primary}
-              >
-                {translations[status as keyof typeof translations]}
-              </Button>
-            ))}
-          </View>
-        </Modal>
-
         <Snackbar
           visible={snackbarVisible}
           onDismiss={() => setSnackbarVisible(false)}
@@ -581,7 +655,7 @@ const styles = StyleSheet.create({
     paddingBottom: 8,
   },
   segmentedButtons: {
-    minWidth: 400, // Force scrollable width
+    minWidth: 560, // Force scrollable width (six tabs)
     backgroundColor: THEME.card,
   },
 
@@ -740,26 +814,5 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: THEME.textSecondary,
     marginTop: 8,
-  },
-
-  // Modal
-  modalContent: {
-    backgroundColor: '#fff',
-    padding: 24,
-    margin: 20,
-    borderRadius: 20,
-  },
-  modalTitle: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: THEME.textPrimary,
-    marginBottom: 20,
-    textAlign: 'center',
-  },
-  statusButtons: {
-    gap: 12,
-  },
-  statusButtonModal: {
-    borderColor: THEME.divider,
   }
 });

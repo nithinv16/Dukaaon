@@ -1,15 +1,19 @@
 import React, { useEffect, useRef } from 'react';
-import { Animated, StyleSheet, View, findNodeHandle, UIManager, Platform } from 'react-native';
-import { Badge, IconButton } from 'react-native-paper';
+import { Animated, StyleSheet, View, Pressable, Text } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useCartStore } from '../../store/cart';
 import { useCartAnimation } from '../../contexts/CartAnimationContext';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { MIN_TOUCH, SF } from '../../constants/shopfront';
+const TEXTS = { cart: 'Cart' };
 
 export default function AnimatedCartIcon() {
   const router = useRouter();
   const { items, loading, loadCart, cleanup } = useCartStore();
   const { cartScale, setCartPosition } = useCartAnimation();
   const containerRef = useRef<View>(null);
+  const { t } = useInstantTranslation(TEXTS);
 
   useEffect(() => {
     loadCart();
@@ -55,13 +59,15 @@ export default function AnimatedCartIcon() {
         },
       ]}
     >
-      <IconButton
-        icon="cart"
-        size={24}
-        iconColor="#FF6B00"
+      <Pressable
         onPress={() => router.push('/(main)/cart')}
         style={styles.icon}
-      />
+        android_ripple={{ color: SF.cream2, borderless: true }}
+        accessibilityRole="button"
+        accessibilityLabel={`${t.cart}${productCount > 0 ? `, ${productCount}` : ''}`}
+      >
+        <MaterialCommunityIcons name="cart-outline" size={26} color={SF.cocoa} />
+      </Pressable>
       {productCount > 0 && !loading && (
         <Animated.View
           style={[
@@ -70,10 +76,11 @@ export default function AnimatedCartIcon() {
               transform: [{ scale: cartScale }],
             },
           ]}
+          pointerEvents="none"
         >
-          <Badge size={18} style={styles.badge}>
-            {productCount > 99 ? '99+' : productCount}
-          </Badge>
+          <View style={styles.badge}>
+            <Text style={styles.badgeText}>{productCount > 99 ? '99+' : productCount}</Text>
+          </View>
         </Animated.View>
       )}
     </Animated.View>
@@ -86,32 +93,33 @@ const styles = StyleSheet.create({
     marginRight: 8,
   },
   icon: {
-    margin: 0,
-    backgroundColor: 'rgba(255, 107, 0, 0.1)',
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
+    backgroundColor: SF.paper,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   badgeContainer: {
     position: 'absolute',
-    top: 2,
-    right: 2,
+    top: -4,
+    right: -4,
   },
   badge: {
-    backgroundColor: '#FF6B00',
-    color: 'white',
-    fontSize: 11,
+    minWidth: 24,
+    height: 24,
+    borderRadius: 12,
+    paddingHorizontal: 5,
+    backgroundColor: SF.cocoa,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: SF.saffron,
+  },
+  badgeText: {
+    color: SF.onCocoa,
+    fontSize: 13,
+    lineHeight: 16,
     fontWeight: '700',
   },
 });
-
-
-
-
-
-
-
-
-
-
-
-
-
-

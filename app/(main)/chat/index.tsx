@@ -1,86 +1,125 @@
 import React from 'react';
-import { View, StyleSheet } from 'react-native';
-import { Text, Card, IconButton } from 'react-native-paper';
+import { View, StyleSheet, Linking, ScrollView, Pressable, Text } from 'react-native';
 import { useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { MIN_TOUCH, SF, SPACE, TYPE } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import { callSupport, whatsappSupport, SUPPORT_EMAIL } from '../../../constants/support';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
 
 interface ConnectOption {
   id: string;
   title: string;
   icon: string;
+  iconColor: string;
   description: string;
   action: () => void;
 }
 
+// UI text (bundled in constants/translations/assist.ts)
+const CONNECT_TEXTS = {
+  connect: 'Connect',
+  whatsappTitle: 'WhatsApp Support',
+  whatsappDescription: 'Send us a message on WhatsApp',
+  callTitle: 'Call Support',
+  callDescription: 'Speak directly with our support team',
+  emailTitle: 'Email Support',
+  emailDescription: 'Write to us and we will reply by email',
+  orderByPhoneTitle: 'Order by phone',
+  orderByPhoneDescription: 'Call, WhatsApp or chat with Dai to place an order',
+  goBack: 'Go back',
+};
+
+// Clears the floating nav and the cart bar above it.
+const BOTTOM_CLEARANCE = 190;
+
 export default function Connect() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const { t } = useInstantTranslation(CONNECT_TEXTS);
+  const canGoBack = router.canGoBack();
 
   const connectOptions: ConnectOption[] = [
     {
-      id: '1',
-      title: 'Chat with Customer Care',
-      icon: 'message-text',
-      description: 'Get instant support through chat',
-      action: () => {/* Handle customer care chat */},
+      id: 'whatsapp',
+      title: t.whatsappTitle,
+      icon: 'whatsapp',
+      iconColor: SF.save,
+      description: t.whatsappDescription,
+      action: () => whatsappSupport(),
     },
     {
-      id: '2',
-      title: 'Call Customer Care',
-      icon: 'phone',
-      description: 'Speak directly with our support team',
-      action: () => {/* Handle customer care call */},
-    },
-    {
-      id: '3',
-      title: 'Chat with Seller',
-      icon: 'message-text-outline',
-      description: 'Connect with sellers through chat',
-      action: () => {/* Handle seller chat */},
-    },
-    {
-      id: '4',
-      title: 'Call Seller',
+      id: 'call',
+      title: t.callTitle,
       icon: 'phone-outline',
-      description: 'Speak directly with sellers',
-      action: () => {/* Handle seller call */},
+      iconColor: SF.awning,
+      description: t.callDescription,
+      action: () => callSupport(),
+    },
+    {
+      id: 'email',
+      title: t.emailTitle,
+      icon: 'email-outline',
+      iconColor: SF.awning,
+      description: t.emailDescription,
+      // If no mail app is set up, fall back to a phone call.
+      action: () => {
+        Linking.openURL(`mailto:${SUPPORT_EMAIL}`).catch(() => callSupport());
+      },
+    },
+    {
+      id: 'phone-order',
+      title: t.orderByPhoneTitle,
+      icon: 'cart-outline',
+      iconColor: SF.awning,
+      description: t.orderByPhoneDescription,
+      action: () => router.push('/(main)/phone-order'),
     },
   ];
 
   return (
     <View style={styles.container}>
-      <View style={styles.header}>
-        <Text variant="titleLarge" style={styles.headerTitle}>Connect</Text>
+      {/* Task header */}
+      <View style={[styles.header, { paddingTop: insets.top + SPACE.xs }]}>
+        {canGoBack ? (
+          <Pressable
+            style={styles.backButton}
+            android_ripple={{ color: SF.cream2, borderless: true }}
+            onPress={() => router.back()}
+            accessibilityRole="button"
+            accessibilityLabel={t.goBack}
+          >
+            <MaterialCommunityIcons name="arrow-left" size={26} color={SF.cocoa} />
+          </Pressable>
+        ) : (
+          <View style={styles.backSpacer} />
+        )}
+        <DisplayText style={styles.headerTitle} accessibilityRole="header">{t.connect}</DisplayText>
       </View>
 
-      <View style={styles.content}>
-        {connectOptions.map((option) => (
-          <Card 
-            key={option.id} 
-            style={styles.card}
+      <ScrollView contentContainerStyle={{ paddingBottom: BOTTOM_CLEARANCE + insets.bottom }}>
+        {connectOptions.map((option, index) => (
+          <Pressable
+            key={option.id}
+            style={[styles.row, index > 0 && styles.rowDivider]}
+            android_ripple={{ color: SF.cream2 }}
             onPress={option.action}
+            accessibilityRole="button"
+            accessibilityLabel={option.title}
+            accessibilityHint={option.description}
           >
-            <Card.Content style={styles.cardContent}>
-              <View style={styles.iconContainer}>
-                <IconButton
-                  icon={option.icon}
-                  size={28}
-                  iconColor="#2196F3"
-                />
-              </View>
-              <View style={styles.textContainer}>
-                <Text variant="titleMedium">{option.title}</Text>
-                <Text variant="bodyMedium" style={styles.description}>
-                  {option.description}
-                </Text>
-              </View>
-              <IconButton
-                icon="chevron-right"
-                size={24}
-                iconColor="#666"
-              />
-            </Card.Content>
-          </Card>
+            <View style={styles.iconWell}>
+              <MaterialCommunityIcons name={option.icon as any} size={28} color={option.iconColor} />
+            </View>
+            <View style={styles.textContainer}>
+              <Text style={styles.title}>{option.title}</Text>
+              <Text style={styles.description}>{option.description}</Text>
+            </View>
+            <MaterialCommunityIcons name="chevron-right" size={26} color={SF.ink2} />
+          </Pressable>
         ))}
-      </View>
+      </ScrollView>
     </View>
   );
 }
@@ -88,47 +127,71 @@ export default function Connect() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#fff',
-    paddingBottom: 60,
+    backgroundColor: SF.paper,
   },
   header: {
-    height: 24,
-    borderBottomWidth: 1,
-    borderBottomColor: '#e0e0e0',
-    backgroundColor: '#fff',
     flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: SPACE.xs,
+    paddingBottom: SPACE.xs,
+    backgroundColor: SF.paper,
+    borderBottomWidth: 1,
+    borderBottomColor: SF.line,
+  },
+  backButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
     alignItems: 'center',
     justifyContent: 'center',
-    marginTop: 0,
-    paddingTop: 0,
+  },
+  backSpacer: {
+    width: SPACE.md,
+    height: MIN_TOUCH,
   },
   headerTitle: {
-    fontSize: 18,
-    fontWeight: '600',
-    textAlign: 'center',
-    lineHeight: 24,
+    flex: 1,
+    fontSize: 21,
+    lineHeight: 27,
+    color: SF.cocoa,
+    marginLeft: SPACE.xs,
   },
-  content: {
-    padding: 16,
-  },
-  card: {
-    marginBottom: 12,
-    elevation: 2,
-  },
-  cardContent: {
+  row: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 12,
+    minHeight: 76,
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.md,
+    backgroundColor: SF.paper,
   },
-  iconContainer: {
-    marginRight: 8,
+  rowDivider: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: SF.line,
+  },
+  iconWell: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: SPACE.md,
   },
   textContainer: {
     flex: 1,
+    marginRight: SPACE.sm,
+  },
+  title: {
+    fontSize: 17,
+    lineHeight: 22,
+    fontWeight: '600',
+    color: SF.cocoa,
   },
   description: {
-    color: '#666',
-    fontSize: 14,
+    ...TYPE.meta,
+    fontSize: 15,
+    lineHeight: 20,
+    color: SF.ink,
     marginTop: 2,
   },
-}); 
+});

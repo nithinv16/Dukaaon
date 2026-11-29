@@ -1,44 +1,54 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, TextInput, FlatList, Alert, Image } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
-import { Avatar, IconButton, Badge, Text as PaperText, Searchbar } from 'react-native-paper';
+import { View, Text, StyleSheet, Pressable, Image } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { ActivityIndicator } from 'react-native-paper';
+import { MIN_TOUCH, RADIUS, SF, SHADOW } from '../../constants/shopfront';
+import { DisplayText } from '../shopfront/DisplayText';
+import { Awning } from '../shopfront/Awning';
+import type { Profile } from '../../types/auth';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
 import { useRouter } from 'expo-router';
 import { useLocationStore } from '../../store/location';
 import { supabase } from '../../services/supabase/supabase';
 import { useAuthStore } from '../../store/auth';
 import { useCartStore } from '../../store/cart';
 import { useWholesalersStore } from '../../store/wholesalers';
-import { useTranslation } from '../../contexts/LanguageContext';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { translationService } from '../../services/translationService';
 // Temporarily disabled to fix blank screen issue
 import EnhancedVoiceSearch from '../common/EnhancedVoiceSearch';
 import OCRScanner from '../common/OCRScanner';
+import { ScaledTextInput } from '../common/ScaledTextInput';
+
+// Module-level so the translation hook gets a stable object.
+const HEADER_TEXTS = {
+  searchPlaceholder: 'Search atta, chawal, oil',
+  search: 'Search',
+  detectingLocation: 'Detecting location...',
+  locationDetected: 'Location detected',
+  loading: 'Loading...',
+  shopName: 'Shop Name',
+  profile: 'Profile',
+  cart: 'Cart',
+  refreshLocation: 'Tap to refresh your location',
+  locationNotFound: 'Location not found. Tap to try again',
+};
 
 interface HeaderProps {
   user: Profile;
   onVoiceSearchResult?: (query: string, detectedLanguage: string, intent?: string, entities?: any) => void;
   onVoiceOrderResult?: (productName: string, quantity?: number, detectedLanguage?: string) => void;
   onOCRSearchResult?: (query: string, language: string, translatedQuery?: string, originalText?: string) => void;
+  /** Status bar height: the saffron ground starts at the very top of the screen. */
+  topInset?: number;
 }
 
-interface SearchResult {
-  type: 'product' | 'seller' | 'manufacturer' | 'category';
-  id: string;
-  name: string;
-  description?: string;
-  path?: string;
-}
-
-interface CategoryMapping {
-  [key: string]: string;
-}
-
-export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSearchResult }: HeaderProps) {
+export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSearchResult, topInset = 0 }: HeaderProps) {
   const router = useRouter();
 
   // Use the centralized location store instead of local state
   const { userLocation, locationAddress, isLocationLoading, getCurrentLocation } = useLocationStore();
+  const distanceFilter = useLocationStore((state) => state.distanceFilter);
   const { currentLanguage } = useLanguage();
 
   // Get loading state from auth store
@@ -46,21 +56,11 @@ export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSea
 
   const [searchQuery, setSearchQuery] = useState('');
   const cartItems = useCartStore(state => state.items);
-  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const setNearbyWholesalers = useWholesalersStore(state => state.setNearbyWholesalers);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [isLoadingBusinessDetails, setIsLoadingBusinessDetails] = useState(false);
 
-  // Translation state
-  const originalTexts = {
-    searchPlaceholder: "Search products, brands, categories...",
-    detectingLocation: "Detecting location...",
-    locationDetected: "Location detected",
-    loading: "Loading...",
-    shopName: "Shop Name",
-  };
-
-  const [translations, setTranslations] = useState(originalTexts);
+  const { t: translations } = useInstantTranslation(HEADER_TEXTS);
   const [translatedLocationAddress, setTranslatedLocationAddress] = useState<string | null>(null);
   const [translatedShopName, setTranslatedShopName] = useState<string | null>(null);
 
@@ -92,50 +92,16 @@ export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSea
     loadBusinessDetails();
   }, [user?.id, user?.business_details?.shopName]);
 
-  // Category keyword mappings
-  const categoryMappings: CategoryMapping = {
-    // Snacks & Beverages
-    'biscuit': 'categories/snacks/biscuits',
-    'biscuits': 'categories/snacks/biscuits',
-    'chips': 'categories/snacks/chips',
-    'namkeen': 'categories/snacks/namkeen',
-    'chocolate': 'categories/snacks/chocolates',
-    'beverages': 'categories/beverages',
-    'soft drink': 'categories/beverages/soft-drinks',
-    'juice': 'categories/beverages/juices',
-
-    // Grocery & Staples
-    'rice': 'categories/grocery/rice',
-    'dal': 'categories/grocery/pulses',
-    'pulses': 'categories/grocery/pulses',
-    'atta': 'categories/grocery/atta',
-    'flour': 'categories/grocery/atta',
-    'oil': 'categories/grocery/oils',
-    'spices': 'categories/grocery/spices',
-    'masala': 'categories/grocery/spices',
-
-    // Personal Care
-    'soap': 'categories/personal-care/soaps',
-    'shampoo': 'categories/personal-care/hair-care',
-    'toothpaste': 'categories/personal-care/oral-care',
-    'cream': 'categories/personal-care/skin-care',
-    'lotion': 'categories/personal-care/skin-care',
-
-    // Household
-    'detergent': 'categories/household/laundry',
-    'cleaner': 'categories/household/cleaners',
-    'freshener': 'categories/household/fresheners',
-  };
-
   // Optimized location request - uses the centralized store
   const requestLocationPermission = async () => {
     try {
       // Use the optimized location store method
-      await getCurrentLocation();
+      const coords = await getCurrentLocation();
 
       // Fetch nearby wholesalers if location is available
-      if (userLocation) {
-        await fetchNearbyWholesalers(userLocation.latitude, userLocation.longitude);
+      const loc = coords || useLocationStore.getState().userLocation;
+      if (loc) {
+        await fetchNearbyWholesalers(loc.latitude, loc.longitude);
       }
     } catch (error) {
       console.error('Error getting location:', error);
@@ -149,7 +115,8 @@ export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSea
         .rpc('find_nearby_wholesalers', {
           user_lat: latitude,
           user_lng: longitude,
-          radius_km: 10
+          // Same distance setting the user chose everywhere else (1-100 km)
+          radius_km: useLocationStore.getState().distanceFilter || distanceFilter
         });
 
       if (error) throw error;
@@ -160,46 +127,14 @@ export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSea
   };
 
   // Initialize location on component mount
+  // Retailers: Home sets the location from the saved shop location (GPS only as a
+  // fallback), so don't race it with a GPS request that would replace the shop.
   useEffect(() => {
+    if (user?.role === 'retailer') return;
     if (!userLocation && !isLocationLoading) {
       requestLocationPermission();
     }
   }, []);
-
-  // Load translations when language changes (non-blocking, cache-first)
-  useEffect(() => {
-    if (currentLanguage === 'en') {
-      setTranslations(originalTexts);
-      return;
-    }
-
-    // Translate all UI texts
-    const translateAllTexts = async () => {
-      const translatedTexts: typeof originalTexts = { ...originalTexts };
-
-      for (const [key, value] of Object.entries(originalTexts)) {
-        // Check cache first
-        const cached = translationService.getCachedTranslationSync(value, currentLanguage);
-        if (cached) {
-          translatedTexts[key as keyof typeof originalTexts] = cached;
-        } else {
-          // Translate in background
-          try {
-            const result = await translationService.translateText(value, currentLanguage);
-            if (result?.translatedText) {
-              translatedTexts[key as keyof typeof originalTexts] = result.translatedText;
-            }
-          } catch (e) {
-            // Keep original on error
-          }
-        }
-      }
-
-      setTranslations(translatedTexts);
-    };
-
-    translateAllTexts();
-  }, [currentLanguage]);
 
   // Translate location address when it changes or language changes
   useEffect(() => {
@@ -233,120 +168,23 @@ export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSea
       });
   }, [locationAddress, currentLanguage]);
 
-  // Translate shop/business name when language changes or user data changes
+  // The shop name is what the owner typed (a proper noun), so it is shown as
+  // typed in every language. Machine translation turned "N Stores" into a
+  // different name the owner would not recognise.
   useEffect(() => {
-    const shopName = user?.business_details?.shopName || user?.displayName;
+    setTranslatedShopName(user?.business_details?.shopName || user?.displayName || null);
+  }, [user?.business_details?.shopName, user?.displayName]);
 
-    if (!shopName) {
-      setTranslatedShopName(null);
-      return;
-    }
-
-    if (currentLanguage === 'en') {
-      setTranslatedShopName(shopName);
-      return;
-    }
-
-    // Check cache first for instant display
-    const cached = translationService.getCachedTranslationSync(shopName, currentLanguage);
-    if (cached) {
-      setTranslatedShopName(cached);
-    } else {
-      setTranslatedShopName(shopName); // Show original while translating
-    }
-
-    // Translate in background
-    translationService.translateText(shopName, currentLanguage)
-      .then(result => {
-        if (result?.translatedText) {
-          setTranslatedShopName(result.translatedText);
-        }
-      })
-      .catch(() => {
-        // Keep original on error
-      });
-  }, [user?.business_details?.shopName, user?.displayName, currentLanguage]);
-
-  const handleSearch = async () => {
-    if (!searchQuery.trim()) return;
-
-    try {
-      const searchTerms = searchQuery.toLowerCase().split(' ');
-      let results: SearchResult[] = [];
-
-      // Check category mappings
-      for (const term of searchTerms) {
-        const categoryPath = categoryMappings[term];
-        if (categoryPath) {
-          results.push({
-            type: 'category',
-            id: categoryPath,
-            name: term.charAt(0).toUpperCase() + term.slice(1),
-            description: `Browse ${term} products`,
-            path: categoryPath
-          });
-        }
-      }
-
-      // Search in profiles
-      const { data: profileResults, error: profileError } = await supabase
-        .from('profiles')
-        .select('id, business_details, role')
-        .or(searchTerms.map(term => `business_details->>shopName.ilike.%${term}%`).join(','))
-        .in('role', ['seller', 'manufacturer']);
-
-      if (profileError) throw profileError;
-
-      // Search in products
-      const { data: productResults, error: productError } = await supabase
-        .from('products')
-        .select('id, name, category, description')
-        .or(searchTerms.map(term =>
-          `name.ilike.%${term}%,category.ilike.%${term}%,description.ilike.%${term}%`
-        ).join(','));
-
-      if (productError) throw productError;
-
-      // Add profile results
-      results = [
-        ...results,
-        ...profileResults
-          .filter(profile => profile.business_details && profile.business_details.shopName)
-          .map(profile => ({
-            type: profile.role as 'seller' | 'manufacturer',
-            id: profile.id,
-            name: profile.business_details.shopName,
-            description: `${profile.role.charAt(0).toUpperCase() + profile.role.slice(1)}`
-          }))
-      ];
-
-      // Add product results
-      results = [
-        ...results,
-        ...productResults.map(product => ({
-          type: 'product',
-          id: product.id,
-          name: product.name,
-          description: product.description || product.category
-        }))
-      ];
-
-      if (results.length > 0) {
-        // Route to search results page with all matches
-        const searchParams = new URLSearchParams({
-          query: searchQuery,
-          results: JSON.stringify(results)
-        });
-        router.push(`/(main)/screens/search?${searchParams.toString()}`);
-      } else {
-        const basicSearchParams = new URLSearchParams({ query: searchQuery });
-        router.push(`/(main)/screens/search?${basicSearchParams.toString()}`);
-      }
-    } catch (error) {
-      console.error('Search error:', error);
-      const errorSearchParams = new URLSearchParams({ query: searchQuery });
-      router.push(`/(main)/screens/search?${errorSearchParams.toString()}`);
-    }
+  // Go straight to the search screen with only the query; the search screen does
+  // the (bounded, synonym-aware) searching and shows its own loading state.
+  const handleSearch = () => {
+    const query = searchQuery.trim();
+    if (!query) return;
+    const searchParams = new URLSearchParams({ query });
+    router.push(`/(main)/screens/search?${searchParams.toString()}`);
+    // The search screen carries the query from here on; clear Home's box so it
+    // isn't still showing the old word when the user comes back.
+    setSearchQuery('');
   };
 
   const handleCartPress = () => {
@@ -453,237 +291,304 @@ export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSea
     }
   };
 
-  return (
-    <>
-      <View style={styles.container}>
-        <View style={styles.topRow}>
-          <View style={styles.profile}>
-            <Avatar.Image
-              size={40}
-              source={avatarUrl ? { uri: avatarUrl } : require('../../assets/images/avatar.png')}
-              onPress={() => {
-                console.log('Avatar pressed, current avatarUrl:', avatarUrl);
-                fetchUserAvatar(); // Refresh avatar on press
-                router.push('/(main)/profile');
-              }}
-              style={styles.avatar}
-            />
-            <View style={styles.userInfo}>
-              <PaperText
-                variant="titleMedium"
-                style={(!user || (!user.business_details?.shopName && (authLoading || isLoadingBusinessDetails))) ? [styles.name, styles.loadingText] : styles.name}
-              >
-                {!user
-                  ? translations.loading
-                  : (authLoading || isLoadingBusinessDetails)
-                    ? translations.loading
-                    : translatedShopName || translations.shopName
-                }
-              </PaperText>
-              <View style={styles.locationContainer}>
-                <IconButton
-                  icon="map-marker"
-                  size={16}
-                  onPress={requestLocationPermission}
-                  loading={isLocationLoading}
-                  style={styles.locationIcon}
-                />
-                <PaperText variant="bodySmall" style={styles.address}>
-                  {translatedLocationAddress || translations.detectingLocation}
-                </PaperText>
-              </View>
-            </View>
-          </View>
-          <View style={styles.cartContainer}>
-            <IconButton
-              icon="cart"
-              size={24}
-              onPress={handleCartPress}
-            />
-            {cartItems.length > 0 && (
-              <Badge size={20} style={styles.badge}>
-                {cartItems.length}
-              </Badge>
-            )}
-          </View>
-        </View>
+  const shopTitle = !user
+    ? translations.loading
+    : (authLoading || isLoadingBusinessDetails) && !user.business_details?.shopName
+      ? translations.loading
+      : translatedShopName || translations.shopName;
 
-        <View style={styles.searchContainer}>
-          <Searchbar
-            placeholder={translations.searchPlaceholder}
-            value={searchQuery}
-            onChangeText={setSearchQuery}
-            onSubmitEditing={handleSearch}
-            style={styles.searchBar}
-            inputStyle={styles.searchInput}
-            contentStyle={styles.searchContent}
-            placeholderTextColor="#666"
-            numberOfLines={1}
-            ellipsizeMode="tail"
-          />
-          <View style={styles.searchButtonsContainer}>
-            <View style={styles.voiceSearchButton}>
-              <EnhancedVoiceSearch
-                onSearchResult={onVoiceSearchResult || (() => { })}
-                onOrderResult={onVoiceOrderResult}
-                placeholder="Voice"
-                compact={true}
-              />
+  const locationFailed = useLocationStore((state) => state.locationFailed);
+  const address =
+    translatedLocationAddress ||
+    (isLocationLoading
+      ? translations.detectingLocation
+      : userLocation
+        ? translations.locationDetected
+        : locationFailed
+          ? translations.locationNotFound
+          : translations.detectingLocation);
+  const cartCount = cartItems.length;
+  const hasQuery = searchQuery.trim().length > 0;
+
+  // Shopfront header (DESIGN.md): saffron from the top of the screen, cocoa text
+  // only, ending in the awning that hangs over the content. It never hides.
+  return (
+    <View style={[styles.container, { paddingTop: topInset + 6 }]}>
+      <View style={styles.topRow}>
+        <Image
+          source={require('../../assets/images/logo.png')}
+          style={styles.logo}
+          resizeMode="contain"
+          accessibilityRole="image"
+          accessibilityLabel="dukaaOn"
+        />
+
+        <Pressable
+          style={styles.roundButton}
+          android_ripple={{ color: SF.cream2 }}
+          onPress={() => {
+            fetchUserAvatar();
+            router.push('/(main)/profile');
+          }}
+          accessibilityRole="button"
+          accessibilityLabel={translations.profile}
+        >
+          {avatarUrl ? (
+            <Image source={{ uri: avatarUrl }} style={styles.avatar} onError={() => setAvatarUrl(null)} />
+          ) : (
+            <MaterialCommunityIcons name="account-outline" size={26} color={SF.cocoa} />
+          )}
+        </Pressable>
+
+        <View style={styles.cartWrap}>
+          <Pressable
+            style={styles.roundButton}
+            android_ripple={{ color: SF.cream2 }}
+            onPress={handleCartPress}
+            accessibilityRole="button"
+            accessibilityLabel={`${translations.cart}${cartCount > 0 ? `, ${cartCount}` : ''}`}
+          >
+            <MaterialCommunityIcons name="cart-outline" size={26} color={SF.cocoa} />
+          </Pressable>
+          {cartCount > 0 && (
+            <View style={styles.badge} pointerEvents="none">
+              <Text style={styles.badgeText} numberOfLines={1}>{cartCount > 99 ? '99+' : cartCount}</Text>
             </View>
-            <View style={styles.ocrScanButton}>
-              <OCRScanner
-                onSearchResult={onOCRSearchResult || (() => { })}
-                buttonText="Scan"
-                showModal={true}
-                compact={true}
-                enableTranslation={true}
-                autoTranslate={true}
-              />
-            </View>
-          </View>
+          )}
         </View>
       </View>
-    </>
+
+      {/* Shop name and address in one row; tapping it refreshes the location. */}
+      <Pressable
+        style={styles.shopRow}
+        android_ripple={{ color: 'rgba(46,33,29,0.08)' }}
+        onPress={requestLocationPermission}
+        disabled={isLocationLoading}
+        accessibilityRole="button"
+        accessibilityLabel={`${shopTitle}, ${address}`}
+        accessibilityHint={translations.refreshLocation}
+        accessibilityState={{ busy: isLocationLoading, disabled: isLocationLoading }}
+      >
+        {isLocationLoading ? (
+          <ActivityIndicator size={18} color={SF.cocoa} style={styles.pin} />
+        ) : (
+          <MaterialCommunityIcons name="map-marker-outline" size={22} color={SF.cocoa} style={styles.pin} />
+        )}
+        <View style={styles.shopText}>
+          <DisplayText
+            style={[styles.shopName, shopTitle === translations.loading && styles.shopNameLoading]}
+            numberOfLines={1}
+          >
+            {shopTitle}
+          </DisplayText>
+          <Text style={styles.address} numberOfLines={2}>
+            {address}
+          </Text>
+        </View>
+      </Pressable>
+
+      <View style={styles.search}>
+        <MaterialCommunityIcons name="magnify" size={24} color={SF.ink2} style={styles.searchIcon} />
+        <ScaledTextInput
+          placeholder={translations.searchPlaceholder}
+          value={searchQuery}
+          onChangeText={setSearchQuery}
+          onSubmitEditing={handleSearch}
+          returnKeyType="search"
+          style={styles.searchInput}
+          placeholderTextColor={SF.ink2}
+          accessibilityLabel={translations.searchPlaceholder}
+        />
+        {hasQuery ? (
+          // Once something is typed, the visible submit takes the wells' place.
+          <Pressable
+            style={styles.submit}
+            android_ripple={{ color: 'rgba(255,255,255,0.25)' }}
+            onPress={handleSearch}
+            accessibilityRole="button"
+            accessibilityLabel={translations.search}
+          >
+            <DisplayText style={styles.submitText} numberOfLines={1}>
+              {translations.search}
+            </DisplayText>
+          </Pressable>
+        ) : (
+          <>
+            <EnhancedVoiceSearch
+              onSearchResult={onVoiceSearchResult || (() => { })}
+              onOrderResult={onVoiceOrderResult}
+              placeholder="Voice"
+              compact={true}
+              iconColor={SF.awning}
+              hitSlop={4}
+              style={styles.well}
+            />
+            <OCRScanner
+              onSearchResult={onOCRSearchResult || (() => { })}
+              buttonText="Scan"
+              showModal={true}
+              compact={true}
+              enableTranslation={true}
+              autoTranslate={true}
+              iconColor={SF.awning}
+              hitSlop={4}
+              style={[styles.well, styles.wellGap]}
+            />
+          </>
+        )}
+      </View>
+
+      {/* The signature: the awning drops in once per app start. */}
+      <View style={styles.awning} pointerEvents="none">
+        <Awning unroll />
+      </View>
+    </View>
   );
 }
 
+// 44dp wells inside the 54dp field; hitSlop brings each to the 48dp touch minimum.
+const WELL = 44;
+
 const styles = StyleSheet.create({
   container: {
-    paddingTop: 12,
+    backgroundColor: SF.saffron,
     paddingHorizontal: 16,
-    paddingBottom: 8,
-    backgroundColor: 'transparent',
+    paddingBottom: 14,
   },
   topRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 16,
+    gap: 10,
   },
-  profile: {
-    flexDirection: 'row',
+  logo: {
+    // The logo's own saffron ground blends into the header.
+    height: 58,
+    width: Math.round((58 * 402) / 226),
+    marginVertical: -6,
+    marginLeft: -14,
+    marginRight: 'auto',
+  },
+  roundButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
+    backgroundColor: SF.paper,
     alignItems: 'center',
-    flex: 1,
+    justifyContent: 'center',
+    overflow: 'hidden',
   },
-  userInfo: {
-    flex: 1,
-    marginLeft: 12,
+  avatar: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
   },
-  name: {
-    fontWeight: '700',
-    fontSize: 18,
-    color: '#1A1A1A',
-    letterSpacing: -0.5,
-  },
-  locationContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 2,
-    backgroundColor: 'rgba(255,255,255,0.5)',
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 12,
-    alignSelf: 'flex-start',
-  },
-  locationIcon: {
-    margin: 0,
-    padding: 0,
-    width: 16,
-    height: 16,
-  },
-  address: {
-    flex: 1,
-    fontSize: 12,
-    opacity: 0.8,
-    color: '#333',
-    marginLeft: 4,
-  },
-  cartContainer: {
+  cartWrap: {
     position: 'relative',
-    marginLeft: 8,
   },
   badge: {
     position: 'absolute',
     top: -4,
     right: -4,
-    backgroundColor: '#FF7D00',
-    fontWeight: 'bold',
+    minWidth: 24,
+    minHeight: 24, // grows with the text-size setting instead of clipping the count
+    borderRadius: 12,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    backgroundColor: SF.cocoa,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: SF.saffron,
   },
-  searchContainer: {
+  badgeText: {
+    color: SF.onCocoa,
+    fontSize: 13,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  shopRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+    minHeight: MIN_TOUCH,
+    marginTop: 4,
+    borderRadius: RADIUS.md,
   },
-  searchBar: {
+  pin: {
+    marginRight: 6,
+  },
+  shopText: {
     flex: 1,
-    elevation: 4, // Soft shadow
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 8,
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.8)',
-    height: 50,
-    backgroundColor: '#fff',
-    borderRadius: 16,
+  },
+  shopName: {
+    fontSize: 19,
+    lineHeight: 23,
+    color: SF.cocoa,
+  },
+  shopNameLoading: {
+    color: SF.ink,
+  },
+  address: {
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: '500',
+    color: SF.cocoa,
+  },
+  search: {
+    marginTop: 10,
+    minHeight: 54,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.paper,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingLeft: 14,
+    paddingRight: 3,
+    ...SHADOW.raised,
+    shadowOffset: { width: 0, height: 6 },
+    shadowRadius: 16,
+    shadowOpacity: 0.2,
+    elevation: 6,
+  },
+  searchIcon: {
+    marginRight: 8,
   },
   searchInput: {
-    fontSize: 15,
+    flex: 1,
+    minHeight: 48,
+    fontSize: 16,
+    paddingVertical: 8,
     paddingHorizontal: 0,
-    paddingVertical: 0,
-    textAlign: 'left',
-    textAlignVertical: 'center',
-    lineHeight: 20,
-    height: 50,
-    minHeight: 50, // Fix for some android versions
-    color: '#333',
+    color: SF.cocoa,
   },
-  searchContent: {
-    justifyContent: 'center',
+  well: {
+    width: WELL,
+    height: WELL,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.cream,
+    borderWidth: 0,
+    elevation: 0,
+    shadowOpacity: 0,
+  },
+  wellGap: {
+    marginLeft: 4,
+  },
+  submit: {
+    minHeight: WELL,
+    paddingHorizontal: 16,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.awning,
     alignItems: 'center',
-    height: 50,
-  },
-  searchButtonsContainer: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  voiceSearchButton: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
+    justifyContent: 'center',
     overflow: 'hidden',
-    backgroundColor: '#fff',
-    elevation: 3,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 4,
-    justifyContent: 'center',
-    alignItems: 'center',
   },
-  ocrScanButton: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    overflow: 'hidden',
-    backgroundColor: '#fff',
-    elevation: 3,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 4,
-    justifyContent: 'center',
-    alignItems: 'center',
+  submitText: {
+    fontSize: 16,
+    lineHeight: 21,
+    color: SF.paper,
   },
-  avatar: {
-    backgroundColor: '#fff',
-    elevation: 2,
-    borderWidth: 2,
-    borderColor: '#fff',
-  },
-  loadingText: {
-    opacity: 0.6,
-    fontStyle: 'italic',
+  awning: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: -13,
   },
 });
-

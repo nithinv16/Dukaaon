@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, ScrollView } from 'react-native';
+import { View, StyleSheet, ScrollView, ActivityIndicator } from 'react-native';
 import { Text, Card, IconButton, Button, Divider, List } from 'react-native-paper';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { supabase } from '../../../../services/supabase/supabase';
 import { useAuthStore } from '../../../../store/auth';
 import { useLanguage } from '../../../../contexts/LanguageContext';
 import { translationService } from '../../../../services/translationService';
+import { userFacingError, translateNow } from '../../../../utils/userFacingError';
 
 interface CustomerDetails {
   id: string;
@@ -30,7 +31,8 @@ export default function CustomerDetails() {
   const user = useAuthStore((state) => state.user);
   const { currentLanguage } = useLanguage();
   const [customer, setCustomer] = useState<CustomerDetails | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true); // Start true so nothing flashes before the first load.
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [translations, setTranslations] = useState({
     customerDetails: 'Customer Details',
     businessInformation: 'Business Information',
@@ -108,55 +110,117 @@ export default function CustomerDetails() {
   }, [currentLanguage]);
 
   const fetchCustomerDetails = async () => {
+    if (!user?.id || !id) return;
+    setLoading(true);
+    setLoadError(null);
     try {
-      // Fetch customer profile
+      // `id` is the buyer's profile id (orders.user_id). A customer the seller
+      // added by hand has no profile, so fall back to that `customers` row.
       const { data: profile, error: profileError } = await supabase
         .from('profiles')
-        .select('*')
+        .select('id, phone_number, business_details, location_address, created_at')
         .eq('id', id)
-        .single();
-
+        .maybeSingle();
       if (profileError) throw profileError;
 
-      // Fetch customer stats
-      const { data: stats, error: statsError } = await supabase
-        .from('orders')
-        .select(`
-          count(*),
-          sum(total_amount),
-          avg(total_amount),
-          max(created_at)
-        `)
-        .eq('seller_id', user?.id)
-        .eq('retailer_id', id)
-        .single();
+      let manualRow: any = null;
+      if (!profile) {
+        const { data: row, error: rowError } = await supabase
+          .from('customers')
+          .select('*')
+          .eq('id', id)
+          .eq('seller_id', user.id)
+          .maybeSingle();
+        if (rowError) throw rowError;
+        manualRow = row;
+      }
 
-      if (statsError) throw statsError;
+      let linkedProfile: any = profile;
+      if (!linkedProfile && manualRow?.retailer_profile_id) {
+        const { data: linked, error: linkedError } = await supabase
+          .from('profiles')
+          .select('id, phone_number, business_details, location_address, created_at')
+          .eq('id', manualRow.retailer_profile_id)
+          .maybeSingle();
+        if (linkedError) throw linkedError;
+        linkedProfile = linked;
+      }
+
+      if (!linkedProfile && !manualRow) {
+        setCustomer(null);
+        setLoadError(userFacingError(null, 'Could not load customer details. Please try again.'));
+        return;
+      }
+
+      // This seller's orders from this buyer. The buyer is orders.user_id.
+      let orders: { total_amount: number | null; status: string | null; created_at: string }[] = [];
+      if (linkedProfile?.id) {
+        const { data: orderRows, error: ordersError } = await supabase
+          .from('orders')
+          .select('total_amount, status, created_at')
+          .eq('seller_id', user.id)
+          .eq('user_id', linkedProfile.id)
+          .order('created_at', { ascending: false });
+        if (ordersError) throw ordersError;
+        orders = orderRows || [];
+      }
+      // Cancelled / rejected orders count as orders but not as money spent.
+      const paidFor = orders.filter(o => !['cancelled', 'rejected'].includes(String(o.status || '').toLowerCase()));
+      const totalSpent = paidFor.reduce((sum, o) => sum + (Number(o.total_amount) || 0), 0);
+
+      const details = linkedProfile?.business_details || {};
+      const formatAddress = (address: any) =>
+        address && typeof address === 'object'
+          ? Object.values(address).filter(Boolean).join(', ')
+          : address || '';
 
       setCustomer({
-        id: profile.id,
-        business_name: profile.business_details.business_name,
-        owner_name: profile.business_details.owner_name,
-        phone_number: profile.phone_number,
-        email: profile.email,
-        address: profile.business_details.address,
-        gst_number: profile.business_details.gst_number,
-        registration_date: profile.created_at,
+        id: linkedProfile?.id || manualRow.id,
+        business_name: details.shopName || manualRow?.business_name || '',
+        owner_name: details.ownerName || manualRow?.owner_name || '',
+        phone_number: linkedProfile?.phone_number || manualRow?.phone_number || '',
+        email: manualRow?.email || undefined,
+        address: formatAddress(details.address) || linkedProfile?.location_address || formatAddress(manualRow?.address),
+        gst_number: details.gstNumber || manualRow?.gst_number || undefined,
+        registration_date: linkedProfile?.created_at || manualRow?.created_at,
         stats: {
-          total_orders: parseInt(stats.count),
-          total_spent: parseFloat(stats.sum),
-          average_order_value: parseFloat(stats.avg),
-          last_order_date: stats.max,
+          total_orders: orders.length,
+          total_spent: totalSpent,
+          average_order_value: paidFor.length > 0 ? Math.round(totalSpent / paidFor.length) : 0,
+          last_order_date: orders[0]?.created_at || '',
         },
       });
     } catch (error) {
-      console.error('Error fetching customer details:', error);
+      console.warn('Error fetching customer details:', error);
+      setLoadError(userFacingError(error, 'Could not load customer details. Please try again.'));
     } finally {
       setLoading(false);
     }
   };
 
-  if (!customer) return null;
+  if (!customer) {
+    return (
+      <View style={styles.container}>
+        <View style={styles.header}>
+          <IconButton icon="arrow-left" onPress={() => router.back()} accessibilityLabel="Back" />
+          <Text variant="titleLarge">{translations.customerDetails}</Text>
+          <View style={styles.headerRight} />
+        </View>
+        <View style={styles.centerState}>
+          {loading ? (
+            <ActivityIndicator size="large" />
+          ) : (
+            <>
+              <Text variant="bodyLarge" style={styles.centerText}>{loadError}</Text>
+              <Button mode="outlined" onPress={fetchCustomerDetails} style={styles.retryButton}>
+                {translateNow('Try again')}
+              </Button>
+            </>
+          )}
+        </View>
+      </View>
+    );
+  }
 
   return (
     <View style={styles.container}>
@@ -367,5 +431,18 @@ const styles = StyleSheet.create({
   },
   actionButton: {
     flex: 1,
+  },
+  centerState: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+  },
+  centerText: {
+    textAlign: 'center',
+    color: '#555',
+  },
+  retryButton: {
+    marginTop: 16,
   },
 });

@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import EnhancedOCRService, { ProductSearchResult, ProductMatch } from '../../services/azureAI/enhancedOCRService';
+import { SF } from '../../constants/shopfront';
 
 interface ProductImageSearchProps {
   onProductSelect: (product: ProductMatch) => void;
@@ -96,7 +97,7 @@ const ProductImageSearch: React.FC<ProductImageSearchProps> = ({
   const renderScanStep = () => (
     <View style={styles.stepContainer}>
       <View style={styles.iconContainer}>
-        <Ionicons name="search" size={80} color="#007AFF" />
+        <Ionicons name="search" size={80} color={SF.awning} />
       </View>
       
       <Text style={styles.title}>Search with Image</Text>
@@ -106,15 +107,15 @@ const ProductImageSearch: React.FC<ProductImageSearchProps> = ({
       
       <View style={styles.featuresContainer}>
         <View style={styles.feature}>
-          <Ionicons name="camera" size={24} color="#007AFF" />
+          <Ionicons name="camera" size={24} color={SF.awning} />
           <Text style={styles.featureText}>Capture product images</Text>
         </View>
         <View style={styles.feature}>
-          <Ionicons name="language" size={24} color="#007AFF" />
+          <Ionicons name="language" size={24} color={SF.awning} />
           <Text style={styles.featureText}>Multi-language support</Text>
         </View>
         <View style={styles.feature}>
-          <Ionicons name="flash" size={24} color="#007AFF" />
+          <Ionicons name="flash" size={24} color={SF.awning} />
           <Text style={styles.featureText}>Instant results</Text>
         </View>
       </View>
@@ -143,7 +144,7 @@ const ProductImageSearch: React.FC<ProductImageSearchProps> = ({
       <View style={styles.stepContainer}>
         <View style={styles.header}>
           <TouchableOpacity onPress={() => setCurrentStep('scan')} style={styles.backButton}>
-            <Ionicons name="arrow-back" size={24} color="#007AFF" />
+            <Ionicons name="arrow-back" size={24} color={SF.awning} />
           </TouchableOpacity>
           <Text style={styles.headerTitle}>Search Results</Text>
         </View>
@@ -162,7 +163,7 @@ const ProductImageSearch: React.FC<ProductImageSearchProps> = ({
               multiline
             />
             <TouchableOpacity style={styles.manualSearchButton} onPress={handleManualSearch}>
-              <Ionicons name="search" size={20} color="#007AFF" />
+              <Ionicons name="search" size={20} color={SF.awning} />
             </TouchableOpacity>
           </View>
           
@@ -199,7 +200,7 @@ const ProductImageSearch: React.FC<ProductImageSearchProps> = ({
               </View>
               
               <View style={styles.resultActions}>
-                <Ionicons name="chevron-forward" size={20} color="#999" />
+                <Ionicons name="chevron-forward" size={20} color={SF.ink2} />
               </View>
             </TouchableOpacity>
           )}
@@ -229,7 +230,7 @@ const ProductImageSearch: React.FC<ProductImageSearchProps> = ({
       <View style={styles.container}>
         <View style={styles.modalHeader}>
           <TouchableOpacity onPress={handleClose} style={styles.closeButton}>
-            <Ionicons name="close" size={24} color="#666" />
+            <Ionicons name="close" size={24} color={SF.ink2} />
           </TouchableOpacity>
           <Text style={styles.modalTitle}>Product Image Search</Text>
         </View>
@@ -246,7 +247,7 @@ const ProductImageSearch: React.FC<ProductImageSearchProps> = ({
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#f8f9fa'
+    backgroundColor: SF.wash
   },
   modalHeader: {
     flexDirection: 'row',
@@ -255,7 +256,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingVertical: 15,
     borderBottomWidth: 1,
-    borderBottomColor: '#e1e5e9',
+    borderBottomColor: SF.line,
     backgroundColor: 'white'
   },
   closeButton: {
@@ -266,7 +267,7 @@ const styles = StyleSheet.create({
   modalTitle: {
     fontSize: 18,
     fontWeight: '600',
-    color: '#1a1a1a'
+    color: SF.cocoa
   },
   content: {
     flex: 1
@@ -283,13 +284,13 @@ const styles = StyleSheet.create({
     fontSize: 24,
     fontWeight: 'bold',
     textAlign: 'center',
-    color: '#1a1a1a',
+    color: SF.cocoa,
     marginBottom: 10
   },
   subtitle: {
     fontSize: 16,
     textAlign: 'center',
-    color: '#666',
+    color: SF.ink2,
     lineHeight: 24,
     marginBottom: 30
   },
@@ -306,12 +307,12 @@ const styles = StyleSheet.create({
   },
   featureText: {
     fontSize: 16,
-    color: '#1a1a1a',
+    color: SF.cocoa,
     marginLeft: 15,
     fontWeight: '500'
   },
   searchButton: {
-    backgroundColor: '#007AFF',
+    backgroundColor: SF.awning,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -321,7 +322,7 @@ const styles = StyleSheet.create({
     marginTop: 20
   },
   disabledButton: {
-    backgroundColor: '#999'
+    backgroundColor: SF.ink2
   },
   searchButtonText: {
     color: 'white',
@@ -341,7 +342,7 @@ const styles = StyleSheet.create({
   headerTitle: {
     fontSize: 20,
     fontWeight: 'bold',
-    color: '#1a1a1a'
+    color: SF.cocoa
   },
   searchInfoContainer: {
     backgroundColor: 'white',
@@ -352,13 +353,13 @@ const styles = StyleSheet.create({
   searchInfoLabel: {
     fontSize: 12,
     fontWeight: '600',
-    color: '#007AFF',
+    color: SF.awning,
     marginBottom: 5,
     marginTop: 10
   },
   extractedText: {
     fontSize: 14,
-    color: '#666',
+    color: SF.ink2,
     marginBottom: 10,
     lineHeight: 20
   },
@@ -370,9 +371,9 @@ const styles = StyleSheet.create({
   queryInput: {
     flex: 1,
     fontSize: 14,
-    color: '#1a1a1a',
+    color: SF.cocoa,
     borderWidth: 1,
-    borderColor: '#e1e5e9',
+    borderColor: SF.line,
     borderRadius: 8,
     padding: 10,
     marginRight: 10,
@@ -380,13 +381,13 @@ const styles = StyleSheet.create({
   },
   manualSearchButton: {
     padding: 10,
-    backgroundColor: '#f0f0f0',
+    backgroundColor: SF.wash,
     borderRadius: 8
   },
   resultsCount: {
     fontSize: 14,
     fontWeight: '600',
-    color: '#1a1a1a'
+    color: SF.cocoa
   },
   resultsList: {
     flex: 1
@@ -403,7 +404,7 @@ const styles = StyleSheet.create({
     width: 30,
     height: 30,
     borderRadius: 15,
-    backgroundColor: '#007AFF',
+    backgroundColor: SF.awning,
     alignItems: 'center',
     justifyContent: 'center',
     marginRight: 15
@@ -419,34 +420,34 @@ const styles = StyleSheet.create({
   resultName: {
     fontSize: 16,
     fontWeight: '600',
-    color: '#1a1a1a',
+    color: SF.cocoa,
     marginBottom: 4
   },
   resultDetails: {
     fontSize: 14,
-    color: '#666',
+    color: SF.ink2,
     marginBottom: 4
   },
   resultWholesaler: {
     fontSize: 12,
-    color: '#007AFF',
+    color: SF.awning,
     marginBottom: 8
   },
   confidenceContainer: {
     position: 'relative',
     height: 4,
-    backgroundColor: '#f0f0f0',
+    backgroundColor: SF.wash,
     borderRadius: 2,
     marginBottom: 4
   },
   confidenceBar: {
     height: '100%',
-    backgroundColor: '#007AFF',
+    backgroundColor: SF.awning,
     borderRadius: 2
   },
   confidenceText: {
     fontSize: 10,
-    color: '#999',
+    color: SF.ink2,
     position: 'absolute',
     right: 0,
     top: 6
@@ -458,13 +459,13 @@ const styles = StyleSheet.create({
     paddingTop: 20
   },
   viewAllButton: {
-    backgroundColor: '#f0f0f0',
+    backgroundColor: SF.wash,
     paddingVertical: 16,
     borderRadius: 12,
     alignItems: 'center'
   },
   viewAllButtonText: {
-    color: '#007AFF',
+    color: SF.awning,
     fontSize: 16,
     fontWeight: '600'
   }

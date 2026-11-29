@@ -20,6 +20,7 @@ import {
   ImageStyle,
   StyleProp,
 } from 'react-native';
+import { SF } from '../../constants/shopfront';
 
 interface ProgressiveImageProps extends Omit<ImageProps, 'source'> {
   /** Full resolution image source */
@@ -36,22 +37,33 @@ interface ProgressiveImageProps extends Omit<ImageProps, 'source'> {
   onLoadEnd?: () => void;
   /** Callback when image fails to load */
   onError?: () => void;
+  /** Bundled image shown if the remote image fails or there is no URL */
+  fallbackSource?: ImageSourcePropType;
 }
+
+const DEFAULT_FALLBACK = require('../../assets/images/products/default.jpg');
 
 const ProgressiveImage: React.FC<ProgressiveImageProps> = ({
   source,
   thumbnailSource,
-  placeholderColor = '#E0E0E0',
+  placeholderColor = SF.wash,
   fadeDuration = 300,
   style,
   onLoadEnd,
   onError,
+  fallbackSource = DEFAULT_FALLBACK,
   ...imageProps
 }) => {
   const [isLoading, setIsLoading] = useState(true);
   const [hasError, setHasError] = useState(false);
   const thumbnailOpacity = useRef(new Animated.Value(1)).current;
   const fullImageOpacity = useRef(new Animated.Value(0)).current;
+  const sourceKey = typeof source === 'object' && source && 'uri' in source ? source.uri : String(source);
+
+  // A new image URL gets a fresh attempt (recycled list cells reuse this component).
+  useEffect(() => {
+    setHasError(false);
+  }, [sourceKey]);
 
   // Handle full image load complete
   const handleLoadEnd = useCallback(() => {
@@ -87,27 +99,23 @@ const ProgressiveImage: React.FC<ProgressiveImageProps> = ({
       return thumbnailSource;
     }
 
-    // If source is a URI, try to generate a low-quality version
-    if (typeof source === 'object' && 'uri' in source && source.uri) {
+    // Only build a thumbnail URL when the URL is already a Supabase image
+    // *transformation* URL (/storage/v1/render/image/...). Plain object URLs
+    // (/storage/v1/object/public/...) ignore ?width=&quality=, so the old code
+    // downloaded the full image twice on slow networks.
+    if (typeof source === 'object' && source && 'uri' in source && source.uri) {
       const uri = source.uri;
-      
-      // For Supabase storage URLs, we can add transformation parameters
-      if (uri.includes('supabase')) {
-        // Add quality and resize parameters for Supabase
+      if (uri.includes('/storage/v1/render/image/')) {
         const separator = uri.includes('?') ? '&' : '?';
-        return {
-          uri: `${uri}${separator}width=50&quality=20`,
-        };
+        return { uri: `${uri}${separator}width=64&quality=20` };
       }
-      
-      // For other URLs, return null (will use placeholder color)
-      return null;
     }
 
     return null;
   }, [source, thumbnailSource]);
 
   const placeholderSource = getPlaceholderSource();
+  const hasRemoteUri = typeof source === 'number' || (typeof source === 'object' && !!source && 'uri' in source && !!source.uri);
 
   return (
     <View style={[styles.container, style]}>
@@ -125,7 +133,7 @@ const ProgressiveImage: React.FC<ProgressiveImageProps> = ({
       )}
 
       {/* Full resolution image */}
-      {!hasError && (
+      {!hasError && hasRemoteUri && (
         <Animated.Image
           {...imageProps}
           source={source}
@@ -136,10 +144,13 @@ const ProgressiveImage: React.FC<ProgressiveImageProps> = ({
       )}
 
       {/* Error state */}
-      {hasError && (
-        <View style={[styles.errorContainer, style]}>
-          <View style={styles.errorIcon} />
-        </View>
+      {(hasError || !hasRemoteUri) && (
+        <Image
+          source={fallbackSource}
+          style={[styles.image, style]}
+          resizeMode="cover"
+          accessibilityIgnoresInvertColors
+        />
       )}
     </View>
   );
@@ -159,13 +170,13 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFillObject,
     justifyContent: 'center',
     alignItems: 'center',
-    backgroundColor: '#F5F5F5',
+    backgroundColor: SF.wash,
   },
   errorIcon: {
     width: 24,
     height: 24,
     borderRadius: 12,
-    backgroundColor: '#BDBDBD',
+    backgroundColor: SF.line,
   },
 });
 

@@ -2,9 +2,91 @@ import { create } from 'zustand';
 import { supabase } from '../services/supabase/supabase';
 import { useAuthStore } from './auth';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import NetInfo from '@react-native-community/netinfo';
+import {
+  persistCartSnapshot,
+  readCartSnapshot,
+  clearCartSnapshot,
+  markCartDirty,
+  isCartDirty,
+  reconcileCartWithServer,
+} from './cartOfflineSync';
 import { RealtimeChannel } from '@supabase/supabase-js';
+import { translateNow } from '../utils/userFacingError';
+
+/** Short, translated text for the "shop too far" refusal. Bundled in constants/translations/purchase.ts. */
+export const SELLER_TOO_FAR_MESSAGE =
+  'This shop is too far from the shop already in your cart. Place that order first, or remove those items.';
+
+/**
+ * Thrown by addToCart when the new seller is more than 3 km from a seller
+ * already in the cart.
+ *
+ * `message` keeps the original English wording ("Cannot add products from …
+ * Distance to …") because several screens detect this error by that text.
+ * Show `userMessage` (translated, plain) to the buyer instead.
+ */
+export class SellerTooFarError extends Error {
+  readonly code = 'SELLER_TOO_FAR';
+  readonly userMessage: string;
+  constructor(technicalMessage: string) {
+    super(technicalMessage);
+    this.name = 'SellerTooFarError';
+    this.userMessage = translateNow(SELLER_TOO_FAR_MESSAGE);
+  }
+}
+
+export function isSellerTooFarError(error: unknown): boolean {
+  const e = error as any;
+  return (
+    e?.code === 'SELLER_TOO_FAR' ||
+    (typeof e?.message === 'string' &&
+      (e.message.includes('Distance to') || e.message.includes('Cannot add products from')))
+  );
+}
+
+/** What happened to the background save of an added item. */
+export type CartSyncResult = 'saved' | 'queued' | 'failed';
+
+export interface AddToCartResult {
+  /** Resolves when the server write finished ('queued' = offline, kept locally). */
+  synced: Promise<CartSyncResult>;
+}
 
 // Helper function to generate a UUID v4
+/**
+ * A cart line is (product, variant). Server rows are matched by this identity,
+ * never by the client id: right after an add, the line's uniqueId is a
+ * temporary client UUID that does not exist in the database.
+ */
+function lineKey(productId: string, variantId?: string | null): string {
+  return `${productId}::${variantId ?? ''}`;
+}
+/** Background add/update writes still in flight, per line. */
+const pendingLineWrites = new Map<string, Promise<unknown>>();
+/**
+ * Lines the user removed whose server delete has not finished. A cart refresh
+ * that lands in that window must not bring them back.
+ */
+const pendingRemovals = new Set<string>();
+/**
+ * Runs `write` after every earlier write for the same line has settled, so an
+ * add, a remove and a re-add of one item always reach the server in the order
+ * the user made them.
+ */
+function queueLineWrite<T>(key: string, write: () => Promise<T>): Promise<T> {
+  const previous = pendingLineWrites.get(key) ?? Promise.resolve();
+  const run = previous.catch(() => {}).then(write);
+  const tracked = run.finally(() => {
+    if (pendingLineWrites.get(key) === tracked) pendingLineWrites.delete(key);
+  });
+  pendingLineWrites.set(key, tracked.catch(() => {}));
+  return run;
+}
+async function waitForLineWrite(key: string): Promise<void> {
+  const pending = pendingLineWrites.get(key);
+  if (pending) await pending.catch(() => {});
+}
 function uuidv4() {
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
     const r = Math.random() * 16 | 0, v = c === 'x' ? r : (r & 0x3 | 0x8);
@@ -12,20 +94,28 @@ function uuidv4() {
   });
 }
 
-// Cache for validated sellers (avoids repeated DB calls)
-const validatedSellersCache = new Map<string, number>(); // seller_id -> timestamp
+// Cache for validated sellers (avoids repeated DB calls).
+//
+// Keyed by the new seller AND the sellers already in the cart: a seller that
+// passed the 3 km check against one cart has not passed it against a different
+// cart. An empty cart is never cached, because nothing was checked.
+const validatedSellersCache = new Map<string, number>(); // key -> timestamp
 const SELLER_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
 
-const isSellerCacheValid = (sellerId: string): boolean => {
-  const cached = validatedSellersCache.get(sellerId);
+const sellerCacheKey = (sellerId: string, cartSellerIds: string[]) =>
+  `${sellerId}|${[...new Set(cartSellerIds)].sort().join(',')}`;
+
+const isSellerCacheValid = (sellerId: string, cartSellerIds: string[]): boolean => {
+  const cached = validatedSellersCache.get(sellerCacheKey(sellerId, cartSellerIds));
   if (cached && Date.now() - cached < SELLER_CACHE_TTL) {
     return true;
   }
   return false;
 };
 
-const cacheSellerValidation = (sellerId: string) => {
-  validatedSellersCache.set(sellerId, Date.now());
+const cacheSellerValidation = (sellerId: string, cartSellerIds: string[]) => {
+  if (cartSellerIds.length === 0) return;
+  validatedSellersCache.set(sellerCacheKey(sellerId, cartSellerIds), Date.now());
 };
 
 interface CartItemDB {
@@ -45,7 +135,7 @@ interface CartItemDB {
   };
 }
 
-interface CartItem {
+export interface CartItem {
   uniqueId: string;
   product_id: string;
   name: string;
@@ -63,6 +153,12 @@ interface CartItem {
   variant_sku?: string;
   variant_details?: string; // e.g., "500ml", "Chocolate"
   seller_name?: string;
+  /**
+   * Set when the price saved with this cart line differs from the product's
+   * current price: the old price, for "Price changed ₹A → ₹B". `price` is
+   * always the current price.
+   */
+  previous_price?: string;
 }
 
 interface CartStore {
@@ -76,7 +172,10 @@ interface CartStore {
   updateQuantity: (id: string, quantity: number) => Promise<void>;
   cleanup: () => void;
   fetchCartItems: () => Promise<void>;
-  addToCart: (item: CartItem) => Promise<void>;
+  addToCart: (item: CartItem) => Promise<AddToCartResult>;
+  /** Last background save that failed and was rolled back (for a visible error). */
+  lastSyncError: { productId: string; name: string; at: number } | null;
+  clearLastSyncError: () => void;
   getTotal: () => number;
   removeAll: () => void;
   clearCart: () => Promise<void>;
@@ -91,6 +190,9 @@ export const useCartStore = create<CartStore>((set, get) => ({
   subscription: null,
   subscribedUserId: null,
   isInitializing: false,
+  lastSyncError: null,
+
+  clearLastSyncError: () => set({ lastSyncError: null }),
 
   getTotal: () => {
     return get().items.reduce((total, item) => {
@@ -197,8 +299,11 @@ export const useCartStore = create<CartStore>((set, get) => ({
       set({ items: [] });
       console.log('Cart cleared successfully');
 
-      // Also update AsyncStorage for offline support
-      await AsyncStorage.setItem('cart_items', JSON.stringify([]));
+      // Drop the offline snapshot and any pending-sync flag together. Writing an
+      // empty array to a legacy `cart_items` key (which nothing ever read) was the
+      // entire extent of the previous "offline support".
+      await clearCartSnapshot(useAuthStore.getState().user?.id);
+      await AsyncStorage.removeItem('cart_items');
 
     } catch (error) {
       console.error('Error in clearCart:', error);
@@ -224,6 +329,18 @@ export const useCartStore = create<CartStore>((set, get) => ({
         console.log('No user found');
         set({ items: [], loading: false, isInitializing: false });
         return;
+      }
+
+      // Show the last known cart immediately, before the network is consulted.
+      // On a cold start or a slow connection this is the difference between an
+      // empty cart and the user's actual cart; fetchCartItems below replaces it
+      // with server state as soon as that arrives.
+      await hydrateCartFromSnapshot();
+
+      // If a previous session left writes unsent, push them before reading, so the
+      // fetch does not overwrite local changes that never reached the server.
+      if (await isCartDirty(user.id)) {
+        await reconcileCartWithServer(user.id, get().items);
       }
 
       // Clean up existing subscription if user changed
@@ -295,7 +412,7 @@ export const useCartStore = create<CartStore>((set, get) => ({
       if (productIds.length > 0) {
         const { data: products, error: prodErr } = await supabase
           .from('products')
-          .select('id, name, image_url, unit, min_quantity')
+          .select('id, name, image_url, unit, min_quantity, price')
           .in('id', productIds);
         if (prodErr) throw prodErr;
         productMap = new Map(products.map(p => [p.id, p]));
@@ -307,7 +424,7 @@ export const useCartStore = create<CartStore>((set, get) => ({
       if (variantIds.length > 0) {
         const { data: variants, error: varErr } = await supabase
           .from('product_variants')
-          .select('id, sku, variant_type, variant_value, image_url')
+          .select('id, sku, variant_type, variant_value, image_url, price')
           .in('id', variantIds);
         if (!varErr && variants) {
           variantMap = new Map(variants.map(v => [v.id, v]));
@@ -347,10 +464,19 @@ export const useCartStore = create<CartStore>((set, get) => ({
           displayName = `${displayName} ${variantDetails}`;
         }
 
+        // Price: the product's (or variant's) CURRENT price, not the one frozen
+        // into cart_items when the line was added. A difference is flagged so
+        // the cart can show "Price changed ₹A → ₹B" before the order is placed.
+        const savedPrice = Number(row.price || 0);
+        const livePrice = Number(variant ? variant.price : product?.price);
+        const currentPrice = Number.isFinite(livePrice) && livePrice > 0 ? livePrice : savedPrice;
+        const priceChanged = savedPrice > 0 && Math.abs(currentPrice - savedPrice) >= 0.01;
+
         return {
           uniqueId: row.id,
           name: displayName,
-          price: (row.price || 0).toString(),
+          price: currentPrice.toString(),
+          previous_price: priceChanged ? savedPrice.toString() : undefined,
           quantity: row.quantity || 1,
           image_url: variant?.image_url || product?.image_url || '',
           unit: product?.unit || '',
@@ -368,11 +494,25 @@ export const useCartStore = create<CartStore>((set, get) => ({
         };
       });
 
-      set({ items: cartItems });
+      // Lines removed while this refresh was in flight stay removed.
+      set({ items: pendingRemovals.size ? cartItems.filter((i) => !pendingRemovals.has(lineKey(i.product_id, i.variant_id))) : cartItems });
     } catch (error) {
       console.error('Error in fetchCartItems:', error);
-      // Don't crash the entire cart on error
-      set({ items: [], loading: false });
+
+      // Do NOT clear the cart. This previously set `items: []` on any failure, so
+      // a dropped connection or a transient error emptied the user's cart — the
+      // most destructive possible response to a read that simply did not answer.
+      // Fall back to the last known good cart instead, and keep whatever is
+      // already on screen if there is no snapshot.
+      const snapshot = await readCartSnapshot(useAuthStore.getState().user?.id);
+      if (snapshot && snapshot.length > 0 && get().items.length === 0) {
+        set({ items: snapshot, loading: false });
+        if (__DEV__) {
+          console.log(`[CartStore] Restored ${snapshot.length} items from snapshot after fetch failure`);
+        }
+      } else {
+        set({ loading: false });
+      }
     }
   },
 
@@ -385,48 +525,121 @@ export const useCartStore = create<CartStore>((set, get) => ({
   },
 
   removeItem: async (id: string) => {
+    // Remove locally first so the UI responds even with no connectivity, then
+    // persist. A failed delete marks the cart dirty instead of being discarded,
+    // so the removal is reapplied on the next reconnect rather than reappearing.
+    const removed = get().items.find(item => item.uniqueId === id);
+    set(state => ({
+      items: state.items.filter(item => item.uniqueId !== id)
+    }));
+    if (!removed) return;
+    // Delete by line identity, after any add for this line has reached the
+    // server. Deleting by `id` silently matched nothing when the line still had
+    // its temporary client id, so the row survived and the item came back.
+    const key = lineKey(removed.product_id, removed.variant_id);
+    pendingRemovals.add(key);
     try {
-      const { error } = await supabase
-        .from('cart_items')
-        .delete()
-        .eq('id', id);
-
-      if (error) throw error;
-
-      set(state => ({
-        items: state.items.filter(item => item.uniqueId !== id)
-      }));
+      const retailerId = useAuthStore.getState().user?.id;
+      if (!retailerId) throw new Error('No signed-in retailer');
+      await queueLineWrite(key, async () => {
+        let del = supabase
+          .from('cart_items')
+          .delete()
+          .eq('retailer_id', retailerId)
+          .eq('product_id', removed.product_id);
+        del = removed.variant_id ? del.eq('variant_id', removed.variant_id) : del.is('variant_id', null);
+        const { error } = await del;
+        if (error) throw error;
+      });
     } catch (error) {
       console.error('Error removing item:', error);
+      await markCartDirty(useAuthStore.getState().user?.id);
+      if (removed && __DEV__) {
+        console.log('[CartStore] Removal queued for reconcile:', removed.product_id);
+      }
+    } finally {
+      pendingRemovals.delete(key);
     }
   },
 
   updateQuantity: async (id: string, quantity: number) => {
     try {
-      // Get the item to check min_quantity
+      // Get the item — try uniqueId first, then fall back to product_id.
+      // During the window between an optimistic addToCart and the background
+      // fetchCartItems refresh, the item's uniqueId is a temp client UUID that
+      // does not exist in the database. The caller (handleUpdateCartQuantity)
+      // already looks up by product_id and passes what it found, which may be
+      // that temp id. Matching on product_id here ensures the update still
+      // reaches the real DB row.
       const state = get();
-      const item = state.items.find(i => i.uniqueId === id);
+      let item = state.items.find(i => i.uniqueId === id);
+      if (!item) {
+        item = state.items.find(i => i.product_id === id);
+      }
       
       if (item) {
-        const minQuantity = item.min_quantity || 1;
+        const target = item;
+        const minQuantity = target.min_quantity || 1;
         // Ensure quantity doesn't go below min_quantity
         const validatedQuantity = Math.max(minQuantity, quantity);
-        
-        const { error } = await supabase
-          .from('cart_items')
-          .update({ quantity: validatedQuantity })
-          .eq('id', id);
 
-        if (error) throw error;
+        // A cart line is identified by (product, variant), not by product alone.
+        // Matching on product_id only meant that for a product held in two
+        // variants — 500ml and 1L of the same oil — changing the quantity of one
+        // updated BOTH rows in the UI, and updated an arbitrary one of them in the
+        // database. addToCart already scopes by variant; this did not.
+        const isSameLine = (i: CartItem) =>
+          i.uniqueId === target.uniqueId ||
+          (i.product_id === target.product_id &&
+            (target.variant_id ? i.variant_id === target.variant_id : !i.variant_id));
 
+        // Optimistically update local state first so the UI responds instantly
         set(state => ({
-          items: state.items.map(item =>
-            item.uniqueId === id ? { ...item, quantity: validatedQuantity } : item
+          items: state.items.map(i =>
+            isSameLine(i) ? { ...i, quantity: validatedQuantity } : i
           )
         }));
+
+        // Then persist to DB, resolving the row by the same (retailer, product,
+        // variant) identity. The retailer filter is explicit rather than left to
+        // RLS: a query that only happens to be scoped is a query that stops being
+        // scoped the moment a policy changes.
+        const retailerId = useAuthStore.getState().user?.id;
+        if (!retailerId) return;
+        // If the add for this line is still in flight, its row does not exist yet.
+        await waitForLineWrite(lineKey(target.product_id, target.variant_id));
+        let dbItemQuery = supabase
+          .from('cart_items')
+          .select('id')
+          .eq('retailer_id', retailerId)
+          .eq('product_id', target.product_id);
+
+        dbItemQuery = target.variant_id
+          ? dbItemQuery.eq('variant_id', target.variant_id)
+          : dbItemQuery.is('variant_id', null);
+
+        const { data: dbItem } = await dbItemQuery.limit(1).maybeSingle();
+
+        if (dbItem) {
+          const { error } = await supabase
+            .from('cart_items')
+            .update({ quantity: validatedQuantity })
+            .eq('id', dbItem.id);
+
+          if (error) {
+            console.error('Error updating quantity in DB:', error);
+            // The local cart is ahead of the server. Record that so the next
+            // reconnect reconciles instead of silently keeping the old quantity.
+            await markCartDirty(retailerId);
+          }
+        } else {
+          // No matching server row — either offline, or the row was never written.
+          await markCartDirty(retailerId);
+        }
       }
     } catch (error) {
       console.error('Error updating quantity:', error);
+      await markCartDirty(useAuthStore.getState().user?.id);
     }
   },
 
@@ -438,9 +651,10 @@ export const useCartStore = create<CartStore>((set, get) => ({
     if (!profileId) throw new Error('Profile ID not available');
 
     // Check seller distance constraint (use cache if available)
-    if (!isSellerCacheValid(item.seller_id)) {
+    const cartSellerIds = get().items.map(i => i.seller_id);
+    if (!isSellerCacheValid(item.seller_id, cartSellerIds)) {
       await get().validateSellerDistance(item.seller_id);
-      cacheSellerValidation(item.seller_id);
+      cacheSellerValidation(item.seller_id, cartSellerIds);
     }
 
     // Generate a temporary unique ID for optimistic update
@@ -472,7 +686,7 @@ export const useCartStore = create<CartStore>((set, get) => ({
     }
 
     // BACKGROUND SYNC: Persist to database without blocking UI
-    const syncToDb = async () => {
+    const syncToDb = async (): Promise<CartSyncResult> => {
       try {
         // Check if item already exists in DB
         let existingItemQuery = supabase
@@ -495,13 +709,14 @@ export const useCartStore = create<CartStore>((set, get) => ({
 
         if (existingItem) {
           // Update existing item in DB
-          await supabase
+          const { error: updateError } = await supabase
             .from('cart_items')
             .update({
               quantity: existingItem.quantity + item.quantity,
               price: parseFloat(item.price)
             })
             .eq('id', existingItem.id);
+          if (updateError) throw updateError;
         } else {
           // Insert new item in DB
           const insertData: any = {
@@ -516,16 +731,38 @@ export const useCartStore = create<CartStore>((set, get) => ({
           if (item.variant_sku) insertData.variant_sku = item.variant_sku;
           if (item.variant_details) insertData.variant_details = item.variant_details;
 
-          await supabase.from('cart_items').insert(insertData);
+          const { error: insertError } = await supabase.from('cart_items').insert(insertData);
+          if (insertError) throw insertError;
         }
 
         // After successful DB sync, do a silent background refresh to get correct IDs
         get().fetchCartItems().catch((err) => {
           console.error('Error refreshing cart after sync:', err);
         });
+        return 'saved';
 
       } catch (error) {
         console.error('Error syncing cart to DB:', error);
+
+        // Offline is not a rejection. Rolling the item back would make adding to
+        // the cart silently impossible without a connection, which is exactly the
+        // situation offline support exists for. Keep the item, record that the
+        // server is behind, and let reconnect reconcile it.
+        let connected = true;
+        try {
+          connected = (await NetInfo.fetch()).isConnected !== false;
+        } catch {
+          connected = true;
+        }
+
+        if (!connected) {
+          await markCartDirty(profileId);
+          if (__DEV__) {
+            console.log('[CartStore] Offline add kept locally, queued for reconcile');
+          }
+          return 'queued';
+        }
+
         // Rollback only THIS item's optimistic addition (not entire state)
         if (existingIndex >= 0) {
           // Was a quantity update — revert just that item's quantity
@@ -543,13 +780,21 @@ export const useCartStore = create<CartStore>((set, get) => ({
             items: state.items.filter(i => i.uniqueId !== tempUniqueId)
           }));
         }
+        // Make the rollback visible: screens show "Couldn't add … to cart".
+        set({ lastSyncError: { productId: item.product_id, name: item.name, at: Date.now() } });
+        return 'failed';
       }
     };
 
     // Fire without blocking the caller, but don't use setTimeout
-    syncToDb().catch((err) => {
+    const key = lineKey(item.product_id, item.variant_id);
+    // Queued behind any earlier write for this line (e.g. a removal still in
+    // flight), so the insert can never land before a delete and be wiped by it.
+    const synced = queueLineWrite(key, syncToDb).catch((err): CartSyncResult => {
       console.error('Unhandled error in cart DB sync:', err);
+      return 'failed';
     });
+    return { synced };
   },
 
   validateSellerDistance: async (newSellerId: string) => {
@@ -618,7 +863,7 @@ export const useCartStore = create<CartStore>((set, get) => ({
             const newSellerName = sellerLocations.find(s => s.user_id === newSellerId)?.business_name || 'Unknown Seller';
             const conflictingSellerName = seller1.user_id === newSellerId ? seller2.business_name : seller1.business_name;
 
-            throw new Error(
+            throw new SellerTooFarError(
               `Cannot add products from ${newSellerName}. ` +
               `Distance to ${conflictingSellerName} is ${distance.toFixed(1)}km (max 3km allowed). ` +
               `Please complete your current order or remove items from distant sellers.`
@@ -657,3 +902,75 @@ const unsubscribeAuthListener = useAuthStore.subscribe((state) => {
 });
 
 export { unsubscribeAuthListener };
+
+// ---------------------------------------------------------------------------
+// Offline persistence
+//
+// Wired here rather than inside each action so there is one place that decides
+// when a snapshot is written: any change to items, whatever caused it. An action
+// that forgets to persist cannot exist.
+// ---------------------------------------------------------------------------
+
+let lastSnapshotSerialized = '';
+
+const unsubscribeCartSnapshot = useCartStore.subscribe((state) => {
+  // The store touches `loading` and `isInitializing` constantly; only write when
+  // the items themselves changed, so an unchanged cart costs no disk writes.
+  const serialized = JSON.stringify(state.items);
+  if (serialized === lastSnapshotSerialized) return;
+  lastSnapshotSerialized = serialized;
+
+  void persistCartSnapshot(useAuthStore.getState().user?.id, state.items);
+});
+
+/**
+ * Restore the cart from disk.
+ *
+ * Call on a cold start so the cart is on screen before the network answers. Never
+ * overwrites a populated cart: a fresh server fetch is better data than a snapshot.
+ */
+export async function hydrateCartFromSnapshot(): Promise<boolean> {
+  const retailerId = useAuthStore.getState().user?.id;
+  if (!retailerId) return false;
+  if (useCartStore.getState().items.length > 0) return false;
+
+  const snapshot = await readCartSnapshot(retailerId);
+  if (!snapshot || snapshot.length === 0) return false;
+
+  useCartStore.setState({ items: snapshot, loading: false });
+  if (__DEV__) {
+    console.log(`[CartStore] Hydrated ${snapshot.length} items from snapshot`);
+  }
+  return true;
+}
+
+/**
+ * Reconcile whenever connectivity returns and the local cart is ahead of the
+ * server.
+ *
+ * Convergent rather than a replay of queued deltas, so a duplicate event, a crash
+ * part-way through, or two listeners firing together are all harmless. See
+ * store/cartOfflineSync.ts for why that property was worth choosing.
+ */
+const unsubscribeCartNetInfo = NetInfo.addEventListener((state) => {
+  if (!state.isConnected) return;
+
+  const retailerId = useAuthStore.getState().user?.id;
+  if (!retailerId) return;
+
+  void (async () => {
+    if (!(await isCartDirty(retailerId))) return;
+
+    const reconciled = await reconcileCartWithServer(
+      retailerId,
+      useCartStore.getState().items
+    );
+
+    // Pull the authoritative rows back so ids and prices match the server.
+    if (reconciled) {
+      await useCartStore.getState().fetchCartItems();
+    }
+  })();
+});
+
+export { unsubscribeCartSnapshot, unsubscribeCartNetInfo };

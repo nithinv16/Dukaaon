@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { View, StyleSheet, FlatList } from 'react-native';
-import { Text, Card, IconButton, Chip, Button } from 'react-native-paper';
+import { Text, Card, IconButton, Chip, Button, ActivityIndicator } from 'react-native-paper';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { supabase } from '../../../../services/supabase/supabase';
 import { useLanguage } from '../../../../contexts/LanguageContext';
 import { translationService } from '../../../../services/translationService';
+import { useAuthStore } from '../../../../store/auth';
 
 interface OrderItem {
   product_id: string;
@@ -17,8 +18,8 @@ interface Order {
   id: string;
   order_number: string;
   total_amount: number;
-  status: 'pending' | 'confirmed' | 'shipped' | 'delivered' | 'cancelled';
-  payment_status: 'pending' | 'completed' | 'failed';
+  status: string;
+  payment_status: string;
   created_at: string;
   items: OrderItem[];
 }
@@ -27,8 +28,9 @@ export default function CustomerOrders() {
   const router = useRouter();
   const { id } = useLocalSearchParams<{ id: string }>();
   const { currentLanguage } = useLanguage();
+  const user = useAuthStore((state) => state.user);
   const [orders, setOrders] = useState<Order[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true); // Start true so the empty state doesn't flash before the first load finishes.
   const [translations, setTranslations] = useState({
     orderHistory: 'Order History',
     orderNumber: 'Order #',
@@ -50,8 +52,9 @@ export default function CustomerOrders() {
   });
 
   useEffect(() => {
+    if (!user?.id || !id) return;
     fetchOrders();
-  }, []);
+  }, [id, user?.id]);
 
   useEffect(() => {
     const loadTranslations = async () => {
@@ -107,10 +110,13 @@ export default function CustomerOrders() {
 
   const fetchOrders = async () => {
     try {
+      // The buyer is orders.user_id (retailer_id is almost always empty), and
+      // only this seller's orders belong in the seller's view.
       const { data, error } = await supabase
         .from('orders')
-        .select('*')
-        .eq('retailer_id', id)
+        .select('id, order_number, total_amount, status, payment_status, created_at, items')
+        .eq('user_id', id)
+        .eq('seller_id', user?.id)
         .order('created_at', { ascending: false });
 
       if (error) throw error;
@@ -146,7 +152,8 @@ export default function CustomerOrders() {
   const getPaymentStatusTranslation = (status: Order['payment_status']) => {
     switch (status) {
       case 'pending': return translations.pending;
-      case 'completed': return translations.completed;
+      case 'completed':
+      case 'paid': return translations.completed;
       case 'failed': return translations.failed;
       default: return translations.pending;
     }
@@ -172,7 +179,7 @@ export default function CustomerOrders() {
         </View>
 
         <View style={styles.orderItems}>
-          {order.items.map((item, index) => (
+          {(Array.isArray(order.items) ? order.items : []).map((item, index) => (
             <Text key={index} variant="bodyMedium" numberOfLines={1}>
               {item.quantity}x {item.name}
             </Text>
@@ -182,7 +189,7 @@ export default function CustomerOrders() {
         <View style={styles.orderFooter}>
           <View>
             <Text variant="titleMedium" style={styles.amount}>
-              ₹{order.total_amount.toLocaleString()}
+              ₹{(Number(order.total_amount) || 0).toLocaleString()}
             </Text>
             <Chip mode="flat" style={styles.paymentStatus}>
               {getPaymentStatusTranslation(order.payment_status)}
@@ -218,7 +225,9 @@ export default function CustomerOrders() {
         renderItem={renderOrder}
         keyExtractor={item => item.id}
         contentContainerStyle={styles.list}
-        ListEmptyComponent={() => (
+        ListEmptyComponent={() => loading ? (
+          <ActivityIndicator style={styles.emptyState} /> // Spinner until the first fetch ends, so the empty state doesn't flash.
+        ) : (
           <View style={styles.emptyState}>
             <Text variant="titleMedium" style={styles.emptyTitle}>
               {translations.noOrders}

@@ -213,6 +213,35 @@ aws codebuild start-build \
   --environment-variables-override name=PUBLISH_MESSAGE,value="fix cart total rounding"
 ```
 
+Then **approve it**, or clients will not see it:
+
+```bash
+export OTA_APPROVAL_SECRET_ID=$(terraform -chdir=infra/terraform output -raw release_approval_secret_name)
+export OTA_APPROVED_BY="$(whoami)"
+
+npm run ota:approve -- --platform android
+```
+
+Publishing and approving are separate on purpose. The publish role can write
+`latest.json` but cannot compute an approval, and the manifest endpoint refuses to
+sign a manifest it has no valid approval for. Without that split, code signing
+proved only "the publish role wrote these bytes" — so stolen publish credentials
+were enough to have malicious JavaScript signed by our own key and accepted by
+every installed client.
+
+Consequences worth knowing before your first publish:
+
+- An unapproved update is served as `204 No Content`, exactly like "nothing
+  published yet". Clients keep the bundle they have; nothing breaks. If a publish
+  seems to have no effect, check whether it was approved.
+- The approval covers the manifest bytes. Re-publishing invalidates the previous
+  approval, so every publish needs its own `ota:approve`.
+- Run `ota:approve` from a principal that can read the approval secret. Do not grant
+  that secret to the OTA publish role, and do not export it into the publish
+  pipeline — that would collapse the two capabilities back into one.
+- `--dry-run` computes and prints the digest without writing, which is a safe way to
+  confirm the manifest is in the canonical form the endpoint will serve.
+
 ### Ship a native change
 
 Anything that touches dependencies, permissions, SDK versions or `android/`
@@ -226,9 +255,16 @@ aws codebuild start-build \
 ### Roll back a bad update
 
 ```bash
-npm run ota:rollback          # clients discard updates, run the embedded bundle
-npm run ota:clear-rollback    # resume serving updates
+npm run ota:rollback                        # write the rollback marker
+npm run ota:approve -- --rollback           # approve it, or it will not be served
+npm run ota:clear-rollback                  # resume serving updates
 ```
+
+A rollback directive is signed like any other response, so it needs an approval
+too. Otherwise the publish role alone could force every installed client back to
+its embedded bundle — a denial-of-service on your own release, which is precisely
+the capability the approval split exists to remove. `ota:clear-rollback` deletes
+the marker and needs no approval: removing an instruction is not an instruction.
 
 Rollback takes effect on the next update check after the CloudFront invalidation
 lands. To go back to a *specific* earlier update instead of the embedded bundle,

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { Animated, Image, StyleSheet, View, Dimensions } from 'react-native';
 import { useCartAnimation } from '../../contexts/CartAnimationContext';
+import { isReducedMotion } from '../../hooks/useReducedMotion';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -22,14 +23,20 @@ export default function FlyingProduct({ id, imageUrl, startX, startY }: FlyingPr
   const animatedY = useRef(new Animated.Value(adjustedStartY)).current;
   const animatedScale = useRef(new Animated.Value(1)).current;
   const animatedOpacity = useRef(new Animated.Value(1)).current;
-  const animatedRotate = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
+    // Under Reduce Motion nothing flies; the cart bar's total still updates.
+    if (isReducedMotion()) {
+      triggerCartBounce();
+      removeFlyingProduct(id);
+      return;
+    }
     // Calculate trajectory - arc path to cart
     // cartPosition is already offset to center the flying product on cart icon
     const endX = cartPosition.x;
     const endY = cartPosition.y;
-    const duration = 600;
+    // Short and decelerating (DESIGN.md Motion): the item lands in the cart bar.
+    const duration = 420;
 
     // Start all animations together
     Animated.parallel([
@@ -58,12 +65,6 @@ export default function FlyingProduct({ id, imageUrl, startX, startY }: FlyingPr
         duration,
         useNativeDriver: true,
       }),
-      // Slight rotation for dynamic feel
-      Animated.timing(animatedRotate, {
-        toValue: 1,
-        duration,
-        useNativeDriver: true,
-      }),
       // Fade out at the end
       Animated.sequence([
         Animated.delay(duration * 0.7),
@@ -81,10 +82,6 @@ export default function FlyingProduct({ id, imageUrl, startX, startY }: FlyingPr
     });
   }, []);
 
-  const rotateInterpolation = animatedRotate.interpolate({
-    inputRange: [0, 1],
-    outputRange: ['0deg', '360deg'],
-  });
 
   return (
     <Animated.View
@@ -95,7 +92,6 @@ export default function FlyingProduct({ id, imageUrl, startX, startY }: FlyingPr
             { translateX: animatedX },
             { translateY: animatedY },
             { scale: animatedScale },
-            { rotate: rotateInterpolation },
           ],
           opacity: animatedOpacity,
         },
@@ -103,7 +99,7 @@ export default function FlyingProduct({ id, imageUrl, startX, startY }: FlyingPr
     >
       <View style={styles.imageContainer}>
         <Image
-          source={{ uri: imageUrl || 'https://via.placeholder.com/80' }}
+          source={imageUrl ? { uri: imageUrl } : require('../../assets/images/products/default.jpg')}
           style={styles.image}
           resizeMode="cover"
         />

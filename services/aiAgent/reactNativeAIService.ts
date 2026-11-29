@@ -80,10 +80,18 @@ export class ReactNativeAIService {
         console.log(`Iteration ${iteration}: Executing`, response.function_calls.length, 'function calls');
 
         // Execute function calls and get both formatted and raw results
-        const { formattedResult: functionResults, rawResults } = await bedrockAIService.executeFunctionCallsWithRaw(
-          response.function_calls,
-          userId
-        );
+        // The model must never place an order by itself. Orders are placed only when
+        // the user taps Place Order on the review card (AIChatInterface placeOrderDirect),
+        // so a misheard or misunderstood "yes" can't create a real order.
+        const allowedCalls = response.function_calls.filter((call: any) => call.name !== 'place_order');
+        const blockedOrderCall = allowedCalls.length !== response.function_calls.length;
+        const executed = allowedCalls.length > 0
+          ? await bedrockAIService.executeFunctionCallsWithRaw(allowedCalls, userId)
+          : { formattedResult: '', rawResults: {} as Record<string, any> };
+        const rawResults = executed.rawResults;
+        const functionResults = blockedOrderCall
+          ? `${executed.formattedResult}\nplace_order: NOT EXECUTED. The order is placed only after the user reviews the order summary and taps the Place Order button in the app. Ask them to check the summary and tap Place Order.`
+          : executed.formattedResult;
 
         console.log('Function results received:', functionResults.substring(0, 200));
         console.log('[ReactNativeAIService] Raw results keys:', Object.keys(rawResults));
@@ -186,7 +194,7 @@ export class ReactNativeAIService {
         const sanitizedResults = sanitizeResults(functionResults);
 
         // Track all function calls
-        allFunctionCalls.push(...response.function_calls);
+        allFunctionCalls.push(...allowedCalls);
 
         // Add to conversation - ensure content is never empty
         const assistantContent = response.content && response.content.trim()

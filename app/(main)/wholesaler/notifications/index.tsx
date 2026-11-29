@@ -12,12 +12,22 @@ interface Notification {
   read: boolean;
   created_at: string;
   data?: any;
+  /** Which table the row came from, so "mark as read" updates the right one. */
+  source?: 'notifications' | 'seller_notifications';
 }
+
+// Order events for sellers (new order, edited, cancelled) are written to
+// seller_notifications, not notifications. Show both on this screen.
+const SELLER_EVENT_TITLES: Record<string, string> = {
+  new_order: 'New order',
+  order_updated: 'Order changed by the shop',
+  order_cancelled: 'Order cancelled by the shop',
+};
 
 export default function WholesalerNotifications() {
   const user = useAuthStore((state) => state.user);
   const [notifications, setNotifications] = useState<Notification[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true); // Start true so the empty state doesn't flash before the first load finishes.
   const [refreshing, setRefreshing] = useState(false);
 
   useEffect(() => {
@@ -28,14 +38,41 @@ export default function WholesalerNotifications() {
     try {
       if (!user?.id) return;
 
-      const { data, error } = await supabase
-        .from('notifications')
-        .select('*')
-        .eq('user_id', user.id)
-        .order('created_at', { ascending: false });
-
-      if (error) throw error;
-      setNotifications(data || []);
+      const [general, orderEvents] = await Promise.all([
+        supabase
+          .from('notifications')
+          .select('*')
+          .eq('user_id', user.id)
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('seller_notifications')
+          .select('id, type, message, status, order_id, created_at')
+          .eq('seller_id', user.id)
+          .order('created_at', { ascending: false })
+          .limit(100),
+      ]);
+      if (general.error) throw general.error;
+      if (orderEvents.error) console.warn('Could not load order notices:', orderEvents.error.message);
+      const fromGeneral: Notification[] = (general.data || []).map((n: any) => ({
+        ...n,
+        read: Boolean(n.read ?? n.is_read),
+        source: 'notifications' as const,
+      }));
+      const fromOrders: Notification[] = (orderEvents.data || []).map((n: any) => ({
+        id: n.id,
+        title: SELLER_EVENT_TITLES[n.type] ?? 'Order update',
+        message: n.message ?? '',
+        type: 'order',
+        read: n.status === 'read',
+        created_at: n.created_at,
+        data: { order_id: n.order_id },
+        source: 'seller_notifications' as const,
+      }));
+      setNotifications(
+        [...fromGeneral, ...fromOrders].sort(
+          (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+        )
+      );
     } catch (error) {
       console.error('Error fetching notifications:', error);
     } finally {
@@ -46,10 +83,10 @@ export default function WholesalerNotifications() {
 
   const markAsRead = async (notificationId: string) => {
     try {
-      const { error } = await supabase
-        .from('notifications')
-        .update({ read: true })
-        .eq('id', notificationId);
+      const target = notifications.find((n) => n.id === notificationId);
+      const { error } = target?.source === 'seller_notifications'
+        ? await supabase.from('seller_notifications').update({ status: 'read' }).eq('id', notificationId)
+        : await supabase.from('notifications').update({ read: true }).eq('id', notificationId);
 
       if (error) throw error;
 

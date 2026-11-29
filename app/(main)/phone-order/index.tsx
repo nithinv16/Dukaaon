@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { View, StyleSheet, Linking, Platform, Image, ScrollView, Pressable, TouchableOpacity, Alert, ActivityIndicator, TextInput, KeyboardAvoidingView, SafeAreaView, BackHandler, Modal, Animated, Easing, Dimensions } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
-import { Text, Card, Button, IconButton, List, Divider, Surface, FAB } from 'react-native-paper';
+import { Text, IconButton } from 'react-native-paper';
 import { Link, useRouter } from 'expo-router';
 import { useEdgeToEdge, getSafeAreaStyles } from '../../../utils/android15EdgeToEdge';
 import { SystemStatusBar } from '../../../components/SystemStatusBar';
@@ -15,13 +15,90 @@ import { translationService } from '../../../services/translationService';
 
 import { getCurrentUser } from '../../../services/auth/authService';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
+import { callSupport, whatsappSupport } from '../../../constants/support';
+import { withTimeout } from '../../../utils/userFacingError';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import { Awning } from '../../../components/shopfront/Awning';
 
-// Fallback video URL if database fetch fails
-const FALLBACK_VIDEO_URL = 'https://xcpznnkpjgyrpbvpnvit.supabase.co/storage/v1/object/sign/ai_transition_video/Ai%20transition.mp4?token=eyJraWQiOiJzdG9yYWdlLXVybC1zaWduaW5nLWtleV83MjUxM2M2Mi00NWZjLTRlMDMtODA4OC03Y2VlZjZjNDc3ZDUiLCJhbGciOiJIUzI1NiJ9.eyJ1cmwiOiJhaV90cmFuc2l0aW9uX3ZpZGVvL0FpIHRyYW5zaXRpb24ubXA0IiwiaWF0IjoxNzY1MDM0MDIxLCJleHAiOjE5MjI3MTQwMjF9.8NELzj9txtETJboGfkPyB8O5ftB6p2XX_FCL06VZCvw';
+// No hardcoded fallback video URL.
+//
+// This module previously carried a Supabase Storage *signed* URL whose token was
+// valid until 2030-12-05, which made it a long-lived bearer credential for a
+// private bucket object, recoverable from any shipped APK. It was also dead code
+// here — `videoUrl` initialises to null and every failure path sets null, so the
+// constant was never read. The video is sourced from the `ai_transition_video`
+// table at runtime, and its absence degrades to "no transition animation".
 
-// Phone numbers for order placement
-const OFFICE_PHONE = '+918089668552'; // Replace with your actual office phone number
-const SUPPORT_PHONE = '+918089668552'; // Replace with your actual support phone number
+// Phone and WhatsApp numbers come from constants/support.ts (callSupport / whatsappSupport).
+
+// Order desk hours, India time: Monday to Saturday, 9 AM to 6 PM (shown as text below).
+const OFFICE_OPEN_DAYS = [1, 2, 3, 4, 5, 6]; // 0 = Sunday
+const OFFICE_OPEN_MINUTE = 9 * 60;
+const OFFICE_CLOSE_MINUTE = 18 * 60;
+const IST_OFFSET_MINUTES = 5 * 60 + 30;
+
+/** True when the order desk is open right now, computed in IST whatever the phone's time zone. */
+function isOrderDeskOpen(now: Date = new Date()): boolean {
+  const ist = new Date(now.getTime() + IST_OFFSET_MINUTES * 60 * 1000);
+  const day = ist.getUTCDay();
+  const minutes = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  return OFFICE_OPEN_DAYS.includes(day) && minutes >= OFFICE_OPEN_MINUTE && minutes < OFFICE_CLOSE_MINUTE;
+}
+
+const WHATSAPP_ORDER_MESSAGE = 'I want to place an order';
+/** WhatsApp icon colour: the design's save-green (5.4:1 on white). */
+const WHATSAPP_GREEN = SF.save;
+
+// UI text (translated through useInstantTranslation; bundled in constants/translations/assist.ts)
+const PHONE_ORDER_TEXTS = {
+  orderByCall: 'Order by Call',
+  quickAndConvenient: 'Quick and Convenient',
+  placeYourOrderNow: 'Place Your Order Now',
+  ourRepresentativesAvailable: 'Our representatives are available to help you place orders quickly and efficiently.',
+  callNow: 'Call Now',
+  whatsApp: 'WhatsApp',
+  availableMonSat9to6: 'Available Mon-Sat 9 AM to 6 PM',
+  openNow: 'Open now',
+  closedNow: 'Closed now',
+  closedHint: 'You can still send a WhatsApp message. We will reply when we open.',
+  howToPlaceOrderByPhone: 'How to Place Order by Phone',
+  callOurOrderDesk: 'Call Our Order Desk',
+  dialOurNumberDuringHours: 'Dial our number during business hours and speak with our friendly staff.',
+  provideYourDetails: 'Provide Your Details',
+  shareNameBusinessAddress: 'Share your name, business address, and contact information.',
+  specifyProducts: 'Specify Products',
+  tellUsProductsQuantities: 'Tell us the products you need and their quantities.',
+  confirmOrder: 'Confirm Order',
+  reviewOrderConfirmPayment: 'Review your order details and confirm payment method.',
+  needAssistance: 'Need Assistance?',
+  customerSupportReady: 'Our customer support team is ready to help with any questions.',
+  callCustomerSupport: 'Call Customer Support',
+  // AI transition/loading texts
+  daiIsWakingUp: 'Dai is waking up...',
+  ready: 'Ready!',
+  aiPowered: 'AI Powered',
+  meetDai: 'Meet Dai - Your AI Assistant',
+  chatWithDai: 'Chat with Dai',
+  meetDaiDescription: 'Chat with our AI agent to place orders using voice, text or image. Get instant product recommendations and seamless ordering experience.',
+  // AI mode states
+  startingAssistant: 'Starting Dai...',
+  pleaseSignInAgain: 'Please sign in again',
+  signInToUseDai: 'Your login has expired. Please sign in again to order with Dai.',
+  signIn: 'Sign In',
+  goBack: 'Go back',
+  toggleChat: 'Chat with Dai',
+};
+
+// How to order by phone: a real sequence, shown as numbered rows.
+const STEPS: { title: keyof typeof PHONE_ORDER_TEXTS; description: keyof typeof PHONE_ORDER_TEXTS }[] = [
+  { title: 'callOurOrderDesk', description: 'dialOurNumberDuringHours' },
+  { title: 'provideYourDetails', description: 'shareNameBusinessAddress' },
+  { title: 'specifyProducts', description: 'tellUsProductsQuantities' },
+  { title: 'confirmOrder', description: 'reviewOrderConfirmPayment' },
+];
 
 // Interfaces
 interface CartItem {
@@ -52,81 +129,11 @@ export default function PhoneOrder() {
   // Language hook with error handling
   const { currentLanguage } = useLanguage();
 
-  // Original English text (never changes)
-  const originalTexts = {
-    orderByCall: 'Order by Call',
-    quickAndConvenient: 'Quick and Convenient',
-    placeYourOrderNow: 'Place Your Order Now',
-    ourRepresentativesAvailable: 'Our representatives are available to help you place orders quickly and efficiently.',
-    callNow: 'Call Now',
-    whatsApp: 'WhatsApp',
-    availableMonSat9to6: 'Available Mon-Sat 9 AM to 6 PM',
-    howToPlaceOrderByPhone: 'How to Place Order by Phone',
-    callOurOrderDesk: 'Call Our Order Desk',
-    dialOurNumberDuringHours: 'Dial our number during business hours and speak with our friendly staff.',
-    provideYourDetails: 'Provide Your Details',
-    shareNameBusinessAddress: 'Share your name, business address, and contact information.',
-    specifyProducts: 'Specify Products',
-    tellUsProductsQuantities: 'Tell us the products you need and their quantities.',
-    confirmOrder: 'Confirm Order',
-    reviewOrderConfirmPayment: 'Review your order details and confirm payment method.',
-    needAssistance: 'Need Assistance?',
-    customerSupportReady: 'Our customer support team is ready to help with any questions.',
-    callCustomerSupport: 'Call Customer Support',
-    // AI transition/loading texts
-    daiIsWakingUp: 'Dai is waking up...',
-    ready: 'Ready!',
-    aiPowered: 'AI Powered',
-    meetDai: 'Meet Dai - Your AI Assistant',
-    chatWithDai: 'Chat with Dai',
-    meetDaiDescription: 'Chat with our AI agent to place orders using voice, text or image. Get instant product recommendations and seamless ordering experience.'
-  };
-
-  // Dynamic translations state
-  const [translations, setTranslations] = useState(originalTexts);
-
-  // Load translations when language changes
-  useEffect(() => {
-    const loadTranslations = async () => {
-      try {
-        console.log('[PhoneOrder] Loading translations for language:', currentLanguage);
-
-        // Add safety check for currentLanguage
-        if (!currentLanguage) {
-          console.log('[PhoneOrder] currentLanguage is undefined, using original texts');
-          setTranslations(originalTexts);
-          return;
-        }
-
-        if (currentLanguage === 'en') {
-          setTranslations(originalTexts);
-          return;
-        }
-
-        // Translate each text individually using translateText method (like other screens)
-        const translationPromises = Object.entries(originalTexts).map(async ([key, value]) => {
-          console.log(`[PhoneOrder] Translating "${key}": "${value}" to ${currentLanguage}`);
-          const translated = await translationService.translateText(value, currentLanguage);
-          console.log(`[PhoneOrder] Translation result for "${key}":`, translated);
-          return [key, translated.translatedText];
-        });
-
-        const translatedEntries = await Promise.all(translationPromises);
-        const newTranslations = Object.fromEntries(translatedEntries);
-        console.log('[PhoneOrder] All translations loaded:', newTranslations);
-        setTranslations(newTranslations);
-      } catch (error) {
-        console.error('[PhoneOrder] Error loading translations:', error);
-        setTranslations(originalTexts); // Fallback to original texts
-      }
-    };
-
-    loadTranslations();
-  }, [currentLanguage]);
+  const { t: translations } = useInstantTranslation(PHONE_ORDER_TEXTS);
 
   // Translation function
-  const t = (key: string) => {
-    return translations[key as keyof typeof translations] || key;
+  const t = (key: keyof typeof PHONE_ORDER_TEXTS) => {
+    return translations[key] || PHONE_ORDER_TEXTS[key];
   };
   const insets = useEdgeToEdge({ statusBarStyle: 'dark' });
   const { aiMode } = useLocalSearchParams<{ aiMode?: string }>();
@@ -150,6 +157,10 @@ export default function PhoneOrder() {
   const [cart, setCart] = useState<OrderSession>({ id: '', items: [], total: 0, timestamp: new Date() });
   const [userId, setUserId] = useState<string>('');
   const [isUserIdLoading, setIsUserIdLoading] = useState(true);
+  // True when there is no signed-in user: show "Please sign in again" instead of chatting.
+  const [authFailed, setAuthFailed] = useState(false);
+  // Open/closed is recomputed every minute while the screen is open.
+  const [deskOpen, setDeskOpen] = useState(() => isOrderDeskOpen());
   const [conversationId, setConversationId] = useState<string>(() => `phone-order-${Date.now()}`);
 
   // AI Transition video state
@@ -167,7 +178,6 @@ export default function PhoneOrder() {
   const burstScaleAnim = useRef(new Animated.Value(1)).current; // For burst out transition
   const introFadeAnim = useRef(new Animated.Value(1)).current; // Controls fade out of intro elements
   const videoFadeAnim = useRef(new Animated.Value(0)).current; // Controls fade in of video
-  const daiCometAnim = useRef(new Animated.Value(0)).current; // Comet animation around Dai card border
   const [daiCardDimensions, setDaiCardDimensions] = useState({ width: 0, height: 0 }); // Store card dimensions
 
   // Particle trail animations (8 particles that follow robot)
@@ -271,22 +281,8 @@ export default function PhoneOrder() {
     return () => backHandler.remove();
   }, [isAIMode, showAITransition]);
 
-  // Comet animation around Dai card border
-  useEffect(() => {
-    const startCometAnimation = () => {
-      daiCometAnim.setValue(0);
-      Animated.loop(
-        Animated.timing(daiCometAnim, {
-          toValue: 1,
-          duration: 4000, // 4 seconds for full loop
-          easing: Easing.linear,
-          useNativeDriver: false, // Must be false for left/top positioning
-        })
-      ).start();
-    };
-    startCometAnimation();
-  }, []);
-
+  // (The infinite 'comet' animation around the Dai card was removed: it looped
+  // forever on the JS thread and made budget phones stutter. See DESIGN.md.)
   // Handle aiMode URL parameter - start magical intro animation
   useEffect(() => {
     if (aiMode === 'true' && !isAIMode) {
@@ -613,11 +609,15 @@ export default function PhoneOrder() {
     }
   }, [showAITransition, videoPhase]);
 
-  // Load conversation ID from AsyncStorage on mount
+  // Load this account's conversation ID. The key includes the user id: one
+  // shared key made a second account on the same phone reuse the first
+  // account's thread, and every message save failed on the unique thread_id.
   useEffect(() => {
+    if (!userId) return;
+    const storageKey = `phoneOrderConversationId:${userId}`;
     const loadConversationId = async () => {
       try {
-        const storedConvId = await AsyncStorage.getItem('phoneOrderConversationId');
+        const storedConvId = await AsyncStorage.getItem(storageKey);
         if (storedConvId) {
           console.log('[PhoneOrder] Loaded conversation ID from storage:', storedConvId);
           setConversationId(storedConvId);
@@ -626,55 +626,64 @@ export default function PhoneOrder() {
           const newConvId = `phone-order-${Date.now()}`;
           console.log('[PhoneOrder] Generated new conversation ID:', newConvId);
           setConversationId(newConvId);
-          await AsyncStorage.setItem('phoneOrderConversationId', newConvId);
+          await AsyncStorage.setItem(storageKey, newConvId);
         }
       } catch (error) {
         console.error('[PhoneOrder] Error loading conversation ID:', error);
       }
     };
     loadConversationId();
-  }, []);
+  }, [userId]);
 
   // Save conversation ID when it changes
   useEffect(() => {
-    if (conversationId) {
-      AsyncStorage.setItem('phoneOrderConversationId', conversationId).catch(err =>
+    if (conversationId && userId) {
+      AsyncStorage.setItem(`phoneOrderConversationId:${userId}`, conversationId).catch(err =>
         console.error('[PhoneOrder] Error saving conversation ID:', err)
       );
     }
-  }, [conversationId]);
+  }, [conversationId, userId]);
 
-  // Get user ID on component mount
   useEffect(() => {
+    const timer = setInterval(() => setDeskOpen(isOrderDeskOpen()), 60 * 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Get user ID on component mount. The AI chat must run as the real signed-in user;
+  // if there is none, ask the user to sign in again (no temporary/fake IDs).
+  useEffect(() => {
+    let cancelled = false;
     const getUserId = async () => {
+      let id: string | null = null;
       try {
-        // Try to get current user from Supabase
-        const user = await getCurrentUser();
-        if (user?.id) {
-          setUserId(user.id);
-          return;
-        }
-
-        // Fallback: try to get from AsyncStorage
-        const storedUserId = await AsyncStorage.getItem('userId');
-        if (storedUserId) {
-          setUserId(storedUserId);
-          return;
-        }
-
-        // Generate a temporary user ID for testing
-        const tempUserId = `temp_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-        setUserId(tempUserId);
-        console.log('Generated temporary user ID:', tempUserId);
+        const user = await withTimeout(getCurrentUser(), 10000);
+        id = user?.id ?? null;
       } catch (error) {
-        console.error('Error getting user ID:', error);
-        // Generate a temporary user ID as fallback
-        const tempUserId = `temp_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-        setUserId(tempUserId);
+        console.error('[PhoneOrder] Error getting current user:', error);
       }
+      if (!id) {
+        // getUser() needs the network; the locally stored session still proves who is signed in.
+        try {
+          const { data } = await supabase.auth.getSession();
+          id = data.session?.user?.id ?? null;
+        } catch (error) {
+          console.error('[PhoneOrder] Error reading session:', error);
+        }
+      }
+      if (cancelled) return;
+      if (id) {
+        setUserId(id);
+        setAuthFailed(false);
+      } else {
+        setAuthFailed(true);
+      }
+      setIsUserIdLoading(false);
     };
 
     getUserId();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Direct text strings instead of translations
@@ -716,34 +725,53 @@ export default function PhoneOrder() {
     return `₹${amount.toFixed(2)}`;
   };
 
-  // Phone order handlers
-  const handleCall = (phoneNumber: string) => {
-    Linking.openURL(`tel:${phoneNumber}`);
+  // Phone order handlers (numbers live in constants/support.ts)
+  const handleCall = () => {
+    callSupport();
   };
 
-  const handleWhatsApp = (phoneNumber: string) => {
-    const whatsappNumber = phoneNumber.replace('+', '');
-    Linking.openURL(`https://wa.me/${whatsappNumber}?text=I%20want%20to%20place%20an%20order`);
+  const handleWhatsApp = () => {
+    whatsappSupport(WHATSAPP_ORDER_MESSAGE);
   };
 
   // Render AI mode interface
   const renderAIInterface = () => {
+    if (authFailed) {
+      return (
+        <View style={styles.aiContainer}>
+          <View style={styles.loadingContainer}>
+            <View style={styles.authIconWell}>
+              <MaterialCommunityIcons name="account-alert-outline" size={40} color={SF.awning} />
+            </View>
+            <DisplayText style={styles.authTitle}>{t('pleaseSignInAgain')}</DisplayText>
+            <Text style={styles.loadingText}>{t('signInToUseDai')}</Text>
+            <Pressable
+              style={styles.authButton}
+              onPress={() => safeRouter.replace('/')}
+              android_ripple={{ color: 'rgba(255,255,255,0.25)' }}
+              accessibilityRole="button"
+            >
+              <DisplayText style={styles.authButtonText}>{t('signIn')}</DisplayText>
+            </Pressable>
+            <Pressable
+              style={styles.authSecondaryButton}
+              onPress={() => setIsAIMode(false)}
+              android_ripple={{ color: SF.cream2 }}
+              accessibilityRole="button"
+            >
+              <Text style={styles.authSecondaryButtonText}>{t('goBack')}</Text>
+            </Pressable>
+          </View>
+        </View>
+      );
+    }
+
     if (!userId) {
       return (
         <View style={styles.aiContainer}>
           <View style={styles.loadingContainer}>
-            <ActivityIndicator size="large" color="#FF7D00" />
-            <Text style={styles.loadingText}>Initializing AI Assistant...</Text>
-            <TouchableOpacity
-              style={{ marginTop: 24, paddingHorizontal: 24, paddingVertical: 12, backgroundColor: '#FF7D00', borderRadius: 24 }}
-              onPress={() => {
-                const tempUserId = `temp_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-                console.log('[PhoneOrder] User clicked Start Chat Now, ID:', tempUserId);
-                setUserId(tempUserId);
-              }}
-            >
-              <Text style={{ color: 'white', fontWeight: '600', fontSize: 16 }}>Start Chat Now</Text>
-            </TouchableOpacity>
+            <ActivityIndicator size="large" color={SF.awning} />
+            <Text style={styles.loadingText}>{t('startingAssistant')}</Text>
           </View>
         </View>
       );
@@ -771,7 +799,6 @@ export default function PhoneOrder() {
             setIsAIMode(false);
           }}
           style={{ flex: 1 }}
-          placeholder="Type your order here..."
           showVoiceButton={true}
           compact={false}
         />
@@ -780,32 +807,42 @@ export default function PhoneOrder() {
   };
 
   return (
-    <SafeAreaView style={[styles.mainSafeArea, getSafeAreaStyles(insets)]}>
+    <SafeAreaView style={[styles.mainSafeArea, getSafeAreaStyles(insets), !isAIMode && { paddingTop: 0 }]}>
       <View style={styles.safeAreaContainer}>
         <SystemStatusBar style="dark" />
 
-        {/* Custom header - hide when in AI mode */}
+        {/* Saffron shopfront header with the awning - hidden in AI mode */}
         {!isAIMode && (
-          <View style={styles.header}>
-            <Link href="/(main)/home" asChild>
-              <TouchableOpacity style={styles.backButton}>
-                <IconButton icon="arrow-left" size={24} />
-              </TouchableOpacity>
-            </Link>
-            <Text style={styles.headerTitle}>
-              {t('orderByCall')}
-            </Text>
-            <View style={styles.headerActions}>
-              <TouchableOpacity
+          <View style={[styles.header, { paddingTop: insets.paddingTop + SPACE.xs }]}>
+            <View style={styles.headerRow}>
+              <Link href="/(main)/home" asChild>
+                <Pressable
+                  style={styles.headerIconButton}
+                  android_ripple={{ color: SF.cream2, borderless: true }}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('goBack')}
+                >
+                  <MaterialCommunityIcons name="arrow-left" size={26} color={SF.cocoa} />
+                </Pressable>
+              </Link>
+              <View style={styles.headerTitleBlock}>
+                <DisplayText style={styles.headerTitle} numberOfLines={2} accessibilityRole="header">
+                  {t('orderByCall')}
+                </DisplayText>
+                <Text style={styles.headerSubtitle} numberOfLines={2}>{t('quickAndConvenient')}</Text>
+              </View>
+              <Pressable
                 onPress={() => setIsAIMode(!isAIMode)}
-                style={[styles.aiToggle, isAIMode && styles.aiToggleActive]}
+                style={styles.headerRoundButton}
+                android_ripple={{ color: SF.cream2 }}
+                accessibilityRole="button"
+                accessibilityLabel={t('toggleChat')}
               >
-                <IconButton
-                  icon="chat"
-                  size={20}
-                  iconColor="#667eea"
-                />
-              </TouchableOpacity>
+                <MaterialCommunityIcons name="chat-outline" size={24} color={SF.cocoa} />
+              </Pressable>
+            </View>
+            <View style={styles.awning} pointerEvents="none">
+              <Awning />
             </View>
           </View>
         )}
@@ -819,251 +856,121 @@ export default function PhoneOrder() {
             bounces={false}
             showsVerticalScrollIndicator={false}
           >
-            <View style={styles.content}>
-              {/* Top Section - Order by Call & Meet Dai Together */}
-              <View style={styles.topSection}>
-                {/* Order by Call Card */}
-                <View style={styles.orderCard}>
-                  <View style={styles.orderCardHeader}>
-                    <View style={styles.orderIconContainer}>
-                      <IconButton
-                        icon="phone"
-                        size={24}
-                        iconColor="#FF7D00"
-                        style={styles.orderIcon}
-                      />
-                    </View>
-                    <View style={styles.orderCardContent}>
-                      <Text style={styles.orderCardTitle}>{t('orderByCall')}</Text>
-                      <Text style={styles.orderCardSubtitle}>{t('quickAndConvenient')}</Text>
-                    </View>
-                  </View>
+            {/* A person is one tap away: Call (primary) and WhatsApp */}
+            <View style={styles.contactSection}>
+              <Pressable
+                style={styles.callButton}
+                onPress={handleCall}
+                android_ripple={{ color: 'rgba(255,255,255,0.25)' }}
+                accessibilityRole="button"
+                accessibilityLabel={t('callNow')}
+              >
+                <MaterialCommunityIcons name="phone" size={26} color={SF.paper} />
+                <DisplayText style={styles.callButtonText}>{t('callNow')}</DisplayText>
+              </Pressable>
 
-                  <View style={styles.orderActionsRow}>
-                    <TouchableOpacity
-                      style={styles.callButton}
-                      onPress={() => handleCall(OFFICE_PHONE)}
-                      activeOpacity={0.7}
-                    >
-                      <LinearGradient
-                        colors={['#FF7D00', '#FFAB58']}
-                        start={{ x: 0, y: 0 }}
-                        end={{ x: 1, y: 0 }}
-                        style={styles.callButtonGradient}
-                      >
-                        <IconButton icon="phone" size={20} iconColor="#FFFFFF" style={styles.callButtonIcon} />
-                        <Text style={styles.callButtonText}>{t('callNow')}</Text>
-                      </LinearGradient>
-                    </TouchableOpacity>
+              <Pressable
+                style={styles.whatsappOrderButton}
+                onPress={handleWhatsApp}
+                android_ripple={{ color: SF.cream2 }}
+                accessibilityRole="button"
+                accessibilityLabel={t('whatsApp')}
+              >
+                <MaterialCommunityIcons name="whatsapp" size={26} color={WHATSAPP_GREEN} />
+                <DisplayText style={styles.whatsappButtonText}>{t('whatsApp')}</DisplayText>
+              </Pressable>
 
-                    <TouchableOpacity
-                      style={styles.whatsappButton}
-                      onPress={() => handleWhatsApp(OFFICE_PHONE)}
-                      activeOpacity={0.7}
-                    >
-                      <IconButton icon="whatsapp" size={20} iconColor="#25D366" style={styles.whatsappButtonIcon} />
-                      <Text style={styles.whatsappButtonText}>{t('whatsApp')}</Text>
-                    </TouchableOpacity>
-                  </View>
-
-                  <View style={styles.hoursRow}>
-                    <IconButton icon="clock-outline" size={16} iconColor="#808080" style={styles.hoursIconSmall} />
-                    <Text style={styles.hoursTextSmall}>{t('availableMonSat9to6')}</Text>
-                  </View>
+              <View style={styles.hoursRow}>
+                <View style={styles.openBadge}>
+                  <MaterialCommunityIcons
+                    name="clock-outline"
+                    size={18}
+                    color={deskOpen ? SF.save : SF.danger}
+                  />
+                  <Text style={[styles.openBadgeText, { color: deskOpen ? SF.save : SF.danger }]}>
+                    {deskOpen ? t('openNow') : t('closedNow')}
+                  </Text>
                 </View>
-
-                {/* Meet Dai Card - Premium AI Feature Highlight */}
-                <View
-                  style={styles.daiCardWrapper}
-                  onLayout={(event) => {
-                    const { width, height } = event.nativeEvent.layout;
-                    if (width > 0 && height > 0) {
-                      setDaiCardDimensions({ width, height });
-                    }
-                  }}
-                >
-                  {/* Comet Animation Around Border */}
-                  {daiCardDimensions.width > 0 && daiCardDimensions.height > 0 && (
-                    <Animated.View
-                      style={[
-                        styles.comet,
-                        {
-                          left: daiCometAnim.interpolate({
-                            inputRange: [0, 0.25, 0.5, 0.75, 1],
-                            outputRange: [
-                              -12, // Top-left corner
-                              daiCardDimensions.width - 12, // Top-right corner
-                              daiCardDimensions.width - 12, // Bottom-right corner
-                              -12, // Bottom-left corner
-                              -12, // Back to top-left
-                            ],
-                          }),
-                          top: daiCometAnim.interpolate({
-                            inputRange: [0, 0.25, 0.5, 0.75, 1],
-                            outputRange: [
-                              -12, // Top-left corner
-                              -12, // Top-right corner
-                              daiCardDimensions.height - 12, // Bottom-right corner
-                              daiCardDimensions.height - 12, // Bottom-left corner
-                              -12, // Back to top-left
-                            ],
-                          }),
-                        },
-                      ]}
-                    >
-                      <LinearGradient
-                        colors={['#FF7D00', '#FFAB58', 'transparent']}
-                        start={{ x: 0, y: 0 }}
-                        end={{ x: 1, y: 1 }}
-                        style={styles.cometGradient}
-                      />
-                    </Animated.View>
-                  )}
-
-                  <LinearGradient
-                    colors={['#FFF5E6', '#FFFFFF', '#FFF5E6']}
-                    start={{ x: 0, y: 0 }}
-                    end={{ x: 1, y: 1 }}
-                    style={styles.daiCardGradient}
-                  >
-                    <View style={styles.daiCard}>
-                      {/* AI Badge */}
-                      <View style={styles.daiBadge}>
-                        <IconButton icon="star" size={14} iconColor="#FF7D00" style={styles.daiBadgeIcon} />
-                        <Text style={styles.daiBadgeText}>{t('aiPowered')}</Text>
-                      </View>
-
-                      <View style={styles.daiCardHeader}>
-                        <View style={styles.daiIconContainer}>
-                          <LinearGradient
-                            colors={['#FF7D00', '#FFAB58']}
-                            start={{ x: 0, y: 0 }}
-                            end={{ x: 1, y: 1 }}
-                            style={styles.daiIconGradient}
-                          >
-                            <IconButton icon="robot" size={28} iconColor="#FFFFFF" style={styles.daiIcon} />
-                          </LinearGradient>
-                        </View>
-                        <View style={styles.daiCardContent}>
-                          <Text style={styles.daiCardTitle}>
-                            {t('meetDai')}
-                          </Text>
-                          <Text style={styles.daiCardSubtitle}>
-                            {t('meetDaiDescription')}
-                          </Text>
-                        </View>
-                      </View>
-
-                      <TouchableOpacity
-                        style={styles.daiButton}
-                        onPress={() => setIsAIMode(true)}
-                        activeOpacity={0.7}
-                      >
-                        <LinearGradient
-                          colors={['#FF7D00', '#FFAB58']}
-                          start={{ x: 0, y: 0 }}
-                          end={{ x: 1, y: 0 }}
-                          style={styles.daiButtonGradient}
-                        >
-                          <IconButton icon="chat" size={20} iconColor="#FFFFFF" style={styles.daiButtonIcon} />
-                          <Text style={styles.daiButtonText}>{t('chatWithDai')}</Text>
-                          <IconButton icon="arrow-right" size={18} iconColor="#FFFFFF" style={styles.daiButtonArrow} />
-                        </LinearGradient>
-                      </TouchableOpacity>
-                    </View>
-                  </LinearGradient>
-                </View>
+                <Text style={styles.hoursTextSmall}>{t('availableMonSat9to6')}</Text>
               </View>
-
-              {/* How It Works - Refined Step Cards */}
-              <View style={styles.sectionContainer}>
-                <Text style={styles.sectionTitle}>{t('howToPlaceOrderByPhone')}</Text>
-
-                <View style={styles.stepsContainer}>
-                  <View style={styles.stepCard}>
-                    <View style={styles.stepNumber}>
-                      <Text style={styles.stepNumberText}>1</Text>
-                    </View>
-                    <View style={styles.stepContent}>
-                      <Text style={styles.stepTitle}>{t('callOurOrderDesk')}</Text>
-                      <Text style={styles.stepDescription}>{t('dialOurNumberDuringHours')}</Text>
-                    </View>
-                    <IconButton icon="phone" size={20} iconColor="#4CAF50" style={styles.stepIcon} />
-                  </View>
-
-                  <View style={styles.stepCard}>
-                    <View style={styles.stepNumber}>
-                      <Text style={styles.stepNumberText}>2</Text>
-                    </View>
-                    <View style={styles.stepContent}>
-                      <Text style={styles.stepTitle}>{t('provideYourDetails')}</Text>
-                      <Text style={styles.stepDescription}>{t('shareNameBusinessAddress')}</Text>
-                    </View>
-                    <IconButton icon="account" size={20} iconColor="#2196F3" style={styles.stepIcon} />
-                  </View>
-
-                  <View style={styles.stepCard}>
-                    <View style={styles.stepNumber}>
-                      <Text style={styles.stepNumberText}>3</Text>
-                    </View>
-                    <View style={styles.stepContent}>
-                      <Text style={styles.stepTitle}>{t('specifyProducts')}</Text>
-                      <Text style={styles.stepDescription}>{t('tellUsProductsQuantities')}</Text>
-                    </View>
-                    <IconButton icon="cart" size={20} iconColor="#FF9800" style={styles.stepIcon} />
-                  </View>
-
-                  <View style={styles.stepCard}>
-                    <View style={styles.stepNumber}>
-                      <Text style={styles.stepNumberText}>4</Text>
-                    </View>
-                    <View style={styles.stepContent}>
-                      <Text style={styles.stepTitle}>{t('confirmOrder')}</Text>
-                      <Text style={styles.stepDescription}>{t('reviewOrderConfirmPayment')}</Text>
-                    </View>
-                    <IconButton icon="check-circle" size={20} iconColor="#FF7D00" style={styles.stepIcon} />
-                  </View>
-                </View>
-              </View>
-
-              {/* Support Card - Premium Design */}
-              <View style={styles.supportCardContainer}>
-                <View style={styles.supportCard}>
-                  <View style={styles.supportHeader}>
-                    <View style={styles.supportIconContainer}>
-                      <IconButton icon="headphones" size={24} iconColor="#FF7D00" style={styles.supportIcon} />
-                    </View>
-                    <View style={styles.supportTextContainer}>
-                      <Text style={styles.supportTitle}>
-                        {t('needAssistance')}
-                      </Text>
-                      <Text style={styles.supportDescription}>
-                        {t('customerSupportReady')}
-                      </Text>
-                    </View>
-                  </View>
-                  <TouchableOpacity
-                    style={styles.supportButton}
-                    onPress={() => handleCall(SUPPORT_PHONE)}
-                    activeOpacity={0.7}
-                  >
-                    <LinearGradient
-                      colors={['#FF7D00', '#FFAB58']}
-                      start={{ x: 0, y: 0 }}
-                      end={{ x: 1, y: 0 }}
-                      style={styles.supportButtonGradient}
-                    >
-                      <IconButton icon="phone" size={18} iconColor="#FFFFFF" style={styles.supportButtonIcon} />
-                      <Text style={styles.supportButtonText}>{t('callCustomerSupport')}</Text>
-                      <IconButton icon="arrow-right" size={18} iconColor="#FFFFFF" style={styles.supportButtonArrow} />
-                    </LinearGradient>
-                  </TouchableOpacity>
-                </View>
-              </View>
-
-              {/* Extra padding view to ensure content is scrollable past the bottom nav */}
-              <View style={styles.bottomSpacer} />
+              {!deskOpen && (
+                <Text style={styles.closedHintText}>{t('closedHint')}</Text>
+              )}
             </View>
+
+            <View style={styles.separator} />
+
+            {/* AI entry: a white row with a cream icon well */}
+            <Pressable
+              style={styles.aiRow}
+              onPress={() => setIsAIMode(true)}
+              android_ripple={{ color: SF.cream2 }}
+              accessibilityRole="button"
+              accessibilityLabel={`${t('chatWithDai')}. ${t('meetDai')}`}
+              accessibilityHint={t('meetDaiDescription')}
+            >
+              <View style={styles.iconWell}>
+                <MaterialCommunityIcons name="robot-outline" size={28} color={SF.awning} />
+              </View>
+              <View style={styles.rowBody}>
+                <Text style={styles.rowTitle}>{t('meetDai')}</Text>
+                <Text style={styles.rowDescription}>{t('meetDaiDescription')}</Text>
+                <View style={styles.aiRowFooter}>
+                  <View style={styles.aiChip}>
+                    <Text style={styles.aiChipText}>{t('aiPowered')}</Text>
+                  </View>
+                  <Text style={styles.aiRowLink}>{t('chatWithDai')}</Text>
+                </View>
+              </View>
+              <MaterialCommunityIcons name="chevron-right" size={26} color={SF.awning} />
+            </Pressable>
+
+            <View style={styles.separator} />
+
+            {/* How it works: a real sequence, so the rows are numbered */}
+            <View style={styles.stepsSection}>
+              <DisplayText style={styles.sectionTitle} accessibilityRole="header">
+                {t('howToPlaceOrderByPhone')}
+              </DisplayText>
+              {STEPS.map((step, index) => (
+                <View key={step.title} style={[styles.stepRow, index > 0 && styles.stepRowDivider]}>
+                  <View style={styles.stepNumber}>
+                    <DisplayText style={styles.stepNumberText}>{index + 1}</DisplayText>
+                  </View>
+                  <View style={styles.rowBody}>
+                    <Text style={styles.stepTitle}>{t(step.title)}</Text>
+                    <Text style={styles.rowDescription}>{t(step.description)}</Text>
+                  </View>
+                </View>
+              ))}
+            </View>
+
+            <View style={styles.separator} />
+
+            {/* Support */}
+            <View style={styles.supportSection}>
+              <View style={styles.supportHeader}>
+                <View style={styles.iconWell}>
+                  <MaterialCommunityIcons name="headphones" size={26} color={SF.awning} />
+                </View>
+                <View style={styles.rowBody}>
+                  <Text style={styles.rowTitle}>{t('needAssistance')}</Text>
+                  <Text style={styles.rowDescription}>{t('customerSupportReady')}</Text>
+                </View>
+              </View>
+              <Pressable
+                style={styles.supportButton}
+                onPress={handleCall}
+                android_ripple={{ color: SF.cream2 }}
+                accessibilityRole="button"
+                accessibilityLabel={t('callCustomerSupport')}
+              >
+                <MaterialCommunityIcons name="phone-outline" size={22} color={SF.awning} />
+                <Text style={styles.supportButtonText}>{t('callCustomerSupport')}</Text>
+              </Pressable>
+            </View>
+
+            <View style={[styles.bottomSpacer, { height: SPACE.xl + insets.paddingBottom }]} />
           </ScrollView>
         )}
       </View>
@@ -1279,511 +1186,262 @@ export default function PhoneOrder() {
 const styles = StyleSheet.create({
   mainSafeArea: {
     flex: 1,
-    backgroundColor: '#F5F5F5',
+    backgroundColor: SF.paper,
   },
   safeAreaContainer: {
     flex: 1,
-    backgroundColor: '#F5F5F5',
+    backgroundColor: SF.paper,
   },
   header: {
-    height: 64,
+    backgroundColor: SF.saffron,
+    paddingHorizontal: SPACE.sm,
+    paddingBottom: SPACE.md,
+    zIndex: 2,
+  },
+  headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: '#FFFFFF',
-    paddingHorizontal: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: '#E0E0E0',
-    elevation: 0,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.05,
-    shadowRadius: 4,
+    gap: SPACE.xs,
   },
-  backButton: {
-    padding: 8,
-    marginLeft: -8,
+  headerIconButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerTitleBlock: {
+    flex: 1,
   },
   headerTitle: {
-    fontSize: 20,
-    fontWeight: '600',
-    color: '#37474F',
-    textAlign: 'center',
+    ...TYPE.title,
+    color: SF.cocoa,
   },
-  container: {
-    flex: 1,
-    backgroundColor: '#F5F5F5',
+  headerSubtitle: {
+    ...TYPE.meta,
+    color: SF.cocoa,
+  },
+  headerRoundButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
+    backgroundColor: SF.paper,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+    marginRight: SPACE.xs,
+  },
+  awning: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: -13,
   },
   scrollView: {
     flex: 1,
   },
   scrollViewContent: {
     flexGrow: 1,
-    paddingBottom: 100,
   },
-  content: {
-    padding: 20,
-  },
-  // Top Section - Order by Call & Meet Dai Together
-  topSection: {
-    marginBottom: 24,
-    gap: 16,
-  },
-  // Order by Call Card
-  orderCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    padding: 20,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.08,
-    shadowRadius: 12,
-    elevation: 4,
-    borderWidth: 1,
-    borderColor: '#F0F0F0',
-  },
-  orderCardHeader: {
-    flexDirection: 'row',
-    marginBottom: 16,
-  },
-  orderIconContainer: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    backgroundColor: '#FFF5E6',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 12,
-  },
-  orderIcon: {
-    margin: 0,
-  },
-  orderCardContent: {
-    flex: 1,
-  },
-  orderCardTitle: {
-    fontSize: 20,
-    fontWeight: '600',
-    color: '#37474F',
-    marginBottom: 4,
-    letterSpacing: -0.2,
-  },
-  orderCardSubtitle: {
-    fontSize: 14,
-    color: '#808080',
-    lineHeight: 20,
-  },
-  orderActionsRow: {
-    flexDirection: 'row',
-    gap: 12,
-    marginBottom: 12,
+  contactSection: {
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.xl + 4,
+    paddingBottom: SPACE.lg,
+    gap: SPACE.md,
   },
   callButton: {
-    flex: 1,
-    borderRadius: 12,
-    overflow: 'hidden',
-    shadowColor: '#FF7D00',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.2,
-    shadowRadius: 8,
-    elevation: 4,
-  },
-  callButtonGradient: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    minHeight: 48,
-  },
-  callButtonIcon: {
-    margin: 0,
-    marginRight: 8,
+    gap: SPACE.sm,
+    minHeight: 60,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.awning,
+    paddingHorizontal: SPACE.lg,
+    overflow: 'hidden',
   },
   callButtonText: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#FFFFFF',
-    letterSpacing: 0.3,
+    fontSize: 19,
+    lineHeight: 24,
+    color: SF.paper,
   },
-  whatsappButtonIcon: {
-    margin: 0,
-    marginRight: 8,
+  whatsappOrderButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: SPACE.sm,
+    minHeight: 60,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.paper,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    paddingHorizontal: SPACE.lg,
+    overflow: 'hidden',
   },
   whatsappButtonText: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#25D366',
-    letterSpacing: 0.3,
+    fontSize: 19,
+    lineHeight: 24,
+    color: SF.cocoa,
   },
   hoursRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: '#F0F0F0',
+    flexWrap: 'wrap',
+    gap: SPACE.sm,
   },
-  hoursIconSmall: {
-    margin: 0,
-    marginRight: 6,
+  openBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: SF.cream,
+    borderRadius: RADIUS.pill,
+    paddingHorizontal: SPACE.md,
+    paddingVertical: SPACE.xs + 1,
+  },
+  openBadgeText: {
+    ...TYPE.label,
   },
   hoursTextSmall: {
-    fontSize: 13,
-    color: '#808080',
-    fontWeight: '400',
+    ...TYPE.meta,
+    color: SF.ink2,
+    flexShrink: 1,
   },
-  // Meet Dai Card - Premium AI Feature Highlight
-  daiCardWrapper: {
-    borderRadius: 20,
-    overflow: 'hidden',
-    shadowColor: '#FF7D00',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.25,
-    shadowRadius: 16,
-    elevation: 8,
-    borderWidth: 2,
-    borderColor: '#FFE0B2',
+  closedHintText: {
+    ...TYPE.body,
+    color: SF.ink,
   },
-  daiCardGradient: {
-    borderRadius: 20,
+  separator: {
+    height: 6,
+    backgroundColor: SF.wash,
   },
-  daiCard: {
-    padding: 24,
-    borderRadius: 18,
-  },
-  daiBadge: {
+  aiRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    alignSelf: 'flex-start',
-    backgroundColor: '#FFFFFF',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 20,
-    marginBottom: 16,
-    borderWidth: 1,
-    borderColor: '#FFE0B2',
-    shadowColor: '#FF7D00',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.15,
-    shadowRadius: 4,
-    elevation: 2,
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.lg,
+    backgroundColor: SF.paper,
   },
-  daiBadgeIcon: {
-    margin: 0,
-    marginRight: 4,
-  },
-  daiBadgeText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#FF7D00',
-    letterSpacing: 0.5,
-    textTransform: 'uppercase',
-  },
-  daiCardHeader: {
-    flexDirection: 'row',
-    marginBottom: 20,
-  },
-  daiIconContainer: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    overflow: 'hidden',
-    marginRight: 16,
-    shadowColor: '#FF7D00',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    elevation: 6,
-  },
-  daiIconGradient: {
-    width: '100%',
-    height: '100%',
+  iconWell: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
     justifyContent: 'center',
-    alignItems: 'center',
+    marginRight: SPACE.md,
   },
-  daiIcon: {
-    margin: 0,
-  },
-  daiCardContent: {
+  rowBody: {
     flex: 1,
-    justifyContent: 'center',
+    marginRight: SPACE.sm,
   },
-  daiCardTitle: {
+  rowTitle: {
     fontSize: 17,
-    fontWeight: '700',
-    color: '#37474F',
-    marginBottom: 3,
-    letterSpacing: -0.2,
+    lineHeight: 22,
+    fontWeight: '600',
+    color: SF.cocoa,
   },
-  daiCardSubtitle: {
-    fontSize: 11,
-    color: '#808080',
-    lineHeight: 15,
+  rowDescription: {
+    fontSize: 15,
+    lineHeight: 21,
+    color: SF.ink,
+    marginTop: 2,
   },
-  daiButton: {
-    borderRadius: 14,
-    overflow: 'hidden',
-    shadowColor: '#FF7D00',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.3,
-    shadowRadius: 12,
-    elevation: 6,
-  },
-  daiButtonGradient: {
+  aiRowFooter: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 16,
-    paddingHorizontal: 20,
-    minHeight: 52,
+    flexWrap: 'wrap',
+    gap: SPACE.sm,
+    marginTop: SPACE.sm,
   },
-  daiButtonIcon: {
-    margin: 0,
-    marginRight: 10,
+  aiChip: {
+    backgroundColor: SF.cream,
+    borderRadius: RADIUS.pill,
+    paddingHorizontal: SPACE.sm + 2,
+    paddingVertical: 2,
   },
-  daiButtonText: {
+  aiChipText: {
+    ...TYPE.meta,
+    color: SF.cocoa,
+    fontWeight: '600',
+  },
+  aiRowLink: {
     fontSize: 16,
+    lineHeight: 22,
     fontWeight: '700',
-    color: '#FFFFFF',
-    letterSpacing: 0.5,
-    flex: 1,
-    textAlign: 'center',
+    color: SF.awning,
   },
-  daiButtonArrow: {
-    margin: 0,
-    marginLeft: 10,
-  },
-  // Comet Animation Styles
-  comet: {
-    position: 'absolute',
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    zIndex: 10,
-  },
-  cometGradient: {
-    width: '100%',
-    height: '100%',
-    borderRadius: 12,
-    opacity: 0.9,
-    shadowColor: '#FF7D00',
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.8,
-    shadowRadius: 8,
-    elevation: 4,
-  },
-  // Section Container
-  sectionContainer: {
-    marginBottom: 24,
+  stepsSection: {
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.lg,
+    paddingBottom: SPACE.sm,
   },
   sectionTitle: {
-    fontSize: 20,
-    fontWeight: '600',
-    color: '#37474F',
-    marginBottom: 16,
-    letterSpacing: -0.2,
+    ...TYPE.section,
+    color: SF.cocoa,
+    marginBottom: SPACE.sm,
   },
-  // Steps Container
-  stepsContainer: {
-    gap: 12,
-  },
-  stepCard: {
+  stepRow: {
     flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#FFFFFF',
-    padding: 16,
-    borderRadius: 12,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 6,
-    elevation: 2,
-    borderLeftWidth: 3,
-    borderLeftColor: '#FF7D00',
+    alignItems: 'flex-start',
+    paddingVertical: SPACE.md,
+  },
+  stepRowDivider: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: SF.line,
   },
   stepNumber: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: '#FF7D00',
-    justifyContent: 'center',
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: SF.cream,
     alignItems: 'center',
-    marginRight: 12,
+    justifyContent: 'center',
+    marginRight: SPACE.md,
   },
   stepNumberText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: '#FFFFFF',
-  },
-  stepContent: {
-    flex: 1,
-    marginRight: 8,
+    fontSize: 20,
+    lineHeight: 26,
+    color: SF.awning,
   },
   stepTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#37474F',
-    marginBottom: 3,
+    ...TYPE.bodyStrong,
+    color: SF.cocoa,
   },
-  stepDescription: {
-    fontSize: 13,
-    color: '#808080',
-    lineHeight: 18,
-  },
-  stepIcon: {
-    margin: 0,
-  },
-  // Support Card - Premium Design
-  supportCardContainer: {
-    marginBottom: 24,
+  supportSection: {
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.lg,
   },
   supportHeader: {
     flexDirection: 'row',
-    marginBottom: 16,
-  },
-  supportIconContainer: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    backgroundColor: '#FFF5E6',
-    justifyContent: 'center',
     alignItems: 'center',
-    marginRight: 12,
+    marginBottom: SPACE.md,
   },
-  supportIcon: {
-    margin: 0,
-  },
-  supportTextContainer: {
-    flex: 1,
-    justifyContent: 'center',
-  },
-  supportDescription: {
-    fontSize: 14,
-    color: '#808080',
-    lineHeight: 20,
-  },
-  supportButtonGradient: {
+  supportButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 14,
-    paddingHorizontal: 20,
-    minHeight: 48,
+    gap: SPACE.sm,
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.paper,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    paddingHorizontal: SPACE.lg,
+    overflow: 'hidden',
   },
   supportButtonText: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#FFFFFF',
-    flex: 1,
-    textAlign: 'center',
-    letterSpacing: 0.3,
-  },
-  supportButtonIcon: {
-    margin: 0,
-    marginRight: 8,
-  },
-  supportButtonArrow: {
-    margin: 0,
-    marginLeft: 8,
-  },
-  // Legacy styles (kept for compatibility)
-  headerBanner: {
-    height: 0,
-  },
-  bannerImage: {
-    display: 'none',
-  },
-  bannerOverlay: {
-    display: 'none',
-  },
-  bannerTitle: {
-    display: 'none',
-  },
-  bannerSubtitle: {
-    display: 'none',
-  },
-  callNowCard: {
-    display: 'none',
-  },
-  callNowTitle: {
-    display: 'none',
-  },
-  callNowDescription: {
-    display: 'none',
-  },
-  callButtonsRow: {
-    display: 'none',
-  },
-  callNowButton: {
-    display: 'none',
-  },
-  whatsappButton: {
-    display: 'none',
-  },
-  callNowButtonContent: {
-    display: 'none',
-  },
-  callNowButtonLabel: {
-    display: 'none',
-  },
-  callHours: {
-    display: 'none',
-  },
-  instructionCard: {
-    display: 'none',
-  },
-  instructionTitle: {
-    display: 'none',
-  },
-  listItem: {
-    display: 'none',
-  },
-  divider: {
-    display: 'none',
-  },
-  aiAgentCard: {
-    display: 'none',
-  },
-  aiAgentTitle: {
-    display: 'none',
-  },
-  aiAgentText: {
-    display: 'none',
-  },
-  aiAgentButton: {
-    display: 'none',
-  },
-  aiAgentButtonContent: {
-    paddingVertical: 4,
-  },
-  aiAgentButtonLabel: {
     fontSize: 16,
+    lineHeight: 22,
     fontWeight: '600',
-  },
-  supportCard: {
-    marginBottom: 16,
-    elevation: 2,
-    backgroundColor: '#EBF5FB',
-  },
-  supportTitle: {
-    marginBottom: 8,
-    fontWeight: '600',
-  },
-  supportText: {
-    marginBottom: 12,
-    color: '#555',
-  },
-  supportButton: {
-    marginTop: 8,
-    backgroundColor: '#2196F3',
+    color: SF.cocoa,
   },
   bottomSpacer: {
-    height: 120, // Increased height to ensure content is fully visible
+    height: SPACE.xl,
   },
   // AI Interface Styles
   aiContainer: {
     flex: 1,
-    backgroundColor: '#f5f5f5',
+    backgroundColor: SF.paper,
   },
   loadingContainer: {
     flex: 1,
@@ -1792,222 +1450,59 @@ const styles = StyleSheet.create({
     padding: 32,
   },
   loadingText: {
-    marginTop: 16,
-    fontSize: 16,
-    color: '#666',
+    ...TYPE.body,
+    color: SF.ink,
     textAlign: 'center',
+    marginTop: SPACE.md,
   },
-  aiKeyboardContainer: {
-    flex: 1,
-  },
-  conversationContainer: {
-    flex: 1,
-    paddingHorizontal: 16,
-  },
-  conversationContent: {
-    paddingTop: 8,
-    paddingBottom: 140, // Adequate padding for input area
-    flexGrow: 1,
-  },
-  welcomeContainer: {
+  authIconWell: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    backgroundColor: SF.cream,
     alignItems: 'center',
     justifyContent: 'center',
-    padding: 32,
-    marginTop: 50,
+    marginBottom: SPACE.md,
   },
-  welcomeText: {
-    textAlign: 'center',
-    fontSize: 16,
-    color: '#666',
-    marginTop: 16,
-    lineHeight: 24,
-  },
-  initializingContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 16,
-  },
-  initializingText: {
-    fontSize: 14,
-    color: '#666',
-    marginLeft: 8,
-  },
-  conversationItem: {
-    marginBottom: 12,
-  },
-  userMessage: {
-    alignItems: 'flex-end',
-  },
-  agentMessage: {
-    alignItems: 'flex-start',
-  },
-  messageBubble: {
-    maxWidth: '80%',
-    padding: 12,
-    borderRadius: 16,
-  },
-  userBubble: {
-    backgroundColor: '#667eea',
-    borderBottomRightRadius: 4,
-  },
-  agentBubble: {
-    backgroundColor: 'white',
-    borderBottomLeftRadius: 4,
-    elevation: 1,
-  },
-  transcriptBubble: {
-    opacity: 0.7,
-  },
-  messageText: {
-    fontSize: 16,
-    lineHeight: 20,
-  },
-  userText: {
-    color: 'white',
-  },
-  agentText: {
-    color: '#333',
-  },
-  messageTime: {
-    fontSize: 12,
-    opacity: 0.7,
-    marginTop: 4,
-  },
-  transcriptLabel: {
-    fontSize: 12,
-    color: 'white',
-    opacity: 0.8,
-    fontStyle: 'italic',
-    marginTop: 4,
-  },
-  processingText: {
-    fontSize: 14,
-    color: '#666',
-    marginLeft: 8,
-  },
-  cartCard: {
-    margin: 16,
-    elevation: 2,
-    marginBottom: 16,
-  },
-  cartTitle: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    marginBottom: 12,
-  },
-  cartItem: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 8,
-  },
-  cartItemInfo: {
-    flex: 1,
-  },
-  cartItemName: {
-    fontSize: 16,
-    fontWeight: '500',
-  },
-  cartItemDetails: {
-    fontSize: 14,
-    color: '#666',
-    marginTop: 2,
-  },
-  cartItemTotal: {
-    fontSize: 16,
-    fontWeight: 'bold',
-    color: '#667eea',
-  },
-  cartDivider: {
-    marginVertical: 8,
-  },
-  cartTotal: {
-    alignItems: 'flex-end',
-  },
-  cartTotalText: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    color: '#333',
-  },
-  inputContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 16,
-    backgroundColor: 'white',
-    borderTopWidth: 1,
-    borderTopColor: '#e0e0e0',
-    elevation: 8,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: -2 },
-    shadowOpacity: 0.15,
-    shadowRadius: 6,
-  },
-  voiceInputContainer: {
-    flex: 1,
-    alignItems: 'center',
-  },
-  micButton: {
-    marginBottom: 8,
-  },
-  micButtonInner: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    backgroundColor: '#667eea',
-    justifyContent: 'center',
-    alignItems: 'center',
-    elevation: 3,
-  },
-  micButtonActive: {
-    backgroundColor: '#FF5722',
-  },
-  micLabel: {
-    fontSize: 14,
-    color: '#666',
+  authTitle: {
+    ...TYPE.title,
+    color: SF.cocoa,
     textAlign: 'center',
   },
-  textInputContainer: {
-    flex: 1,
-    flexDirection: 'row',
+  authButton: {
+    alignSelf: 'stretch',
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.awning,
     alignItems: 'center',
-    backgroundColor: '#f5f5f5',
-    borderRadius: 20,
-    paddingHorizontal: 12,
-  },
-  textInput: {
-    flex: 1,
-    fontSize: 16,
-    paddingVertical: 8,
-    maxHeight: 100,
-  },
-  sendButton: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: '#667eea',
     justifyContent: 'center',
+    paddingHorizontal: SPACE.lg,
+    marginTop: SPACE.xl,
+    overflow: 'hidden',
+  },
+  authButtonText: {
+    ...TYPE.button,
+    color: SF.paper,
+  },
+  authSecondaryButton: {
+    alignSelf: 'stretch',
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.paper,
+    borderWidth: 1.5,
+    borderColor: SF.line,
     alignItems: 'center',
-    marginLeft: 8,
+    justifyContent: 'center',
+    paddingHorizontal: SPACE.lg,
+    marginTop: SPACE.md,
+    overflow: 'hidden',
   },
-  toggleButton: {
-    marginLeft: 12,
-    padding: 8,
+  authSecondaryButtonText: {
+    fontSize: 16,
+    lineHeight: 22,
+    fontWeight: '600',
+    color: SF.cocoa,
   },
-  headerActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  clearButton: {
-    marginRight: 4,
-  },
-  aiToggle: {
-    borderRadius: 20,
-    backgroundColor: '#f0f0f0',
-  },
-  aiToggleActive: {
-    backgroundColor: '#667eea',
-  },
-  // AI Transition Video Styles
   videoOverlay: {
     flex: 1,
     backgroundColor: 'transparent', // Transparent during intro to show home screen
@@ -2030,34 +1525,6 @@ const styles = StyleSheet.create({
     width: '100%',
     height: '100%',
   },
-  // Magical Animation Styles
-  circuitContainer: {
-    ...StyleSheet.absoluteFillObject,
-  },
-  circuitLine: {
-    position: 'absolute',
-    height: 1,
-    backgroundColor: '#00BCD4',
-    opacity: 0.3,
-  },
-  circuitLineVertical: {
-    position: 'absolute',
-    width: 1,
-    backgroundColor: '#00BCD4',
-    opacity: 0.3,
-  },
-  circuitNode: {
-    position: 'absolute',
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: '#4CAF50',
-    shadowColor: '#4CAF50',
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 1,
-    shadowRadius: 8,
-    elevation: 5,
-  },
   particle: {
     position: 'absolute',
     top: '50%',
@@ -2071,24 +1538,6 @@ const styles = StyleSheet.create({
     shadowRadius: 10,
     elevation: 5,
   },
-  centerGlow: {
-    position: 'absolute',
-    top: '50%',
-    left: '50%',
-    width: 200,
-    height: 200,
-    marginTop: -100,
-    marginLeft: -100,
-    borderRadius: 100,
-    backgroundColor: 'transparent',
-    borderWidth: 2,
-    borderColor: '#4CAF50',
-    shadowColor: '#4CAF50',
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.8,
-    shadowRadius: 40,
-    elevation: 10,
-  },
   movingRobot: {
     position: 'absolute',
     top: '50%',
@@ -2099,33 +1548,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     zIndex: 10,
   },
-  robotContainer: {
-    width: 100,
-    height: 100,
-    borderRadius: 50,
-    backgroundColor: 'rgba(76, 175, 80, 0.2)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    borderWidth: 2,
-    borderColor: '#4CAF50',
-  },
-  robotEmoji: {
-    fontSize: 50,
-  },
-  robotGlow: {
-    position: 'absolute',
-    width: 120,
-    height: 120,
-    borderRadius: 60,
-    backgroundColor: 'transparent',
-    borderWidth: 3,
-    borderColor: '#4CAF50',
-    shadowColor: '#4CAF50',
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 1,
-    shadowRadius: 20,
-    elevation: 10,
-  },
   introTextContainer: {
     position: 'absolute',
     bottom: 120,
@@ -2133,16 +1555,6 @@ const styles = StyleSheet.create({
     right: 0,
     alignItems: 'center',
     paddingHorizontal: 40,
-  },
-  introTitle: {
-    color: '#FFFFFF',
-    fontSize: 28,
-    fontWeight: '700',
-    textAlign: 'center',
-    textShadowColor: 'rgba(76, 175, 80, 0.8)',
-    textShadowOffset: { width: 0, height: 2 },
-    textShadowRadius: 15,
-    marginBottom: 8,
   },
   introSubtitle: {
     color: '#00BCD4',
@@ -2160,25 +1572,6 @@ const styles = StyleSheet.create({
     marginTop: 16,
     textShadowColor: 'rgba(76, 175, 80, 0.8)',
     textShadowOffset: { width: 0, height: 0 },
-    textShadowRadius: 10,
-  },
-  // Legacy intro styles (kept for backwards compatibility)
-  introContainer: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 40,
-  },
-  introEmoji: {
-    fontSize: 100,
-    marginBottom: 20,
-  },
-  introText: {
-    color: '#FFFFFF',
-    fontSize: 28,
-    fontWeight: '700',
-    textAlign: 'center',
-    textShadowColor: 'rgba(76, 175, 80, 0.6)',
-    textShadowOffset: { width: 0, height: 2 },
     textShadowRadius: 10,
   },
   robotGlowContainer: {

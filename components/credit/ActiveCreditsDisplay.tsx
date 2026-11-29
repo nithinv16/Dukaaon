@@ -1,11 +1,14 @@
 /**
  * ActiveCreditsDisplay - Component for displaying active credits
- * 
+ *
  * Implements Requirements 4.8:
  * - Show outstanding balance
- * - Display next payment date
+ * - Display next payment date (with a clear overdue warning)
  * - Show payment history
- * - Add prepayment option
+ *
+ * Prepayment: there is no real payment step for paying early yet
+ * (CreditService.makePrepayment used to record a fake 'success' row and now
+ * throws). Until a real flow exists the card asks the retailer to call support.
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
@@ -13,12 +16,11 @@ import {
   View,
   Text,
   StyleSheet,
-  TouchableOpacity,
+  Pressable,
   FlatList,
   ActivityIndicator,
   Alert,
   Modal,
-  TextInput,
   RefreshControl,
 } from 'react-native';
 import {
@@ -26,9 +28,15 @@ import {
   CreditPayment,
   CreditPaymentHistory,
   formatCurrency,
-  getRepaymentPeriodLabel,
 } from '../../services/credit/CreditService';
+import { ServiceError } from '../../services/errors';
 import { useAuthStore } from '../../store/auth';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { callSupport } from '../../constants/support';
+import { classifyError, translateNow, userFacingError, withTimeout } from '../../utils/userFacingError';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
+import { DisplayText } from '../shopfront/DisplayText';
 
 // ============================================================================
 // Type Definitions
@@ -43,6 +51,57 @@ interface CreditWithHistory extends CreditPayment {
   wholesalerName?: string;
 }
 
+// Plain words instead of finance jargon (EMI, p.a., mandate). Bundled
+// translations live in constants/translations/account.ts.
+const CREDIT_TEXTS = {
+  title: 'Your Credit',
+  subtitle: 'How much you owe and when to pay',
+  totalOutstanding: 'Total amount to pay',
+  activeCount: 'Active credits: {count}',
+  credit: 'Credit',
+  amountLeft: 'Amount left to pay',
+  paidOf: '{paid} paid out of {total}',
+  nextPaymentDate: 'Next payment date',
+  today: 'Today',
+  tomorrow: 'Tomorrow',
+  inDays: 'In {days} days',
+  amountToPay: 'Amount to pay',
+  everyDay: 'every day',
+  everyWeek: 'every week',
+  everyMonth: 'every month',
+  interestPerYear: 'Interest per year',
+  startedOn: 'Started on',
+  paymentHistory: 'Payment History',
+  payEarly: 'To pay early, call support',
+  overdue: 'Overdue by {days} days — please pay or call us',
+  callSupport: 'Call Support',
+  statusActive: 'Active',
+  statusPendingMandate: 'Auto-pay not set up yet',
+  statusCompleted: 'Fully paid',
+  statusDefaulted: 'Payment missed',
+  noActiveCredits: 'No Active Credits',
+  noActiveCreditsHint: 'You have no credit to repay right now.',
+  loading: 'Loading your credit...',
+  loadFailed: 'Could not load your credit details. Please try again.',
+  historyFailed: 'Could not load payment history. Please try again.',
+  retry: 'Retry',
+  error: 'Error',
+  close: 'Close',
+  noPayments: 'No payments recorded yet',
+  paid: 'Paid',
+  failed: 'Failed',
+  paymentPending: 'Payment pending',
+  notSet: 'Not set',
+};
+
+/** ServiceError.userMessage when it is a real message, else the standard plain wording. */
+function creditErrorMessage(error: unknown, fallbackEnglish: string): string {
+  if (classifyError(error) === 'other' && error instanceof ServiceError && error.userMessage) {
+    return translateNow(error.userMessage);
+  }
+  return userFacingError(error, fallbackEnglish);
+}
+
 // ============================================================================
 // Component
 // ============================================================================
@@ -51,41 +110,42 @@ export const ActiveCreditsDisplay: React.FC<ActiveCreditsDisplayProps> = ({
   onRefresh,
 }) => {
   const { user } = useAuthStore();
+  const { t } = useInstantTranslation(CREDIT_TEXTS);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [activeCredits, setActiveCredits] = useState<CreditWithHistory[]>([]);
   const [totalOutstanding, setTotalOutstanding] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  
-  // Prepayment modal state
-  const [prepaymentModalVisible, setPrepaymentModalVisible] = useState(false);
-  const [selectedCredit, setSelectedCredit] = useState<CreditWithHistory | null>(null);
-  const [prepaymentAmount, setPrepaymentAmount] = useState('');
-  const [processingPrepayment, setProcessingPrepayment] = useState(false);
-  
+
   // Payment history modal state
   const [historyModalVisible, setHistoryModalVisible] = useState(false);
   const [selectedCreditHistory, setSelectedCreditHistory] = useState<CreditPaymentHistory[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
 
-
   // Load active credits data
   const loadData = useCallback(async () => {
-    if (!user?.id) return;
+    if (!user?.id) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
 
     try {
+      setError(null);
       // Fetch active credits and total outstanding in parallel
-      const [credits, outstanding] = await Promise.all([
-        CreditService.getActiveCreditPayments(user.id),
-        CreditService.getTotalOutstanding(user.id),
-      ]);
+      const [credits, outstanding] = await withTimeout(
+        Promise.all([
+          CreditService.getActiveCreditPayments(user.id),
+          CreditService.getTotalOutstanding(user.id),
+        ]),
+        15000
+      );
 
       setActiveCredits(credits);
       setTotalOutstanding(outstanding);
-      setError(null);
     } catch (err) {
       console.error('[ActiveCreditsDisplay] Error loading data:', err);
-      setError('Failed to load credit information');
+      setError(creditErrorMessage(err, CREDIT_TEXTS.loadFailed));
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -106,72 +166,20 @@ export const ActiveCreditsDisplay: React.FC<ActiveCreditsDisplayProps> = ({
   const loadPaymentHistory = async (creditPaymentId: string) => {
     setLoadingHistory(true);
     try {
-      const history = await CreditService.getPaymentHistory(creditPaymentId);
+      const history = await withTimeout(CreditService.getPaymentHistory(creditPaymentId), 15000);
       setSelectedCreditHistory(history);
       setHistoryModalVisible(true);
     } catch (err) {
       console.error('[ActiveCreditsDisplay] Error loading history:', err);
-      Alert.alert('Error', 'Failed to load payment history');
+      Alert.alert(t.error, creditErrorMessage(err, CREDIT_TEXTS.historyFailed));
     } finally {
       setLoadingHistory(false);
     }
   };
 
-  // Handle prepayment
-  const handlePrepayment = async () => {
-    if (!selectedCredit) return;
-
-    const amount = parseFloat(prepaymentAmount);
-    if (isNaN(amount) || amount <= 0) {
-      Alert.alert('Invalid Amount', 'Please enter a valid amount');
-      return;
-    }
-
-    if (amount > selectedCredit.outstanding_amount) {
-      Alert.alert(
-        'Amount Too High',
-        `Maximum prepayment amount is ${formatCurrency(selectedCredit.outstanding_amount)}`
-      );
-      return;
-    }
-
-    setProcessingPrepayment(true);
-    try {
-      const result = await CreditService.makePrepayment(
-        selectedCredit.id,
-        amount,
-        `PREPAY-${Date.now()}`
-      );
-
-      if (result.success) {
-        Alert.alert(
-          'Prepayment Successful',
-          `Your prepayment of ${formatCurrency(amount)} has been processed. Remaining balance: ${formatCurrency(result.remainingBalance)}`,
-          [{ text: 'OK', onPress: () => {
-            setPrepaymentModalVisible(false);
-            setPrepaymentAmount('');
-            setSelectedCredit(null);
-            loadData();
-          }}]
-        );
-      }
-    } catch (err: any) {
-      Alert.alert('Prepayment Failed', err.message || 'Failed to process prepayment');
-    } finally {
-      setProcessingPrepayment(false);
-    }
-  };
-
-  // Open prepayment modal
-  const openPrepaymentModal = (credit: CreditWithHistory) => {
-    setSelectedCredit(credit);
-    setPrepaymentAmount('');
-    setPrepaymentModalVisible(true);
-  };
-
   // Format date for display
   const formatDate = (dateString: string | undefined) => {
-    if (!dateString) return 'N/A';
+    if (!dateString) return t.notSet;
     return new Date(dateString).toLocaleDateString('en-IN', {
       day: 'numeric',
       month: 'short',
@@ -179,38 +187,47 @@ export const ActiveCreditsDisplay: React.FC<ActiveCreditsDisplayProps> = ({
     });
   };
 
-  // Get status color
+  // Status chip colours: text on a light ground, all >= 4.5:1.
   const getStatusColor = (status: string) => {
     switch (status) {
       case 'active':
-        return '#4CAF50';
+        return SF.save;
       case 'pending_mandate':
-        return '#FF9800';
+        return SF.awning;
       case 'completed':
-        return '#2196F3';
+        return SF.save;
       case 'defaulted':
-        return '#F44336';
+        return SF.danger;
       default:
-        return '#757575';
+        return SF.ink2;
     }
   };
 
-  // Get status label
   const getStatusLabel = (status: string) => {
     switch (status) {
       case 'active':
-        return 'Active';
+        return t.statusActive;
       case 'pending_mandate':
-        return 'Pending Setup';
+        return t.statusPendingMandate;
       case 'completed':
-        return 'Completed';
+        return t.statusCompleted;
       case 'defaulted':
-        return 'Defaulted';
+        return t.statusDefaulted;
       default:
         return status;
     }
   };
 
+  const getPeriodLabel = (period: string) => {
+    switch (period) {
+      case 'daily':
+        return t.everyDay;
+      case 'weekly':
+        return t.everyWeek;
+      default:
+        return t.everyMonth;
+    }
+  };
 
   // Render total outstanding summary
   const renderSummary = () => {
@@ -218,109 +235,151 @@ export const ActiveCreditsDisplay: React.FC<ActiveCreditsDisplayProps> = ({
 
     return (
       <View style={styles.summaryContainer}>
-        <View style={styles.summaryCard}>
-          <Text style={styles.summaryLabel}>Total Outstanding</Text>
-          <Text style={styles.summaryValue}>{formatCurrency(totalOutstanding)}</Text>
-          <Text style={styles.summarySubtext}>
-            {activeCredits.length} active credit{activeCredits.length !== 1 ? 's' : ''}
-          </Text>
-        </View>
+        <Text style={styles.summaryLabel}>{t.totalOutstanding}</Text>
+        <DisplayText style={styles.summaryValue}>{formatCurrency(totalOutstanding)}</DisplayText>
+        <Text style={styles.summarySubtext}>
+          {t.activeCount.replace('{count}', String(activeCredits.length))}
+        </Text>
       </View>
     );
   };
 
   // Render individual credit item
-  const renderCreditItem = ({ item }: { item: CreditWithHistory }) => {
+  const renderCreditItem = ({ item, index }: { item: CreditWithHistory; index: number }) => {
     const daysUntilPayment = item.next_payment_date
       ? Math.ceil((new Date(item.next_payment_date).getTime() - Date.now()) / (1000 * 60 * 60 * 24))
       : null;
+    const isOverdue =
+      daysUntilPayment !== null &&
+      daysUntilPayment < 0 &&
+      item.outstanding_amount > 0 &&
+      item.status !== 'completed';
+    const paidAmount = item.total_repayment - item.outstanding_amount;
+    const paidPercent = item.total_repayment > 0
+      ? Math.max(0, Math.min(100, (paidAmount / item.total_repayment) * 100))
+      : 0;
+    const statusColor = getStatusColor(item.status);
 
     return (
-      <View style={styles.creditCard}>
+      <View style={[styles.creditItem, index > 0 && styles.creditItemDivider]}>
+        {/* Overdue warning stays red and comes first. */}
+        {isOverdue && (
+          <View style={styles.overdueBanner} accessibilityRole="alert">
+            <View style={styles.overdueRow}>
+              <MaterialCommunityIcons name="alert-circle" size={22} color={SF.paper} />
+              <Text style={styles.overdueText}>
+                {t.overdue.replace('{days}', String(Math.abs(daysUntilPayment!)))}
+              </Text>
+            </View>
+            <Pressable
+              style={styles.overdueCallButton}
+              android_ripple={{ color: SF.cream2 }}
+              onPress={callSupport}
+              accessibilityRole="button"
+              accessibilityLabel={t.callSupport}
+            >
+              <MaterialCommunityIcons name="phone" size={20} color={SF.danger} />
+              <DisplayText style={styles.overdueCallText}>{t.callSupport}</DisplayText>
+            </Pressable>
+          </View>
+        )}
+
         {/* Header with status */}
         <View style={styles.creditHeader}>
           <View style={styles.creditTitleContainer}>
-            <Text style={styles.creditTitle}>Credit Payment</Text>
+            <Text style={styles.creditTitle}>{item.wholesalerName || t.credit}</Text>
             <Text style={styles.creditId}>#{item.id.slice(0, 8)}</Text>
           </View>
-          <View style={[styles.statusBadge, { backgroundColor: getStatusColor(item.status) }]}>
-            <Text style={styles.statusText}>{getStatusLabel(item.status)}</Text>
+          <View style={[styles.statusBadge, item.status === 'pending_mandate' && styles.statusBadgeCream]}>
+            <Text style={[styles.statusText, { color: statusColor }]}>{getStatusLabel(item.status)}</Text>
           </View>
         </View>
 
         {/* Outstanding Balance */}
         <View style={styles.balanceContainer}>
-          <Text style={styles.balanceLabel}>Outstanding Balance</Text>
-          <Text style={styles.balanceValue}>{formatCurrency(item.outstanding_amount)}</Text>
+          <Text style={styles.balanceLabel}>{t.amountLeft}</Text>
+          <DisplayText style={styles.balanceValue}>{formatCurrency(item.outstanding_amount)}</DisplayText>
           <View style={styles.progressContainer}>
-            <View
-              style={[
-                styles.progressBar,
-                {
-                  width: `${((item.total_repayment - item.outstanding_amount) / item.total_repayment) * 100}%`,
-                },
-              ]}
-            />
+            <View style={[styles.progressBar, { width: `${paidPercent}%` }]} />
           </View>
           <Text style={styles.progressText}>
-            {formatCurrency(item.total_repayment - item.outstanding_amount)} of {formatCurrency(item.total_repayment)} paid
+            {t.paidOf
+              .replace('{paid}', formatCurrency(paidAmount))
+              .replace('{total}', formatCurrency(item.total_repayment))}
           </Text>
         </View>
 
         {/* Payment Details */}
         <View style={styles.detailsContainer}>
           <View style={styles.detailRow}>
-            <Text style={styles.detailLabel}>Next Payment</Text>
+            <Text style={styles.detailLabel}>{t.nextPaymentDate}</Text>
             <View style={styles.detailValueContainer}>
-              <Text style={styles.detailValue}>{formatDate(item.next_payment_date)}</Text>
+              <Text style={[styles.detailValue, isOverdue && { color: SF.danger }]}>
+                {formatDate(item.next_payment_date)}
+              </Text>
               {daysUntilPayment !== null && daysUntilPayment >= 0 && (
                 <Text style={[
                   styles.daysUntilPayment,
                   daysUntilPayment <= 3 && styles.daysUntilPaymentUrgent,
                 ]}>
-                  {daysUntilPayment === 0 ? 'Today' : 
-                   daysUntilPayment === 1 ? 'Tomorrow' : 
-                   `in ${daysUntilPayment} days`}
+                  {daysUntilPayment === 0 ? t.today :
+                   daysUntilPayment === 1 ? t.tomorrow :
+                   t.inDays.replace('{days}', String(daysUntilPayment))}
                 </Text>
               )}
             </View>
           </View>
 
           <View style={styles.detailRow}>
-            <Text style={styles.detailLabel}>EMI Amount</Text>
+            <Text style={styles.detailLabel}>{t.amountToPay}</Text>
             <Text style={styles.detailValue}>
-              {formatCurrency(item.emi_amount)} / {getRepaymentPeriodLabel(item.repayment_period).toLowerCase()}
+              <DisplayText style={styles.detailAmount}>{formatCurrency(item.emi_amount)}</DisplayText> {getPeriodLabel(item.repayment_period)}
             </Text>
           </View>
 
           <View style={styles.detailRow}>
-            <Text style={styles.detailLabel}>Interest Rate</Text>
-            <Text style={styles.detailValue}>{item.interest_rate}% p.a.</Text>
+            <Text style={styles.detailLabel}>{t.interestPerYear}</Text>
+            <Text style={styles.detailValue}>{item.interest_rate}%</Text>
           </View>
 
-          <View style={styles.detailRow}>
-            <Text style={styles.detailLabel}>Started On</Text>
+          <View style={[styles.detailRow, styles.detailRowLast]}>
+            <Text style={styles.detailLabel}>{t.startedOn}</Text>
             <Text style={styles.detailValue}>{formatDate(item.created_at)}</Text>
           </View>
         </View>
 
         {/* Action Buttons */}
         <View style={styles.actionsContainer}>
-          <TouchableOpacity
+          <Pressable
             style={styles.historyButton}
+            android_ripple={{ color: SF.cream2 }}
             onPress={() => loadPaymentHistory(item.id)}
             disabled={loadingHistory}
+            accessibilityRole="button"
+            accessibilityLabel={t.paymentHistory}
+            accessibilityState={{ busy: loadingHistory, disabled: loadingHistory }}
           >
-            <Text style={styles.historyButtonText}>📋 Payment History</Text>
-          </TouchableOpacity>
+            {loadingHistory ? (
+              <ActivityIndicator color={SF.awning} size="small" />
+            ) : (
+              <>
+                <MaterialCommunityIcons name="history" size={22} color={SF.awning} />
+                <Text style={styles.historyButtonText}>{t.paymentHistory}</Text>
+              </>
+            )}
+          </Pressable>
 
-          {item.status === 'active' && item.outstanding_amount > 0 && (
-            <TouchableOpacity
+          {item.status === 'active' && item.outstanding_amount > 0 && !isOverdue && (
+            <Pressable
               style={styles.prepayButton}
-              onPress={() => openPrepaymentModal(item)}
+              android_ripple={{ color: SF.cream2 }}
+              onPress={callSupport}
+              accessibilityRole="button"
+              accessibilityLabel={t.payEarly}
             >
-              <Text style={styles.prepayButtonText}>💰 Prepay</Text>
-            </TouchableOpacity>
+              <MaterialCommunityIcons name="phone-outline" size={22} color={SF.awning} />
+              <Text style={styles.prepayButtonText}>{t.payEarly}</Text>
+            </Pressable>
           )}
         </View>
       </View>
@@ -330,103 +389,22 @@ export const ActiveCreditsDisplay: React.FC<ActiveCreditsDisplayProps> = ({
   // Render empty state
   const renderEmptyState = () => (
     <View style={styles.emptyContainer}>
-      <Text style={styles.emptyIcon}>💳</Text>
-      <Text style={styles.emptyTitle}>No Active Credits</Text>
-      <Text style={styles.emptySubtext}>
-        You don't have any active credit payments.{'\n'}
-        Use "Pay to Wholesaler" to get started.
-      </Text>
+      <View style={styles.emptyWell}>
+        <MaterialCommunityIcons name="credit-card-outline" size={30} color={SF.awning} />
+      </View>
+      <DisplayText style={styles.emptyTitle}>{t.noActiveCredits}</DisplayText>
+      <Text style={styles.emptySubtext}>{t.noActiveCreditsHint}</Text>
     </View>
   );
 
+  const historyStatusLabel = (status: CreditPaymentHistory['status']) =>
+    status === 'success' ? t.paid : status === 'failed' ? t.failed : t.paymentPending;
 
-  // Render prepayment modal
-  const renderPrepaymentModal = () => (
-    <Modal
-      visible={prepaymentModalVisible}
-      transparent
-      animationType="slide"
-      onRequestClose={() => setPrepaymentModalVisible(false)}
-    >
-      <View style={styles.modalOverlay}>
-        <View style={styles.modalContent}>
-          <Text style={styles.modalTitle}>Make Prepayment</Text>
-          
-          {selectedCredit && (
-            <>
-              <View style={styles.modalInfoRow}>
-                <Text style={styles.modalInfoLabel}>Outstanding Balance</Text>
-                <Text style={styles.modalInfoValue}>
-                  {formatCurrency(selectedCredit.outstanding_amount)}
-                </Text>
-              </View>
+  const historyStatusIcon = (status: CreditPaymentHistory['status']) =>
+    status === 'success' ? 'check-circle' : status === 'failed' ? 'close-circle' : 'clock-outline';
 
-              <View style={styles.prepaymentInputContainer}>
-                <Text style={styles.prepaymentInputLabel}>Prepayment Amount</Text>
-                <View style={styles.prepaymentInputWrapper}>
-                  <Text style={styles.currencySymbol}>₹</Text>
-                  <TextInput
-                    style={styles.prepaymentInput}
-                    value={prepaymentAmount}
-                    onChangeText={(text) => setPrepaymentAmount(text.replace(/[^0-9.]/g, ''))}
-                    placeholder="0.00"
-                    placeholderTextColor="#999"
-                    keyboardType="decimal-pad"
-                    maxLength={10}
-                  />
-                </View>
-              </View>
-
-              {/* Quick amount buttons */}
-              <View style={styles.quickAmountContainer}>
-                {[
-                  { label: '25%', value: selectedCredit.outstanding_amount * 0.25 },
-                  { label: '50%', value: selectedCredit.outstanding_amount * 0.5 },
-                  { label: '100%', value: selectedCredit.outstanding_amount },
-                ].map((option) => (
-                  <TouchableOpacity
-                    key={option.label}
-                    style={styles.quickAmountButton}
-                    onPress={() => setPrepaymentAmount(option.value.toFixed(2))}
-                  >
-                    <Text style={styles.quickAmountText}>{option.label}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-
-              <View style={styles.modalActions}>
-                <TouchableOpacity
-                  style={styles.modalCancelButton}
-                  onPress={() => {
-                    setPrepaymentModalVisible(false);
-                    setPrepaymentAmount('');
-                    setSelectedCredit(null);
-                  }}
-                >
-                  <Text style={styles.modalCancelButtonText}>Cancel</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={[
-                    styles.modalConfirmButton,
-                    processingPrepayment && styles.modalConfirmButtonDisabled,
-                  ]}
-                  onPress={handlePrepayment}
-                  disabled={processingPrepayment}
-                >
-                  {processingPrepayment ? (
-                    <ActivityIndicator color="#FFFFFF" size="small" />
-                  ) : (
-                    <Text style={styles.modalConfirmButtonText}>Confirm Prepayment</Text>
-                  )}
-                </TouchableOpacity>
-              </View>
-            </>
-          )}
-        </View>
-      </View>
-    </Modal>
-  );
+  const historyStatusColor = (status: CreditPaymentHistory['status']) =>
+    status === 'success' ? SF.save : status === 'failed' ? SF.danger : SF.awning;
 
   // Render payment history modal
   const renderHistoryModal = () => (
@@ -439,18 +417,21 @@ export const ActiveCreditsDisplay: React.FC<ActiveCreditsDisplayProps> = ({
       <View style={styles.modalOverlay}>
         <View style={[styles.modalContent, styles.historyModalContent]}>
           <View style={styles.historyModalHeader}>
-            <Text style={styles.modalTitle}>Payment History</Text>
-            <TouchableOpacity
+            <DisplayText style={styles.modalTitle}>{t.paymentHistory}</DisplayText>
+            <Pressable
               style={styles.closeButton}
+              android_ripple={{ color: SF.cream2, borderless: true }}
               onPress={() => setHistoryModalVisible(false)}
+              accessibilityRole="button"
+              accessibilityLabel={t.close}
             >
-              <Text style={styles.closeButtonText}>✕</Text>
-            </TouchableOpacity>
+              <MaterialCommunityIcons name="close" size={26} color={SF.cocoa} />
+            </Pressable>
           </View>
 
           {selectedCreditHistory.length === 0 ? (
             <View style={styles.emptyHistoryContainer}>
-              <Text style={styles.emptyHistoryText}>No payments recorded yet</Text>
+              <Text style={styles.emptyHistoryText}>{t.noPayments}</Text>
             </View>
           ) : (
             <FlatList
@@ -459,19 +440,18 @@ export const ActiveCreditsDisplay: React.FC<ActiveCreditsDisplayProps> = ({
               renderItem={({ item }) => (
                 <View style={styles.historyItem}>
                   <View style={styles.historyItemLeft}>
-                    <Text style={styles.historyAmount}>{formatCurrency(item.amount)}</Text>
+                    <DisplayText style={styles.historyAmount}>{formatCurrency(item.amount)}</DisplayText>
                     <Text style={styles.historyDate}>{formatDate(item.payment_date)}</Text>
                   </View>
                   <View style={styles.historyItemRight}>
-                    <View style={[
-                      styles.historyStatusBadge,
-                      { backgroundColor: item.status === 'success' ? '#E8F5E9' : '#FFEBEE' },
-                    ]}>
-                      <Text style={[
-                        styles.historyStatusText,
-                        { color: item.status === 'success' ? '#2E7D32' : '#C62828' },
-                      ]}>
-                        {item.status === 'success' ? '✓ Paid' : '✗ Failed'}
+                    <View style={styles.historyStatusBadge}>
+                      <MaterialCommunityIcons
+                        name={historyStatusIcon(item.status)}
+                        size={16}
+                        color={historyStatusColor(item.status)}
+                      />
+                      <Text style={[styles.historyStatusText, { color: historyStatusColor(item.status) }]}>
+                        {historyStatusLabel(item.status)}
                       </Text>
                     </View>
                     {item.transaction_id && (
@@ -490,13 +470,12 @@ export const ActiveCreditsDisplay: React.FC<ActiveCreditsDisplayProps> = ({
     </Modal>
   );
 
-
   // Loading state
   if (loading) {
     return (
       <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color="#FF6B35" />
-        <Text style={styles.loadingText}>Loading active credits...</Text>
+        <ActivityIndicator size="large" color={SF.awning} />
+        <Text style={styles.loadingText}>{t.loading}</Text>
       </View>
     );
   }
@@ -506,19 +485,25 @@ export const ActiveCreditsDisplay: React.FC<ActiveCreditsDisplayProps> = ({
     return (
       <View style={styles.errorContainer}>
         <Text style={styles.errorText}>{error}</Text>
-        <TouchableOpacity style={styles.retryButton} onPress={loadData}>
-          <Text style={styles.retryButtonText}>Retry</Text>
-        </TouchableOpacity>
+        <Pressable
+          style={styles.retryButton}
+          android_ripple={{ color: 'rgba(255,255,255,0.25)' }}
+          onPress={() => {
+            setLoading(true);
+            loadData();
+          }}
+          accessibilityRole="button"
+        >
+          <DisplayText style={styles.retryButtonText}>{t.retry}</DisplayText>
+        </Pressable>
       </View>
     );
   }
 
   return (
     <View style={styles.container}>
-      <Text style={styles.sectionTitle}>📊 Active Credits</Text>
-      <Text style={styles.sectionSubtitle}>
-        Track your credit payments and make prepayments
-      </Text>
+      <DisplayText style={styles.sectionTitle} accessibilityRole="header">{t.title}</DisplayText>
+      <Text style={styles.sectionSubtitle}>{t.subtitle}</Text>
 
       {renderSummary()}
 
@@ -532,12 +517,11 @@ export const ActiveCreditsDisplay: React.FC<ActiveCreditsDisplayProps> = ({
           <RefreshControl
             refreshing={refreshing}
             onRefresh={handleRefresh}
-            colors={['#FF6B35']}
+            colors={[SF.awning]}
           />
         }
       />
 
-      {renderPrepaymentModal()}
       {renderHistoryModal()}
     </View>
   );
@@ -548,246 +532,301 @@ export const ActiveCreditsDisplay: React.FC<ActiveCreditsDisplayProps> = ({
 // ============================================================================
 
 const styles = StyleSheet.create({
+  // A plain section of the Loans screen (lists, not cards).
   container: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 12,
-    padding: 16,
-    marginVertical: 8,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 4,
-    elevation: 3,
+    backgroundColor: SF.paper,
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.lg,
+    paddingBottom: SPACE.sm,
   },
   loadingContainer: {
     padding: 40,
     alignItems: 'center',
   },
   loadingText: {
+    ...TYPE.body,
     marginTop: 12,
-    color: '#666',
-    fontSize: 14,
+    color: SF.ink2,
   },
   errorContainer: {
-    padding: 20,
+    padding: SPACE.xl,
     alignItems: 'center',
   },
   errorText: {
-    color: '#E53935',
-    fontSize: 14,
+    ...TYPE.body,
+    color: SF.danger,
     marginBottom: 12,
+    textAlign: 'center',
   },
   retryButton: {
-    backgroundColor: '#FF6B35',
-    paddingHorizontal: 20,
-    paddingVertical: 10,
-    borderRadius: 8,
+    backgroundColor: SF.awning,
+    paddingHorizontal: SPACE.xl,
+    minHeight: 52,
+    minWidth: 160,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: RADIUS.lg,
+    overflow: 'hidden',
   },
   retryButtonText: {
-    color: '#FFFFFF',
-    fontWeight: '600',
+    ...TYPE.button,
+    color: SF.paper,
   },
   sectionTitle: {
     fontSize: 20,
-    fontWeight: 'bold',
-    color: '#333',
-    marginBottom: 4,
+    lineHeight: 26,
+    color: SF.cocoa,
   },
   sectionSubtitle: {
-    fontSize: 14,
-    color: '#666',
-    marginBottom: 16,
+    ...TYPE.meta,
+    color: SF.ink2,
+    marginBottom: SPACE.md,
   },
   summaryContainer: {
-    marginBottom: 16,
-  },
-  summaryCard: {
-    backgroundColor: '#FFF3E0',
-    borderRadius: 12,
-    padding: 16,
-    alignItems: 'center',
-    borderLeftWidth: 4,
-    borderLeftColor: '#FF6B35',
+    backgroundColor: SF.cream,
+    borderRadius: RADIUS.lg,
+    padding: SPACE.lg,
+    marginBottom: SPACE.sm,
   },
   summaryLabel: {
-    fontSize: 14,
-    color: '#E65100',
-    marginBottom: 4,
+    ...TYPE.label,
+    color: SF.cocoa,
   },
   summaryValue: {
-    fontSize: 28,
-    fontWeight: 'bold',
-    color: '#E65100',
+    fontSize: 30,
+    lineHeight: 38,
+    color: SF.cocoa,
   },
   summarySubtext: {
-    fontSize: 12,
-    color: '#F57C00',
-    marginTop: 4,
+    ...TYPE.meta,
+    color: SF.ink,
   },
-  creditCard: {
-    backgroundColor: '#F9F9F9',
-    borderRadius: 12,
-    padding: 16,
-    marginBottom: 12,
-    borderWidth: 1,
-    borderColor: '#E0E0E0',
+  creditItem: {
+    paddingVertical: SPACE.lg,
+  },
+  creditItemDivider: {
+    borderTopWidth: 6,
+    borderTopColor: SF.wash,
+  },
+  overdueBanner: {
+    backgroundColor: SF.danger,
+    borderRadius: RADIUS.md,
+    padding: SPACE.md,
+    marginBottom: SPACE.md,
+  },
+  overdueRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    marginBottom: 10,
+  },
+  overdueText: {
+    ...TYPE.bodyStrong,
+    color: SF.paper,
+    flex: 1,
+    marginLeft: SPACE.sm,
+  },
+  overdueCallButton: {
+    backgroundColor: SF.paper,
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: SPACE.lg,
+    gap: SPACE.sm,
+    overflow: 'hidden',
+  },
+  overdueCallText: {
+    ...TYPE.button,
+    color: SF.danger,
   },
   creditHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 16,
+    alignItems: 'flex-start',
+    marginBottom: SPACE.md,
   },
   creditTitleContainer: {
     flex: 1,
+    marginRight: SPACE.sm,
   },
   creditTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#333',
+    ...TYPE.bodyStrong,
+    fontSize: 17,
+    color: SF.cocoa,
   },
   creditId: {
-    fontSize: 12,
-    color: '#999',
+    ...TYPE.meta,
+    color: SF.ink2,
     marginTop: 2,
   },
   statusBadge: {
     paddingHorizontal: 10,
     paddingVertical: 4,
-    borderRadius: 12,
+    borderRadius: RADIUS.sm,
+    backgroundColor: SF.wash,
+    maxWidth: '50%',
+  },
+  statusBadgeCream: {
+    backgroundColor: SF.cream,
   },
   statusText: {
-    color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: '600',
+    ...TYPE.label,
+    fontSize: 14,
   },
   balanceContainer: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 8,
-    padding: 12,
-    marginBottom: 12,
+    marginBottom: SPACE.sm,
   },
   balanceLabel: {
-    fontSize: 12,
-    color: '#666',
-    marginBottom: 4,
+    ...TYPE.meta,
+    color: SF.ink2,
   },
   balanceValue: {
-    fontSize: 24,
-    fontWeight: 'bold',
-    color: '#333',
-    marginBottom: 8,
+    fontSize: 26,
+    lineHeight: 32,
+    color: SF.cocoa,
+    marginBottom: SPACE.sm,
   },
   progressContainer: {
     height: 8,
-    backgroundColor: '#E0E0E0',
+    backgroundColor: SF.line,
     borderRadius: 4,
     overflow: 'hidden',
-    marginBottom: 4,
+    marginBottom: 6,
   },
   progressBar: {
     height: '100%',
-    backgroundColor: '#4CAF50',
+    backgroundColor: SF.save,
     borderRadius: 4,
   },
   progressText: {
-    fontSize: 11,
-    color: '#666',
+    ...TYPE.meta,
+    color: SF.ink2,
   },
   detailsContainer: {
-    marginBottom: 12,
+    marginBottom: SPACE.md,
   },
   detailRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: '#F0F0F0',
+    minHeight: 48,
+    paddingVertical: SPACE.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: SF.line,
+  },
+  detailRowLast: {
+    borderBottomWidth: 0,
   },
   detailLabel: {
-    fontSize: 14,
-    color: '#666',
+    ...TYPE.meta,
+    color: SF.ink2,
+    flex: 1,
+    marginRight: SPACE.sm,
   },
   detailValueContainer: {
     alignItems: 'flex-end',
   },
   detailValue: {
-    fontSize: 14,
-    fontWeight: '500',
-    color: '#333',
+    ...TYPE.bodyStrong,
+    color: SF.cocoa,
+    textAlign: 'right',
+    flexShrink: 1,
+  },
+  detailAmount: {
+    fontSize: 18,
+    lineHeight: 22,
+    color: SF.cocoa,
   },
   daysUntilPayment: {
-    fontSize: 11,
-    color: '#4CAF50',
+    ...TYPE.meta,
+    color: SF.save,
     marginTop: 2,
   },
   daysUntilPaymentUrgent: {
-    color: '#FF9800',
+    color: SF.awning,
+    fontWeight: '700',
   },
   actionsContainer: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    gap: 12,
+    gap: SPACE.sm,
   },
   historyButton: {
-    flex: 1,
-    backgroundColor: '#F5F5F5',
-    paddingVertical: 12,
-    borderRadius: 8,
+    backgroundColor: SF.paper,
+    minHeight: 52,
+    paddingVertical: 10,
+    paddingHorizontal: SPACE.md,
+    borderRadius: RADIUS.lg,
+    flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
-    borderColor: '#E0E0E0',
+    justifyContent: 'center',
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    gap: SPACE.sm,
+    overflow: 'hidden',
   },
   historyButtonText: {
-    color: '#666',
-    fontWeight: '500',
-    fontSize: 14,
+    ...TYPE.label,
+    fontSize: 16,
+    color: SF.cocoa,
   },
   prepayButton: {
-    flex: 1,
-    backgroundColor: '#FF6B35',
-    paddingVertical: 12,
-    borderRadius: 8,
+    backgroundColor: SF.paper,
+    minHeight: 52,
+    paddingVertical: 10,
+    paddingHorizontal: SPACE.md,
+    borderRadius: RADIUS.lg,
+    flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    gap: SPACE.sm,
+    overflow: 'hidden',
   },
   prepayButtonText: {
-    color: '#FFFFFF',
-    fontWeight: '600',
-    fontSize: 14,
+    ...TYPE.label,
+    fontSize: 16,
+    color: SF.cocoa,
+    textAlign: 'center',
+    flexShrink: 1,
   },
   emptyContainer: {
-    padding: 32,
+    paddingVertical: SPACE.xl,
     alignItems: 'center',
   },
-  emptyIcon: {
-    fontSize: 48,
-    marginBottom: 12,
+  emptyWell: {
+    width: 64,
+    height: 64,
+    borderRadius: RADIUS.xl,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: SPACE.md,
   },
   emptyTitle: {
     fontSize: 18,
-    fontWeight: '600',
-    color: '#333',
-    marginBottom: 8,
+    lineHeight: 24,
+    color: SF.cocoa,
+    marginBottom: 4,
   },
   emptySubtext: {
-    fontSize: 14,
-    color: '#666',
+    ...TYPE.body,
+    color: SF.ink2,
     textAlign: 'center',
-    lineHeight: 20,
   },
 
   // Modal styles
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    backgroundColor: 'rgba(46, 33, 29, 0.5)',
     justifyContent: 'flex-end',
   },
   modalContent: {
-    backgroundColor: '#FFFFFF',
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
-    padding: 20,
+    backgroundColor: SF.paper,
+    borderTopLeftRadius: RADIUS.xl,
+    borderTopRightRadius: RADIUS.xl,
+    padding: SPACE.lg,
+    paddingBottom: SPACE.xl,
     maxHeight: '80%',
   },
   historyModalContent: {
@@ -797,121 +836,19 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 16,
+    marginBottom: SPACE.sm,
   },
   modalTitle: {
     fontSize: 20,
-    fontWeight: 'bold',
-    color: '#333',
-    marginBottom: 16,
+    lineHeight: 26,
+    color: SF.cocoa,
+    flex: 1,
   },
   closeButton: {
-    padding: 8,
-  },
-  closeButtonText: {
-    fontSize: 20,
-    color: '#666',
-  },
-  modalInfoRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
+    minWidth: 48,
+    minHeight: 48,
     alignItems: 'center',
-    backgroundColor: '#F5F5F5',
-    padding: 12,
-    borderRadius: 8,
-    marginBottom: 16,
-  },
-  modalInfoLabel: {
-    fontSize: 14,
-    color: '#666',
-  },
-  modalInfoValue: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    color: '#333',
-  },
-  prepaymentInputContainer: {
-    marginBottom: 16,
-  },
-  prepaymentInputLabel: {
-    fontSize: 14,
-    fontWeight: '500',
-    color: '#666',
-    marginBottom: 8,
-  },
-  prepaymentInputWrapper: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderWidth: 2,
-    borderColor: '#E0E0E0',
-    borderRadius: 12,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    backgroundColor: '#FAFAFA',
-  },
-  currencySymbol: {
-    fontSize: 24,
-    fontWeight: 'bold',
-    color: '#333',
-    marginRight: 8,
-  },
-  prepaymentInput: {
-    flex: 1,
-    fontSize: 24,
-    fontWeight: 'bold',
-    color: '#333',
-    padding: 0,
-  },
-  quickAmountContainer: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 20,
-    gap: 12,
-  },
-  quickAmountButton: {
-    flex: 1,
-    paddingVertical: 10,
-    borderRadius: 8,
-    backgroundColor: '#F5F5F5',
-    alignItems: 'center',
-    borderWidth: 1,
-    borderColor: '#E0E0E0',
-  },
-  quickAmountText: {
-    fontSize: 14,
-    fontWeight: '500',
-    color: '#333',
-  },
-  modalActions: {
-    flexDirection: 'row',
-    gap: 12,
-  },
-  modalCancelButton: {
-    flex: 1,
-    paddingVertical: 14,
-    borderRadius: 12,
-    backgroundColor: '#F5F5F5',
-    alignItems: 'center',
-  },
-  modalCancelButtonText: {
-    color: '#666',
-    fontWeight: '600',
-    fontSize: 16,
-  },
-  modalConfirmButton: {
-    flex: 1,
-    paddingVertical: 14,
-    borderRadius: 12,
-    backgroundColor: '#FF6B35',
-    alignItems: 'center',
-  },
-  modalConfirmButtonDisabled: {
-    backgroundColor: '#CCC',
-  },
-  modalConfirmButtonText: {
-    color: '#FFFFFF',
-    fontWeight: '600',
-    fontSize: 16,
+    justifyContent: 'center',
   },
   // History modal styles
   historyList: {
@@ -921,38 +858,43 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#F0F0F0',
+    minHeight: 56,
+    paddingVertical: SPACE.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: SF.line,
   },
   historyItemLeft: {
     flex: 1,
   },
   historyAmount: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#333',
+    fontSize: 18,
+    lineHeight: 22,
+    color: SF.cocoa,
   },
   historyDate: {
-    fontSize: 12,
-    color: '#666',
+    ...TYPE.meta,
+    color: SF.ink2,
     marginTop: 2,
   },
   historyItemRight: {
     alignItems: 'flex-end',
   },
   historyStatusBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
     paddingHorizontal: 8,
     paddingVertical: 4,
-    borderRadius: 4,
+    borderRadius: RADIUS.sm,
+    backgroundColor: SF.wash,
   },
   historyStatusText: {
-    fontSize: 12,
-    fontWeight: '500',
+    ...TYPE.label,
+    fontSize: 14,
   },
   historyTransactionId: {
-    fontSize: 10,
-    color: '#999',
+    ...TYPE.meta,
+    color: SF.ink2,
     marginTop: 4,
   },
   emptyHistoryContainer: {
@@ -960,8 +902,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   emptyHistoryText: {
-    fontSize: 14,
-    color: '#666',
+    ...TYPE.body,
+    color: SF.ink2,
   },
 });
 

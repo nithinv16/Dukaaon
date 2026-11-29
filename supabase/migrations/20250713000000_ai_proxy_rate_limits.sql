@@ -41,19 +41,13 @@ LANGUAGE sql
 IMMUTABLE
 SET search_path = public
 AS $$
-    SELECT *
+    SELECT cfg.max_requests, cfg.window_seconds
     FROM (
         VALUES
-            -- Translation is called on nearly every screen and is heavily cached
-            -- client-side, so the ceiling is generous but still bounded.
-            ('ai-translate', 600, 3600),
-            -- OCR is user-initiated per photo and costs materially more per call.
-            ('ai-ocr',        60, 3600),
-            -- Bedrock conversation turns are the most expensive per call.
-            ('ai-chat',      120, 3600),
-            -- Order notifications: one call per placed order. A tight ceiling also
-            -- bounds how much outbound WhatsApp a compromised account can trigger.
-            ('notify-order-whatsapp', 60, 3600)
+            ('ai-translate'::text, 600, 3600),
+            ('ai-ocr'::text,       60, 3600),
+            ('ai-chat'::text,     120, 3600),
+            ('notify-order-whatsapp'::text, 60, 3600)
     ) AS cfg(function_name, max_requests, window_seconds)
     WHERE cfg.function_name = p_function
 
@@ -65,7 +59,7 @@ AS $$
     WHERE NOT EXISTS (
         SELECT 1
         FROM (
-            VALUES ('ai-translate'), ('ai-ocr'), ('ai-chat'), ('notify-order-whatsapp')
+            VALUES ('ai-translate'::text), ('ai-ocr'::text), ('ai-chat'::text), ('notify-order-whatsapp'::text)
         ) AS known(function_name)
         WHERE known.function_name = p_function
     )

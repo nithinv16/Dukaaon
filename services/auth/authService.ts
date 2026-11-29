@@ -147,10 +147,16 @@ export const getCurrentUser = async () => {
  */
 export const getUserProfile = async (userId: string) => {
   try {
+    // Filtered on `id`, not `user_id`. There is no `user_id` column on profiles —
+    // the primary key IS the auth user id (`id UUID PRIMARY KEY REFERENCES
+    // auth.users(id)`), verified against the live schema. So this query returned
+    // an undefined-column error on every call, which meant every caller
+    // (firebaseSupabaseSync, utils/authCheck) silently received no profile and
+    // fell through to its fallback path.
     const { data, error } = await supabase
       .from('profiles')
       .select('*')
-      .eq('user_id', userId)
+      .eq('id', userId)
       .maybeSingle();
       
     if (error) {

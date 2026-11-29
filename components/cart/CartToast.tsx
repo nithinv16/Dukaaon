@@ -1,68 +1,60 @@
 import React, { useEffect, useRef } from 'react';
-import { Animated, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useCartAnimation } from '../../contexts/CartAnimationContext';
-
-const TOAST_DURATION = 3000; // 3 seconds
-
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { useReducedMotion } from '../../hooks/useReducedMotion';
+import { MOTION, RADIUS, SF, SHADOW, SPACE, TYPE } from '../../constants/shopfront';
+const TEXTS = { tapToDismiss: 'Tap to dismiss' };
+/**
+ * Cart toast ("Item added to cart!", or an error). Cocoa ground with cream
+ * text; errors carry a danger icon. It slides down a little and fades in
+ * (DESIGN.md "Motion": short, decelerating, no bounce); under Reduce Motion it
+ * only fades.
+ */
 export default function CartToast() {
   const { toastMessage, toastType, hideToast } = useCartAnimation();
-  const slideAnim = useRef(new Animated.Value(-100)).current;
+  const { t } = useInstantTranslation(TEXTS);
+  const reduced = useReducedMotion();
+  const slideAnim = useRef(new Animated.Value(-24)).current;
   const opacityAnim = useRef(new Animated.Value(0)).current;
-  const progressAnim = useRef(new Animated.Value(1)).current;
-
   useEffect(() => {
     if (toastMessage) {
-      // Reset progress
-      progressAnim.setValue(1);
-      
-      // Slide in and fade in
+      slideAnim.setValue(reduced ? 0 : -24);
       Animated.parallel([
-        Animated.spring(slideAnim, {
+        Animated.timing(slideAnim, {
           toValue: 0,
-          friction: 8,
-          tension: 60,
+          duration: reduced ? 0 : MOTION.enter,
+          easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }),
         Animated.timing(opacityAnim, {
           toValue: 1,
-          duration: 200,
+          duration: MOTION.state,
+          easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }),
       ]).start();
-      
-      // Animate progress bar countdown
-      Animated.timing(progressAnim, {
-        toValue: 0,
-        duration: TOAST_DURATION,
-        useNativeDriver: false, // width animation needs native driver off
-      }).start();
     } else {
-      // Slide out and fade out
+      // Exits run faster than entrances.
       Animated.parallel([
         Animated.timing(slideAnim, {
-          toValue: -100,
-          duration: 200,
+          toValue: reduced ? 0 : -24,
+          duration: reduced ? 0 : MOTION.enter * MOTION.exitFactor,
+          easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }),
         Animated.timing(opacityAnim, {
           toValue: 0,
-          duration: 200,
+          duration: MOTION.state * MOTION.exitFactor,
+          easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }),
       ]).start();
     }
-  }, [toastMessage]);
-
+  }, [toastMessage, reduced, slideAnim, opacityAnim]);
   if (!toastMessage) return null;
-
   const isSuccess = toastType === 'success';
-  
-  const progressWidth = progressAnim.interpolate({
-    inputRange: [0, 1],
-    outputRange: ['0%', '100%'],
-  });
-
   return (
     <Animated.View
       style={[
@@ -72,106 +64,71 @@ export default function CartToast() {
           opacity: opacityAnim,
         },
       ]}
+      accessibilityLiveRegion="polite"
     >
-      <TouchableOpacity
-        style={[
-          styles.toast,
-          isSuccess ? styles.successToast : styles.errorToast,
-        ]}
+      <Pressable
+        style={styles.toast}
         onPress={hideToast}
-        activeOpacity={0.9}
+        android_ripple={{ color: 'rgba(255, 240, 217, 0.15)' }}
+        accessibilityRole="button"
+        accessibilityLabel={`${toastMessage}. ${t.tapToDismiss}`}
       >
-        <View style={styles.iconContainer}>
-          <Ionicons
-            name={isSuccess ? 'checkmark-circle' : 'alert-circle'}
-            size={24}
-            color="#fff"
-          />
+        <View style={[styles.iconContainer, isSuccess ? styles.iconSuccess : styles.iconError]}>
+          <MaterialCommunityIcons name={isSuccess ? 'check' : 'alert-circle-outline'} size={22} color={SF.paper} />
         </View>
         <View style={styles.textContainer}>
           <Text style={styles.message}>{toastMessage}</Text>
-          <Text style={styles.hint}>Tap to dismiss</Text>
+          <Text style={styles.hint}>{t.tapToDismiss}</Text>
         </View>
-        <View style={styles.progressBar}>
-          <Animated.View 
-            style={[
-              styles.progress, 
-              isSuccess ? styles.successProgress : styles.errorProgress,
-              { width: progressWidth }
-            ]} 
-          />
-        </View>
-      </TouchableOpacity>
+      </Pressable>
     </Animated.View>
   );
 }
-
 const styles = StyleSheet.create({
   container: {
     position: 'absolute',
     top: 50,
-    left: 16,
-    right: 16,
+    left: SPACE.lg,
+    right: SPACE.lg,
     zIndex: 10000,
     elevation: 10000,
   },
   toast: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 16,
-    borderRadius: 16,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.2,
-    shadowRadius: 8,
-    elevation: 8,
+    paddingVertical: SPACE.md,
+    paddingHorizontal: 14,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.cocoa,
     overflow: 'hidden',
-  },
-  successToast: {
-    backgroundColor: '#1B5E20',
-  },
-  errorToast: {
-    backgroundColor: '#B71C1C',
+    ...SHADOW.floating,
   },
   iconContainer: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    width: 36,
+    height: 36,
+    borderRadius: 18,
     justifyContent: 'center',
     alignItems: 'center',
-    marginRight: 12,
+    marginRight: SPACE.md,
+  },
+  iconSuccess: {
+    backgroundColor: SF.save,
+  },
+  iconError: {
+    backgroundColor: SF.danger,
   },
   textContainer: {
     flex: 1,
   },
   message: {
-    color: '#fff',
+    ...TYPE.label,
     fontSize: 16,
-    fontWeight: '600',
+    lineHeight: 22,
+    color: SF.onCocoa,
   },
   hint: {
-    color: 'rgba(255, 255, 255, 0.7)',
-    fontSize: 12,
+    ...TYPE.meta,
+    color: SF.onCocoa2,
     marginTop: 2,
   },
-  progressBar: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
-    height: 3,
-    backgroundColor: 'rgba(255, 255, 255, 0.2)',
-  },
-  progress: {
-    height: '100%',
-    width: '100%',
-  },
-  successProgress: {
-    backgroundColor: '#4CAF50',
-  },
-  errorProgress: {
-    backgroundColor: '#EF5350',
-  },
 });
-

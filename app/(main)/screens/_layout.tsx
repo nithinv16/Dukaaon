@@ -1,6 +1,7 @@
 import React from 'react';
 import { Stack } from 'expo-router';
 import CartIcon from '../../../components/CartIcon';
+import { translateNow } from '../../../utils/userFacingError';
 
 export default function ScreenLayout() {
   return (
@@ -40,7 +41,7 @@ export default function ScreenLayout() {
         name="product/[id]" 
         options={{
           headerShown: true,
-          title: 'Product Details',
+          title: translateNow('Product Details'),
           headerBackTitle: 'Back'
         }}
       />

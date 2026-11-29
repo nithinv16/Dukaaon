@@ -8,10 +8,11 @@ try {
     println "Failed with full path: $e"
 }
 
-println "Testing with 'node'"
+println "Testing with 'node' (fallback check)"
 try {
-    def result = ["node", "--version"].execute(null, rootDir).text.trim()
+    def nodeFallback = ["/usr/local/bin/node", "/opt/homebrew/bin/node"].find { new File(it).exists() } ?: "node"
+    def result = [nodeFallback, "--version"].execute(null, rootDir).text.trim()
     println "Result: $result"
 } catch (e) {
-    println "Failed with 'node': $e"
+    println "Failed with fallback: $e"
 }

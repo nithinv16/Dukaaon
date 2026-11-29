@@ -12,10 +12,52 @@ import {
   Switch,
   Dimensions,
 } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { Button, Chip } from 'react-native-paper';
 import GoogleCloudVisionOCRService, { OCRResultWithTranslation } from '../../services/googleCloud/visionOCRService';
 import { useTranslation } from '../../contexts/LanguageContext';
+import { AiProxyError } from '../../services/ai/aiProxyClient';
+import { translateNow } from '../../utils/userFacingError';
+
+/**
+ * Turn an OCR failure into a message a shopkeeper can act on.
+ *
+ * The ai-ocr edge function returns specific codes (UNREADABLE_IMAGE,
+ * IMAGE_TOO_LARGE, RATE_LIMITED, PROVIDER_TIMEOUT, etc.). Without this mapping the
+ * scanner showed "An unexpected error occurred" for everything — including the
+ * generic supabase-js fallback "Edge Function returned a non-2xx status code",
+ * which tells the user nothing.
+ */
+function describeOcrError(error: unknown): string {
+  if (error instanceof AiProxyError) {
+    switch (error.code) {
+      case 'UNREADABLE_IMAGE':
+        return 'That image was too blurry or unclear to read. Try again with better lighting and a steady hand.';
+      case 'IMAGE_TOO_LARGE':
+        return 'That image is too large. Please try again.';
+      case 'RATE_LIMITED':
+        return "You've scanned a lot in a short time. Please wait a moment and try again.";
+      case 'PROVIDER_TIMEOUT':
+        return 'Reading the image took too long. Please check your connection and try again.';
+      case 'AWS_UNCONFIGURED':
+      case 'PROVIDER_ERROR':
+        return 'The scanning service is temporarily unavailable. Please try again later.';
+      case 'UNAUTHORIZED':
+        return 'Your session has expired. Please sign in again and retry.';
+      default:
+        // A real, specific message from the server is more useful than a generic
+        // one; only fall back when it is the opaque supabase-js default.
+        if (
+          error.message &&
+          !error.message.toLowerCase().includes('non-2xx')
+        ) {
+          return error.message;
+        }
+        return 'Could not read the image. Please try again.';
+    }
+  }
+  return 'An unexpected error occurred while processing the image. Please try again.';
+}
 
 interface OCRResponse {
   success: boolean;
@@ -46,6 +88,10 @@ interface OCRScannerProps {
   compact?: boolean;
   enableTranslation?: boolean;
   autoTranslate?: boolean;
+  /** Icon colour for the compact button (defaults to grey). */
+  iconColor?: string;
+  /** Extra touch area around the compact button. */
+  hitSlop?: number;
 }
 
 const OCRScanner: React.FC<OCRScannerProps> = ({
@@ -56,6 +102,8 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
   showModal = true,
   isFloating = false,
   compact = false,
+  iconColor,
+  hitSlop,
   enableTranslation = true,
   autoTranslate = true,
 }) => {
@@ -128,7 +176,7 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
       }
       
       if (!imageUri) {
-        Alert.alert('Error', 'No image selected');
+        Alert.alert('', translateNow('No image selected'));
         return;
       }
       
@@ -186,26 +234,22 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
               : primaryResult.translatedText?.translatedText || '';
               
             Alert.alert(
-              'Text Extracted',
-              `Extracted: "${primaryResult.text}"${translatedTextString ? `\nTranslated: "${translatedTextString}"` : ''}`,
-              [{ text: 'OK' }]
+              translateNow('Text Extracted'),
+              `"${primaryResult.text}"${translatedTextString ? `\n"${translatedTextString}"` : ''}`,
+              [{ text: translateNow('OK') }]
             );
           }
         }
       } else {
         Alert.alert(
-          'OCR Error',
-          'No text detected in the image. Please try again.',
-          [{ text: 'OK' }]
+          '',
+          translateNow('No text detected in the image. Please try again.'),
+          [{ text: translateNow('OK') }]
         );
       }
     } catch (error) {
       console.error('OCR error:', error);
-      Alert.alert(
-        'OCR Error',
-        'An unexpected error occurred while processing the image. Please try again.',
-        [{ text: 'OK' }]
-      );
+      Alert.alert('', translateNow(describeOcrError(error)), [{ text: translateNow('OK') }]);
     } finally {
       setIsProcessing(false);
     }
@@ -287,26 +331,24 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
           } else {
             // Show quick alert if no search callback provided
             Alert.alert(
-              'Text Extracted',
-              `Extracted: "${result.extractedText}"`,
-              [{ text: 'OK' }]
+              translateNow('Text Extracted'),
+              `"${result.extractedText}"`,
+              [{ text: translateNow('OK') }]
             );
           }
         }
       } else if (result && !result.success) {
+        // result.error is technical English; log it and show a plain message.
+        console.error('OCR failed:', result.error);
         Alert.alert(
-          'OCR Error',
-          result.error || 'Failed to extract text from image. Please try again.',
-          [{ text: 'OK' }]
+          '',
+          translateNow('Could not read the image. Please try again.'),
+          [{ text: translateNow('OK') }]
         );
       }
     } catch (error) {
       console.error('OCR error:', error);
-      Alert.alert(
-        'OCR Error',
-        'An unexpected error occurred while processing the image. Please try again.',
-        [{ text: 'OK' }]
-      );
+      Alert.alert('', translateNow(describeOcrError(error)), [{ text: translateNow('OK') }]);
     } finally {
       setIsProcessing(false);
     }
@@ -456,12 +498,14 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
           onPress={handleOCRPress}
           disabled={isProcessing}
           activeOpacity={0.7}
+          accessibilityRole="button"
+          accessibilityLabel={translateNow(buttonText)}
         >
           {isProcessing ? (
             <ActivityIndicator size={24} color="#FFFFFF" />
           ) : (
-            <Ionicons 
-              name="camera" 
+            <MaterialCommunityIcons
+              name="camera-outline"
               size={28} 
               color="#FFFFFF" 
             />
@@ -473,14 +517,17 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
           onPress={handleOCRPress}
           disabled={isProcessing}
           activeOpacity={0.7}
+          hitSlop={hitSlop}
+          accessibilityRole="button"
+          accessibilityLabel={translateNow(buttonText)}
         >
           {isProcessing ? (
-            <ActivityIndicator size={18} color="#FFFFFF" />
+            <ActivityIndicator size={18} color={iconColor ?? "#666"} />
           ) : (
-            <Ionicons 
-              name="camera" 
-              size={20} 
-              color="#666" 
+            <MaterialCommunityIcons
+              name="camera-outline"
+              size={22} 
+              color={iconColor ?? "#666"} 
             />
           )}
         </TouchableOpacity>
@@ -494,14 +541,14 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
           {isProcessing ? (
             <ActivityIndicator size={18} color="#FFFFFF" />
           ) : (
-            <Ionicons 
-              name="camera" 
+            <MaterialCommunityIcons
+              name="camera-outline"
               size={18} 
               color="#FFFFFF" 
             />
           )}
           <Text style={styles.ocrButtonText}>
-            {isProcessing ? 'Processing...' : buttonText}
+            {isProcessing ? translateNow('Working…') : translateNow(buttonText)}
           </Text>
         </TouchableOpacity>
       )}
@@ -517,7 +564,7 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
             <View style={styles.modalCard}>
               <View style={styles.modalContent}>
                 <View style={styles.modalHeader}>
-                  <Text style={styles.modalTitle}>Scan & Search</Text>
+                  <Text style={styles.modalTitle}>{translateNow('Scan & Search')}</Text>
                   <TouchableOpacity onPress={closeModal} style={styles.closeButton}>
                     <Ionicons name="close" size={24} color="#666" />
                   </TouchableOpacity>
@@ -556,7 +603,7 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                 {isProcessing && (
                   <View style={styles.processingContainer}>
                     <ActivityIndicator size="large" color="#2196F3" />
-                    <Text style={styles.processingText}>Processing image...</Text>
+                    <Text style={styles.processingText}>{translateNow('Reading the picture...')}</Text>
                     <Text style={styles.processingSubtext}>
                       Extracting text using Google Cloud Vision
                     </Text>
@@ -566,7 +613,7 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                 {extractedText && ocrResults && (
                   <View style={styles.resultsContainer}>
                     <View style={styles.resultHeader}>
-                      <Text style={styles.resultTitle}>Extracted Text</Text>
+                      <Text style={styles.resultTitle}>{translateNow('Text found')}</Text>
                       {ocrResults.language && (
                         <Chip style={styles.languageChip}>
                           {(ocrResults.language || 'AUTO').toUpperCase()}
@@ -592,11 +639,11 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                           </View>
                           
                           <View style={styles.translationToggle}>
-                            <Text style={styles.toggleLabel}>Auto-translate for search:</Text>
+                            <Text style={styles.toggleLabel}>{translateNow('Translate for search')}</Text>
                             <Switch
                               value={translationEnabled}
                               onValueChange={setTranslationEnabled}
-                              trackColor={{ false: '#e0e0e0', true: '#FF7D00' }}
+                              trackColor={{ false: '#e0e0e0', true: '#C43A00' }}
                               thumbColor={translationEnabled ? '#FFFFFF' : '#f4f3f4'}
                             />
                           </View>
@@ -610,7 +657,7 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                               disabled={isTranslating}
                               loading={isTranslating}
                             >
-                              {isTranslating ? 'Translating...' : `Translate to ${currentLanguage === 'en' ? 'English' : (currentLanguage || 'EN').toUpperCase()}`}
+                              {isTranslating ? translateNow('Working…') : translateNow('Translate')}
                             </Button>
                           )}
                         </View>
@@ -638,8 +685,8 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                           value={editableText}
                           onChangeText={setEditableText}
                           multiline
-                          placeholder="Edit extracted text here..."
-                          placeholderTextColor="#999"
+                          placeholder={translateNow('You can correct the text here')}
+                          placeholderTextColor="#555555"
                           textAlignVertical="top"
                         />
                       </View>
@@ -648,7 +695,7 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                       {showTranslation && translatedText && (
                         <View style={styles.translationContainer}>
                           <View style={styles.translationHeader}>
-                            <Text style={styles.translationTitle}>English Translation</Text>
+                            <Text style={styles.translationTitle}>{translateNow('In English:')}</Text>
                             <Chip style={styles.translationChip}>
                               EN
                             </Chip>
@@ -680,7 +727,7 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                           icon="magnify"
                           disabled={!editableText.trim()}
                         >
-                          {translationEnabled && needsTranslation ? 'Smart Search' : 'Search'}
+                          {translateNow('Search')}
                         </Button>
                       )}
                     </View>
@@ -699,7 +746,7 @@ const createStyles = (screenWidth: number, screenHeight: number) => StyleSheet.c
   ocrButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#FF7D00',
+    backgroundColor: '#C43A00',
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderRadius: 10,
@@ -848,7 +895,7 @@ const createStyles = (screenWidth: number, screenHeight: number) => StyleSheet.c
     width: 56,
     height: 56,
     borderRadius: 28,
-    backgroundColor: '#FF7D00',
+    backgroundColor: '#C43A00',
     justifyContent: 'center',
     alignItems: 'center',
     elevation: 6,
@@ -861,9 +908,9 @@ const createStyles = (screenWidth: number, screenHeight: number) => StyleSheet.c
     shadowRadius: 4.65,
   },
   compactButton: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 48,
+    height: 48,
+    borderRadius: 24,
     backgroundColor: '#f8f9fa',
     justifyContent: 'center',
     alignItems: 'center',
@@ -895,7 +942,7 @@ const createStyles = (screenWidth: number, screenHeight: number) => StyleSheet.c
     flex: 1,
   },
   translateButton: {
-    borderColor: '#FF7D00',
+    borderColor: '#C43A00',
   },
   translationContainer: {
     backgroundColor: '#e8f5e8',

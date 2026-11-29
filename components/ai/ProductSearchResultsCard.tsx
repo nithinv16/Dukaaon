@@ -8,10 +8,15 @@ import {
     ScrollView,
     Image,
     Animated,
+    Easing,
+    Alert,
+    ActivityIndicator,
 } from 'react-native';
-import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
+import { DisplayText } from '../shopfront/DisplayText';
+import { successHaptic } from '../../utils/haptics';
 
 // Original texts for translation
 const ORIGINAL_TEXTS = {
@@ -28,6 +33,14 @@ const ORIGINAL_TEXTS = {
     orderPlaced: '✓ Order Placed Successfully!',
     addedToCart: '✓ Added to Cart!',
     viewMoreOptions: 'View More Options',
+    hideItem: 'Hide this item',
+    decrease: 'Decrease quantity',
+    increase: 'Increase quantity',
+    addFailed: 'Could not add to cart. Please try again.',
+    orderFailed: 'Could not place your order. Please try again.',
+    placeOrderQuestion: 'Place this order?',
+    placeOrderDetails: 'Items: {count}. Total: ₹{total}.',
+    cancel: 'Cancel',
 };
 
 // Types
@@ -51,23 +64,24 @@ export interface ProductSearchResult {
 interface ProductSearchResultsCardProps {
     products: ProductSearchResult[];
     searchQuery?: string;
-    onSelectProduct: (product: ProductSearchResult, quantity: number) => void;
-    onPlaceOrder?: (items: Array<{ product: ProductSearchResult; quantity: number }>) => void;
+    /** Resolve false (or throw) when adding failed, so the card can say so. */
+    onSelectProduct: (product: ProductSearchResult, quantity: number) => Promise<boolean | void> | boolean | void;
+    /** Resolve false (or throw) when the order was not placed. */
+    onPlaceOrder?: (items: Array<{ product: ProductSearchResult; quantity: number }>) => Promise<boolean | void> | boolean | void;
     onViewMore?: () => void;
     isLoading?: boolean;
 }
 
-const COLORS = {
-    orange: '#FF7D00',
-    lightOrange: '#FFA64D',
-    white: '#FFFFFF',
-    offWhite: '#F8F9FA',
-    darkBlueGrey: '#1E2A3A',
-    grey: '#8E8E93',
-    lightGrey: '#E5E5EA',
-    success: '#34C759',
-    danger: '#FF3B30',
-};
+// Runs the parent's async handler; false or a throw means it failed.
+async function runHandler(fn: () => Promise<boolean | void> | boolean | void): Promise<boolean> {
+    try {
+        const result = await fn();
+        return result !== false;
+    } catch (error) {
+        console.error('[ProductSearchResultsCard] Action failed:', error);
+        return false;
+    }
+}
 
 const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
     products,
@@ -82,6 +96,9 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
     const [visibleProducts, setVisibleProducts] = useState<ProductSearchResult[]>(products);
     const [actionCompleted, setActionCompleted] = useState<'cart' | 'order' | null>(null);
     const [translatedNames, setTranslatedNames] = useState<{ [key: string]: string }>({});
+    const [busy, setBusy] = useState<string | null>(null); // product id, 'all' or 'order'
+    const [addedIds, setAddedIds] = useState<{ [key: string]: boolean }>({});
+    const [errorText, setErrorText] = useState<string | null>(null);
 
     // Animation values
     const buttonOpacity = useRef(new Animated.Value(1)).current;
@@ -106,6 +123,8 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
         setVisibleProducts(products);
         // Reset action state when products change
         setActionCompleted(null);
+        setAddedIds({});
+        setErrorText(null);
         buttonOpacity.setValue(1);
         successOpacity.setValue(0);
         successScale.setValue(0.5);
@@ -114,6 +133,7 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
     // Animate success state
     const animateSuccess = (type: 'cart' | 'order') => {
         setActionCompleted(type);
+        successHaptic();
 
         // Fade out buttons
         Animated.timing(buttonOpacity, {
@@ -129,10 +149,10 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
                 duration: 400,
                 useNativeDriver: true,
             }),
-            Animated.spring(successScale, {
+            Animated.timing(successScale, {
                 toValue: 1,
-                friction: 8,
-                tension: 40,
+                duration: 200,
+                easing: Easing.out(Easing.cubic),
                 useNativeDriver: true,
             }),
         ]).start();
@@ -197,35 +217,75 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
         setVisibleProducts(prev => prev.filter(item => item.id !== id));
     };
 
-    // Handle add to cart (single product)
-    const handleAddToCart = (product: ProductSearchResult) => {
-        if (actionCompleted) return; // Prevent multiple actions
-        const quantity = quantities[product.id] || product.min_quantity || 1;
-        onSelectProduct(product, quantity);
-        // Note: Single product add doesn't fade out the whole card
+    const quantityFor = (product: ProductSearchResult) =>
+        Math.max(product.min_quantity || 1, quantities[product.id] || 0);
+
+    // Handle add to cart (single product). Success is shown only after it really worked.
+    const handleAddToCart = async (product: ProductSearchResult) => {
+        if (actionCompleted || busy) return; // Prevent multiple actions
+        setErrorText(null);
+        setBusy(product.id);
+        const ok = await runHandler(() => onSelectProduct(product, quantityFor(product)));
+        setBusy(null);
+        if (ok) {
+            setAddedIds(prev => ({ ...prev, [product.id]: true }));
+        } else {
+            setErrorText(t.addFailed);
+        }
     };
 
-    // Handle confirm - add all visible products to cart
-    const handleConfirm = () => {
-        if (actionCompleted) return; // Prevent multiple actions
-        visibleProducts.forEach(product => {
-            const quantity = quantities[product.id] || product.min_quantity || 1;
-            onSelectProduct(product, quantity);
-        });
-        // Trigger fade out animation
-        animateSuccess('cart');
+    // Handle confirm - add all visible products to cart, one after another
+    const handleConfirm = async () => {
+        if (actionCompleted || busy) return; // Prevent multiple actions
+        setErrorText(null);
+        setBusy('all');
+        let allOk = true;
+        for (const product of visibleProducts) {
+            if (addedIds[product.id]) continue;
+            const ok = await runHandler(() => onSelectProduct(product, quantityFor(product)));
+            if (ok) {
+                setAddedIds(prev => ({ ...prev, [product.id]: true }));
+            } else {
+                allOk = false;
+            }
+        }
+        setBusy(null);
+        if (allOk) {
+            animateSuccess('cart');
+        } else {
+            setErrorText(t.addFailed);
+        }
     };
 
-    // Handle place order - place order with all visible products
+    // Handle place order - asks first, then places the order with all visible products
     const handlePlaceOrder = () => {
-        if (!onPlaceOrder || visibleProducts.length === 0 || actionCompleted) return;
+        if (!onPlaceOrder || visibleProducts.length === 0 || actionCompleted || busy) return;
         const items = visibleProducts.map(product => ({
             product,
-            quantity: quantities[product.id] || product.min_quantity || 1
+            quantity: quantityFor(product)
         }));
-        onPlaceOrder(items);
-        // Trigger fade out animation
-        animateSuccess('order');
+        const total = items.reduce((sum, item) => sum + item.quantity * item.product.price, 0);
+        Alert.alert(
+            t.placeOrderQuestion,
+            t.placeOrderDetails.replace('{count}', String(items.length)).replace('{total}', total.toFixed(2)),
+            [
+                { text: t.cancel, style: 'cancel' },
+                {
+                    text: t.placeOrder,
+                    onPress: async () => {
+                        setErrorText(null);
+                        setBusy('order');
+                        const ok = await runHandler(() => onPlaceOrder(items));
+                        setBusy(null);
+                        if (ok) {
+                            animateSuccess('order');
+                        } else {
+                            setErrorText(t.orderFailed);
+                        }
+                    },
+                },
+            ]
+        );
     };
 
     // Calculate totals
@@ -238,7 +298,7 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
         return (
             <View style={styles.container}>
                 <View style={styles.emptyState}>
-                    <Ionicons name="search-outline" size={40} color={COLORS.grey} />
+                    <Ionicons name="search-outline" size={40} color={SF.ink2} />
                     <Text style={styles.emptyText}>{t.noProductsFound}</Text>
                 </View>
             </View>
@@ -248,19 +308,17 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
     if (visibleProducts.length === 0) {
         return (
             <View style={styles.container}>
-                <LinearGradient
-                    colors={[COLORS.orange, COLORS.lightOrange]}
-                    start={{ x: 0, y: 0 }}
-                    end={{ x: 1, y: 0 }}
-                    style={styles.header}
+                <View style={styles.header}
                 >
-                    <MaterialCommunityIcons name="magnify" size={24} color={COLORS.white} />
-                    <Text style={styles.headerTitle}>
+                    <View style={styles.headerWell}>
+                    <MaterialCommunityIcons name="magnify" size={22} color={SF.awning} />
+                </View>
+                    <DisplayText style={styles.headerTitle} accessibilityRole="header">
                         {searchQuery ? `${searchQuery} ${t.options}` : t.searchResults}
-                    </Text>
-                </LinearGradient>
+                    </DisplayText>
+                </View>
                 <View style={styles.emptyState}>
-                    <Ionicons name="cart-outline" size={40} color={COLORS.grey} />
+                    <Ionicons name="cart-outline" size={40} color={SF.ink2} />
                     <Text style={styles.emptyText}>{t.noItemsSelected}</Text>
                 </View>
             </View>
@@ -270,20 +328,18 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
     return (
         <View style={styles.container}>
             {/* Header - Similar to OrderReviewCard */}
-            <LinearGradient
-                colors={[COLORS.orange, COLORS.lightOrange]}
-                start={{ x: 0, y: 0 }}
-                end={{ x: 1, y: 0 }}
-                style={styles.header}
+            <View style={styles.header}
             >
-                <MaterialCommunityIcons name="magnify" size={24} color={COLORS.white} />
-                <Text style={styles.headerTitle}>
+                <View style={styles.headerWell}>
+                    <MaterialCommunityIcons name="magnify" size={22} color={SF.awning} />
+                </View>
+                <DisplayText style={styles.headerTitle} accessibilityRole="header">
                     {searchQuery ? `${searchQuery} ${t.options}` : t.searchResults}
-                </Text>
+                </DisplayText>
                 <View style={styles.headerBadge}>
                     <Text style={styles.headerBadgeText}>{products.length}</Text>
                 </View>
-            </LinearGradient>
+            </View>
 
             {/* Items List - Same layout as OrderReviewCard */}
             <ScrollView
@@ -300,11 +356,11 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
                                 <Image source={{ uri: product.image_url }} style={styles.itemImage} />
                             ) : (
                                 <View style={styles.imagePlaceholder}>
-                                    <Ionicons name="cube-outline" size={18} color={COLORS.grey} />
+                                    <Ionicons name="cube-outline" size={18} color={SF.ink2} />
                                 </View>
                             )}
                             <View style={styles.itemDetails}>
-                                <Text style={styles.itemName} numberOfLines={2}>{translatedNames[product.id] || product.name}</Text>
+                                <Text style={styles.itemName} numberOfLines={3}>{translatedNames[product.id] || product.name}</Text>
                                 <View style={styles.itemMetaRow}>
                                     {product.min_quantity && product.min_quantity > 1 && (
                                         <View style={styles.minQtyBadge}>
@@ -312,8 +368,8 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
                                         </View>
                                     )}
                                     {product.seller_name && (
-                                        <Text style={styles.sellerName} numberOfLines={1}>
-                                            <Ionicons name="storefront-outline" size={11} color={COLORS.grey} /> {product.seller_name}
+                                        <Text style={styles.sellerName} numberOfLines={2}>
+                                            <Ionicons name="storefront-outline" size={14} color={SF.ink2} /> {product.seller_name}
                                         </Text>
                                     )}
                                     {product.stock_available !== undefined && (
@@ -326,8 +382,10 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
                             <TouchableOpacity
                                 style={styles.removeButton}
                                 onPress={() => handleRemoveItem(product.id)}
+                                accessibilityRole="button"
+                                accessibilityLabel={`${t.hideItem}: ${product.name}`}
                             >
-                                <Ionicons name="trash-outline" size={18} color={COLORS.danger} />
+                                <Ionicons name="close-circle-outline" size={26} color={SF.ink2} />
                             </TouchableOpacity>
                         </View>
 
@@ -339,8 +397,10 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
                                 <TouchableOpacity
                                     style={styles.quantityButton}
                                     onPress={() => handleQuantityChange(product.id, (quantities[product.id] || product.min_quantity || 1) - 1)}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={t.decrease}
                                 >
-                                    <Ionicons name="remove" size={18} color={COLORS.orange} />
+                                    <Ionicons name="remove" size={24} color={SF.awning} />
                                 </TouchableOpacity>
                                 <TextInput
                                     style={styles.quantityInput}
@@ -354,21 +414,30 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
                                 <TouchableOpacity
                                     style={styles.quantityButton}
                                     onPress={() => handleQuantityChange(product.id, (quantities[product.id] || product.min_quantity || 1) + 1)}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={t.increase}
                                 >
-                                    <Ionicons name="add" size={18} color={COLORS.orange} />
+                                    <Ionicons name="add" size={24} color={SF.awning} />
                                 </TouchableOpacity>
                             </View>
 
-                            <Text style={styles.itemTotal}>
+                            <DisplayText style={styles.itemTotal}>
                                 ₹{((quantities[product.id] || product.min_quantity || 1) * product.price).toFixed(2)}
-                            </Text>
+                            </DisplayText>
 
                             {/* Add to Cart Button */}
                             <TouchableOpacity
-                                style={styles.addToCartButtonSmall}
+                                style={[styles.addToCartButtonSmall, (!!busy || !!actionCompleted) && styles.buttonDisabled]}
                                 onPress={() => handleAddToCart(product)}
+                                disabled={!!busy || !!actionCompleted}
+                                accessibilityRole="button"
+                                accessibilityLabel={`${t.addToCart}: ${product.name}`}
                             >
-                                <Ionicons name="cart" size={16} color={COLORS.white} />
+                                {busy === product.id ? (
+                                    <ActivityIndicator size="small" color={SF.awning} />
+                                ) : (
+                                    <Ionicons name={addedIds[product.id] ? 'checkmark' : 'cart-outline'} size={22} color={addedIds[product.id] ? SF.save : SF.awning} />
+                                )}
                             </TouchableOpacity>
                         </View>
                     </View>
@@ -376,7 +445,7 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
 
                 {visibleProducts.length === 0 && (
                     <View style={styles.emptyState}>
-                        <Ionicons name="cart-outline" size={40} color={COLORS.grey} />
+                        <Ionicons name="cart-outline" size={40} color={SF.ink2} />
                         <Text style={styles.emptyText}>{t.noItemsSelected}</Text>
                     </View>
                 )}
@@ -390,9 +459,13 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
                 </View>
                 <View style={styles.summaryRow}>
                     <Text style={styles.summaryLabel}>{t.subtotal}</Text>
-                    <Text style={styles.subtotalValue}>₹{subtotal.toFixed(2)}</Text>
+                    <DisplayText style={styles.subtotalValue}>₹{subtotal.toFixed(2)}</DisplayText>
                 </View>
             </View>
+
+            {!!errorText && (
+                <Text style={styles.errorText} accessibilityLiveRegion="polite">{errorText}</Text>
+            )}
 
             {/* Action Buttons */}
             <View style={styles.actionButtonsContainer}>
@@ -401,12 +474,13 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
                     <TouchableOpacity
                         style={[
                             styles.addToCartButton,
-                            (visibleProducts.length === 0 || isLoading || actionCompleted) && styles.buttonDisabled
+                            (visibleProducts.length === 0 || isLoading || actionCompleted || busy) && styles.buttonDisabled
                         ]}
                         onPress={handleConfirm}
-                        disabled={visibleProducts.length === 0 || isLoading || !!actionCompleted}
+                        disabled={visibleProducts.length === 0 || isLoading || !!actionCompleted || !!busy}
+                        accessibilityRole="button"
                     >
-                        <Ionicons name="cart" size={18} color={COLORS.white} />
+                        {busy === 'all' ? <ActivityIndicator size="small" color={SF.awning} /> : <Ionicons name="cart-outline" size={20} color={SF.awning} />}
                         <Text style={styles.addToCartButtonText}>{t.addToCart}</Text>
                     </TouchableOpacity>
 
@@ -414,13 +488,14 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
                         <TouchableOpacity
                             style={[
                                 styles.placeOrderButton,
-                                (visibleProducts.length === 0 || isLoading || actionCompleted) && styles.buttonDisabled
+                                (visibleProducts.length === 0 || isLoading || actionCompleted || busy) && styles.buttonDisabled
                             ]}
                             onPress={handlePlaceOrder}
-                            disabled={visibleProducts.length === 0 || isLoading || !!actionCompleted}
+                            disabled={visibleProducts.length === 0 || isLoading || !!actionCompleted || !!busy}
+                            accessibilityRole="button"
                         >
-                            <Ionicons name="checkmark-circle" size={20} color={COLORS.white} />
-                            <Text style={styles.placeOrderButtonText}>{t.placeOrder}</Text>
+                            {busy === 'order' ? <ActivityIndicator size="small" color={SF.paper} /> : null}
+                            <DisplayText style={styles.placeOrderButtonText}>{t.placeOrder}</DisplayText>
                         </TouchableOpacity>
                     )}
                 </Animated.View>
@@ -436,32 +511,28 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
                             }
                         ]}
                     >
-                        <LinearGradient
-                            colors={actionCompleted === 'order' ? ['#34C759', '#2DB84D'] : [COLORS.orange, COLORS.lightOrange]}
-                            start={{ x: 0, y: 0 }}
-                            end={{ x: 1, y: 0 }}
-                            style={styles.successGradient}
+                        <View style={[styles.successGradient, { backgroundColor: actionCompleted === 'order' ? SF.save : SF.awning }]}
                         >
                             <Ionicons
                                 name={actionCompleted === 'order' ? 'checkmark-circle' : 'cart'}
                                 size={24}
-                                color={COLORS.white}
+                                color={SF.paper}
                             />
                             <Text style={styles.successText}>
                                 {actionCompleted === 'order'
                                     ? t.orderPlaced
                                     : t.addedToCart}
                             </Text>
-                        </LinearGradient>
+                        </View>
                     </Animated.View>
                 )}
             </View>
 
             {/* View More Button */}
             {onViewMore && products.length >= 3 && (
-                <TouchableOpacity style={styles.viewMoreButton} onPress={onViewMore}>
+                <TouchableOpacity style={styles.viewMoreButton} onPress={onViewMore} accessibilityRole="button">
                     <Text style={styles.viewMoreText}>{t.viewMoreOptions}</Text>
-                    <Ionicons name="chevron-forward" size={16} color={COLORS.orange} />
+                    <Ionicons name="chevron-forward" size={20} color={SF.awning} />
                 </TouchableOpacity>
             )}
         </View>
@@ -470,38 +541,46 @@ const ProductSearchResultsCard: React.FC<ProductSearchResultsCardProps> = ({
 
 const styles = StyleSheet.create({
     container: {
-        backgroundColor: COLORS.white,
-        borderRadius: 16,
+        backgroundColor: SF.paper,
+        borderRadius: RADIUS.lg,
+        borderWidth: 1,
+        borderColor: SF.line,
         overflow: 'hidden',
         marginVertical: 8,
-        shadowColor: '#000',
-        shadowOffset: { width: 0, height: 2 },
-        shadowOpacity: 0.1,
-        shadowRadius: 8,
-        elevation: 4,
     },
     header: {
         flexDirection: 'row',
         alignItems: 'center',
-        padding: 16,
+        paddingHorizontal: SPACE.md,
+        paddingVertical: SPACE.md,
         gap: 10,
+        borderBottomWidth: 1,
+        borderBottomColor: SF.line,
+    },
+    headerWell: {
+        width: 40,
+        height: 40,
+        borderRadius: 20,
+        backgroundColor: SF.cream,
+        alignItems: 'center',
+        justifyContent: 'center',
     },
     headerTitle: {
-        fontSize: 18,
-        fontWeight: '700',
-        color: COLORS.white,
+        fontSize: 20,
+        lineHeight: 26,
+        color: SF.cocoa,
         flex: 1,
     },
     headerBadge: {
-        backgroundColor: 'rgba(255, 255, 255, 0.3)',
+        backgroundColor: SF.cream,
         paddingHorizontal: 10,
         paddingVertical: 4,
-        borderRadius: 12,
+        borderRadius: RADIUS.pill,
     },
     headerBadgeText: {
-        fontSize: 14,
-        fontWeight: '700',
-        color: COLORS.white,
+        ...TYPE.label,
+        fontSize: 16,
+        color: SF.cocoa,
     },
     itemsList: {
         maxHeight: 350,
@@ -510,7 +589,7 @@ const styles = StyleSheet.create({
     itemRow: {
         paddingVertical: 12,
         borderBottomWidth: 1,
-        borderBottomColor: COLORS.lightGrey,
+        borderBottomColor: SF.line,
     },
     itemTopRow: {
         flexDirection: 'row',
@@ -521,27 +600,28 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'space-between',
-        marginLeft: 24,
+        flexWrap: 'wrap',
+        gap: 8,
     },
     itemIndex: {
-        width: 20,
-        fontSize: 13,
+        width: 22,
+        fontSize: 14,
         fontWeight: '600',
-        color: COLORS.grey,
+        color: SF.ink2,
         textAlign: 'center',
     },
     itemImage: {
         width: 36,
         height: 36,
         borderRadius: 8,
-        backgroundColor: COLORS.offWhite,
+        backgroundColor: SF.wash,
         marginHorizontal: 8,
     },
     imagePlaceholder: {
         width: 36,
         height: 36,
         borderRadius: 8,
-        backgroundColor: COLORS.offWhite,
+        backgroundColor: SF.wash,
         justifyContent: 'center',
         alignItems: 'center',
         marginHorizontal: 8,
@@ -551,10 +631,10 @@ const styles = StyleSheet.create({
         marginRight: 8,
     },
     itemName: {
-        fontSize: 15,
+        fontSize: 16,
         fontWeight: '600',
-        color: COLORS.darkBlueGrey,
-        lineHeight: 20,
+        color: SF.cocoa,
+        lineHeight: 22,
     },
     itemMetaRow: {
         flexDirection: 'row',
@@ -564,78 +644,81 @@ const styles = StyleSheet.create({
         gap: 6,
     },
     minQtyBadge: {
-        backgroundColor: '#FFF3E6',
+        backgroundColor: SF.cream,
         paddingHorizontal: 8,
-        paddingVertical: 3,
-        borderRadius: 6,
-        borderWidth: 1,
-        borderColor: COLORS.orange,
+        paddingVertical: 2,
+        borderRadius: RADIUS.pill,
     },
     minQtyText: {
-        fontSize: 11,
+        ...TYPE.meta,
         fontWeight: '600',
-        color: COLORS.orange,
+        color: SF.cocoa,
     },
     sellerName: {
-        fontSize: 11,
-        color: COLORS.grey,
-        flex: 1,
+        fontSize: 14,
+        color: SF.ink2,
+        flexShrink: 1,
     },
     stockText: {
-        fontSize: 10,
-        color: COLORS.success,
+        fontSize: 14,
+        color: SF.save,
         fontWeight: '500',
     },
     itemPrice: {
-        fontSize: 14,
-        fontWeight: '500',
-        color: COLORS.darkBlueGrey,
-        minWidth: 55,
+        fontSize: 16,
+        fontWeight: '600',
+        color: SF.cocoa,
+        minWidth: 60,
     },
     quantityContainer: {
         flexDirection: 'row',
         alignItems: 'center',
-        backgroundColor: COLORS.offWhite,
-        borderRadius: 10,
-        paddingHorizontal: 4,
-        paddingVertical: 2,
+        backgroundColor: SF.paper,
+        borderRadius: RADIUS.md,
+        borderWidth: 1.5,
+        borderColor: SF.awning,
     },
     quantityButton: {
-        width: 28,
-        height: 28,
+        width: MIN_TOUCH,
+        height: MIN_TOUCH,
         justifyContent: 'center',
         alignItems: 'center',
     },
     quantityInput: {
-        width: 36,
         textAlign: 'center',
-        fontSize: 14,
+        fontSize: 18,
         fontWeight: '700',
-        color: COLORS.darkBlueGrey,
+        color: SF.cocoa,
+        minWidth: 44,
+        minHeight: MIN_TOUCH,
+        paddingVertical: 0,
     },
     itemTotal: {
-        fontSize: 14,
-        fontWeight: '700',
-        color: COLORS.orange,
-        minWidth: 60,
+        ...TYPE.priceSm,
+        color: SF.cocoa,
+        minWidth: 72,
         textAlign: 'right',
     },
     addToCartButtonSmall: {
-        backgroundColor: COLORS.success,
-        width: 36,
-        height: 36,
-        borderRadius: 10,
+        backgroundColor: SF.paper,
+        width: MIN_TOUCH,
+        height: MIN_TOUCH,
+        borderRadius: RADIUS.md,
+        borderWidth: 2,
+        borderColor: SF.awning,
         justifyContent: 'center',
         alignItems: 'center',
-        marginLeft: 8,
+        marginLeft: 0,
     },
     removeButton: {
-        padding: 8,
+        width: MIN_TOUCH,
+        height: MIN_TOUCH,
+        justifyContent: 'center',
+        alignItems: 'center',
     },
     summarySection: {
-        backgroundColor: COLORS.offWhite,
+        backgroundColor: SF.wash,
         padding: 16,
-        marginTop: 8,
     },
     summaryRow: {
         flexDirection: 'row',
@@ -643,18 +726,18 @@ const styles = StyleSheet.create({
         marginBottom: 8,
     },
     summaryLabel: {
-        fontSize: 14,
-        color: COLORS.grey,
+        fontSize: 16,
+        color: SF.ink2,
     },
     summaryValue: {
-        fontSize: 14,
+        fontSize: 16,
         fontWeight: '600',
-        color: COLORS.darkBlueGrey,
+        color: SF.cocoa,
     },
     subtotalValue: {
-        fontSize: 18,
-        fontWeight: '700',
-        color: COLORS.orange,
+        fontSize: 22,
+        lineHeight: 28,
+        color: SF.cocoa,
     },
     actionButtonsContainer: {
         position: 'relative',
@@ -664,36 +747,45 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         padding: 12,
         gap: 12,
+        flexWrap: 'wrap',
     },
     addToCartButton: {
         flex: 1.2,
         flexDirection: 'row',
-        paddingVertical: 14,
-        borderRadius: 12,
-        backgroundColor: COLORS.orange,
+        paddingVertical: 12,
+        borderRadius: RADIUS.lg,
+        backgroundColor: SF.paper,
+        borderWidth: 1.5,
+        borderColor: SF.line,
         alignItems: 'center',
         justifyContent: 'center',
         gap: 8,
+        minHeight: 52,
+        paddingHorizontal: 8,
     },
     addToCartButtonText: {
-        fontSize: 13,
-        fontWeight: '700',
-        color: COLORS.white,
+        ...TYPE.label,
+        fontSize: 16,
+        color: SF.cocoa,
+        flexShrink: 1,
     },
     placeOrderButton: {
         flex: 1,
         flexDirection: 'row',
-        paddingVertical: 14,
-        borderRadius: 12,
-        backgroundColor: COLORS.success,
+        paddingVertical: 12,
+        borderRadius: RADIUS.lg,
+        backgroundColor: SF.awning,
         alignItems: 'center',
         justifyContent: 'center',
         gap: 8,
+        minHeight: 52,
+        paddingHorizontal: 8,
     },
     placeOrderButtonText: {
-        fontSize: 16,
-        fontWeight: '700',
-        color: COLORS.white,
+        ...TYPE.button,
+        color: SF.paper,
+        flexShrink: 1,
+        textAlign: 'center',
     },
     buttonDisabled: {
         opacity: 0.5,
@@ -712,16 +804,17 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'center',
-        paddingVertical: 16,
-        paddingHorizontal: 24,
-        borderRadius: 12,
+        paddingVertical: 14,
+        paddingHorizontal: 20,
+        borderRadius: RADIUS.lg,
         gap: 10,
         width: '100%',
     },
     successText: {
-        fontSize: 16,
+        fontSize: 18,
         fontWeight: '700',
-        color: COLORS.white,
+        color: SF.paper,
+        flexShrink: 1,
     },
     viewMoreButton: {
         flexDirection: 'row',
@@ -729,13 +822,21 @@ const styles = StyleSheet.create({
         justifyContent: 'center',
         paddingVertical: 14,
         borderTopWidth: 1,
-        borderTopColor: COLORS.lightGrey,
+        borderTopColor: SF.line,
         gap: 6,
+        minHeight: 48,
     },
     viewMoreText: {
-        fontSize: 14,
+        fontSize: 16,
         fontWeight: '600',
-        color: COLORS.orange,
+        color: SF.awning,
+    },
+    errorText: {
+        fontSize: 16,
+        color: SF.danger,
+        fontWeight: '600',
+        paddingHorizontal: 16,
+        paddingTop: 8,
     },
     emptyState: {
         alignItems: 'center',
@@ -743,8 +844,8 @@ const styles = StyleSheet.create({
     },
     emptyText: {
         marginTop: 8,
-        fontSize: 14,
-        color: COLORS.grey,
+        fontSize: 16,
+        color: SF.ink2,
     },
 });
 

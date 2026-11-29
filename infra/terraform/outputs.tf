@@ -36,6 +36,24 @@ output "cloudfront_domain_name" {
   value       = aws_cloudfront_distribution.updates.domain_name
 }
 
+output "release_approval_secret_name" {
+  description = <<-EOT
+    Secrets Manager entry holding the release-approval shared secret.
+
+    Populate it out-of-band, then export it as OTA_APPROVAL_SECRET_ID for
+    `npm run ota:approve`. Grant read access to approvers only: the OTA publish
+    role must never have it, because that separation is what makes a published
+    update unable to be signed until somebody other than the publisher approves it.
+
+      openssl rand -base64 48 | tr -d '\n' > /tmp/approval-secret
+      aws secretsmanager put-secret-value \
+        --secret-id "$(terraform output -raw release_approval_secret_name)" \
+        --secret-string "file:///tmp/approval-secret"
+      shred -u /tmp/approval-secret
+  EOT
+  value       = var.code_signing_enabled ? aws_secretsmanager_secret.release_approval[0].name : null
+}
+
 output "code_signing_secret_name" {
   description = <<-EOT
     Secrets Manager entry that must hold the PEM private key used to sign

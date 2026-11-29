@@ -1,33 +1,31 @@
 import React from 'react';
-import { View, StyleSheet, ScrollView } from 'react-native';
-import { Text, IconButton } from 'react-native-paper';
+import { View, Text, StyleSheet, ScrollView } from 'react-native';
 import { useRouter } from 'expo-router';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SF, SPACE, TYPE } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
+import { NAV_CLEARANCE, TaskHeader } from '../../../components/settings/AccountUI';
+
+// Legal text stays in English; the screen title is translated.
+const TEXTS = { title: 'Privacy Policy', goBack: 'Go back' };
 
 export default function PrivacyPolicy() {
   const router = useRouter();
+  const { t } = useInstantTranslation(TEXTS);
 
   return (
-    <SafeAreaView style={styles.safeArea}>
-      <View style={styles.header}>
-        <IconButton 
-          icon="arrow-left" 
-          size={24}
-          onPress={() => router.back()}
-        />
-        <Text style={styles.headerTitle}>Privacy Policy</Text>
-        <View style={{width: 40}} />
-      </View>
+    <View style={styles.safeArea}>
+      <TaskHeader title={t.title} onBack={() => router.back()} backLabel={t.goBack} />
       
       <ScrollView style={styles.container}>
         <Text style={styles.lastUpdated}>Last Updated: March 25, 2024</Text>
         
-        <Text style={styles.sectionTitle}>1. Introduction</Text>
+        <DisplayText style={styles.sectionTitle}>1. Introduction</DisplayText>
         <Text style={styles.paragraph}>
           Dukaaon ("we," "our," or "us") is committed to protecting your privacy. This Privacy Policy explains how we collect, use, disclose, and safeguard your information when you use our mobile application and services.
         </Text>
         
-        <Text style={styles.sectionTitle}>2. Information We Collect</Text>
+        <DisplayText style={styles.sectionTitle}>2. Information We Collect</DisplayText>
         <Text style={styles.subSectionTitle}>2.1 Personal Information</Text>
         <Text style={styles.bulletPoint}>• Name and contact information</Text>
         <Text style={styles.bulletPoint}>• Phone number</Text>
@@ -50,7 +48,7 @@ export default function PrivacyPolicy() {
         <Text style={styles.bulletPoint}>• Transaction history</Text>
         <Text style={styles.bulletPoint}>• Bank account information (for sellers)</Text>
         
-        <Text style={styles.sectionTitle}>3. How We Use Your Information</Text>
+        <DisplayText style={styles.sectionTitle}>3. How We Use Your Information</DisplayText>
         <Text style={styles.subSectionTitle}>3.1 Primary Uses</Text>
         <Text style={styles.bulletPoint}>• Account creation and management</Text>
         <Text style={styles.bulletPoint}>• Order processing and delivery</Text>
@@ -65,32 +63,32 @@ export default function PrivacyPolicy() {
         <Text style={styles.bulletPoint}>• Fraud prevention</Text>
         <Text style={styles.bulletPoint}>• Legal compliance</Text>
         
-        <Text style={styles.sectionTitle}>4. Data Protection</Text>
+        <DisplayText style={styles.sectionTitle}>4. Data Protection</DisplayText>
         <Text style={styles.paragraph}>
           We implement appropriate technical and organizational measures to protect your personal data against unauthorized or unlawful processing, accidental loss, destruction or damage.
         </Text>
         
-        <Text style={styles.sectionTitle}>5. Data Sharing</Text>
+        <DisplayText style={styles.sectionTitle}>5. Data Sharing</DisplayText>
         <Text style={styles.paragraph}>
           We may share your information with third-party service providers, business partners, and regulatory authorities as necessary to provide our services and comply with legal obligations.
         </Text>
         
-        <Text style={styles.sectionTitle}>6. Your Rights</Text>
+        <DisplayText style={styles.sectionTitle}>6. Your Rights</DisplayText>
         <Text style={styles.paragraph}>
           You have the right to access, correct, update, or request deletion of your personal information. You can also object to processing or request restriction of processing in certain circumstances.
         </Text>
         
-        <Text style={styles.sectionTitle}>7. Children's Privacy</Text>
+        <DisplayText style={styles.sectionTitle}>7. Children's Privacy</DisplayText>
         <Text style={styles.paragraph}>
           Our services are not intended for children under 13. We do not knowingly collect personal information from children under 13.
         </Text>
         
-        <Text style={styles.sectionTitle}>8. Changes to Privacy Policy</Text>
+        <DisplayText style={styles.sectionTitle}>8. Changes to Privacy Policy</DisplayText>
         <Text style={styles.paragraph}>
           We may update this Privacy Policy periodically. We will notify you of any changes by posting the new Privacy Policy on this page.
         </Text>
         
-        <Text style={styles.sectionTitle}>9. Contact Us</Text>
+        <DisplayText style={styles.sectionTitle}>9. Contact Us</DisplayText>
         <Text style={styles.paragraph}>
           For privacy-related queries, contact us at:
         </Text>
@@ -99,75 +97,87 @@ export default function PrivacyPolicy() {
         
         <View style={styles.bottomPadding} />
       </ScrollView>
-    </SafeAreaView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: '#fff',
+    backgroundColor: SF.paper,
   },
   container: {
     flex: 1,
-    backgroundColor: '#fff',
-    padding: 16,
-  },
-  header: {
-    height: 56,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    borderBottomWidth: 1,
-    borderBottomColor: '#e0e0e0',
-    paddingHorizontal: 8,
-  },
-  headerTitle: {
-    fontSize: 18,
-    fontWeight: '600',
-    textAlign: 'center',
-    flex: 1,
+    backgroundColor: SF.paper,
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.lg,
   },
   lastUpdated: {
-    fontSize: 14,
-    color: '#666',
-    fontStyle: 'italic',
-    marginBottom: 20,
+    ...TYPE.meta,
+    color: SF.ink2,
+    marginBottom: SPACE.lg,
   },
   sectionTitle: {
     fontSize: 18,
-    fontWeight: 'bold',
-    marginTop: 24,
-    marginBottom: 12,
-    color: '#333',
+    lineHeight: 24,
+    marginTop: SPACE.xl,
+    marginBottom: SPACE.sm,
+    color: SF.cocoa,
   },
   subSectionTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    marginTop: 16,
-    marginBottom: 8,
-    color: '#333',
+    ...TYPE.bodyStrong,
+    marginTop: SPACE.md,
+    marginBottom: 6,
+    color: SF.cocoa,
   },
   paragraph: {
-    fontSize: 15,
+    ...TYPE.body,
     lineHeight: 24,
-    color: '#444',
-    marginBottom: 12,
+    color: SF.ink,
+    marginBottom: SPACE.md,
   },
   bulletPoint: {
-    fontSize: 15,
+    ...TYPE.body,
     lineHeight: 24,
-    color: '#444',
+    color: SF.ink,
     marginBottom: 6,
-    marginLeft: 12,
+    marginLeft: SPACE.md,
   },
   contactInfo: {
-    fontSize: 15,
+    ...TYPE.body,
     lineHeight: 24,
-    color: '#2196F3',
-    marginLeft: 12,
+    color: SF.awning,
+    marginLeft: SPACE.md,
+  },
+  listItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 56,
+    paddingVertical: SPACE.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: SF.line,
+    gap: SPACE.md,
+  },
+  listWell: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  listText: {
+    flex: 1,
+  },
+  listTitle: {
+    ...TYPE.body,
+    color: SF.cocoa,
+  },
+  listMeta: {
+    ...TYPE.meta,
+    color: SF.ink2,
   },
   bottomPadding: {
-    height: 60,
+    height: NAV_CLEARANCE,
   },
-}); 
+});

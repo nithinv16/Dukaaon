@@ -1,3 +1,4 @@
+import { SF } from '../../constants/shopfront';
 import React, { useState, useEffect } from 'react';
 import {
   View,
@@ -11,15 +12,20 @@ import {
   ActivityIndicator,
   Platform,
   Linking,
+  Pressable,
 } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { Button, Card, Chip } from 'react-native-paper';
 import LanguageDetectionService, { DetectedLanguage } from '../../services/azureAI/languageDetectionService';
-import { useTranslation } from '../../contexts/LanguageContext';
+import { useTranslation, useLanguage } from '../../contexts/LanguageContext';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
 import { getNativeVoiceService, NativeVoiceService } from '../../services/voice/nativeVoiceService';
 
 // Import Expo Speech for React Native compatibility
 import * as Speech from 'expo-speech';
+import { ensureMicPermission, openAppSettings } from '../ai/voiceHelpers';
+import { translateNow } from '../../utils/userFacingError';
+import { useReducedMotion } from '../../hooks/useReducedMotion';
 
 // For web platform, we'll use a different approach
 let SpeechRecognition: any = null;
@@ -42,6 +48,10 @@ interface VoiceSearchProps {
   style?: any;
   placeholder?: string;
   compact?: boolean;
+  /** Icon colour for the compact button (defaults to dark grey). */
+  iconColor?: string;
+  /** Extra touch area around the compact button. */
+  hitSlop?: number;
 }
 
 
@@ -59,14 +69,77 @@ interface VoiceIntent {
 
 const { width } = Dimensions.get('window');
 
+// App languages the user can speak in. Recognition starts in the app language.
+const VOICE_LANGUAGES: { code: string; label: string }[] = [
+  { code: 'en-IN', label: 'English' },
+  { code: 'hi-IN', label: 'हिंदी' },
+  { code: 'ml-IN', label: 'മലയാളം' },
+  { code: 'ta-IN', label: 'தமிழ்' },
+  { code: 'te-IN', label: 'తెలుగు' },
+  { code: 'kn-IN', label: 'ಕನ್ನಡ' },
+  { code: 'mr-IN', label: 'मराठी' },
+  { code: 'bn-IN', label: 'বাংলা' },
+];
+
+/** App language code ('en', 'hi', ...) -> speech recognition locale ('en-IN', 'hi-IN', ...). */
+function voiceLocaleFor(appLanguage: string | null | undefined): string {
+  const base = (appLanguage || 'en').split('-')[0].toLowerCase();
+  return VOICE_LANGUAGES.some((l) => l.code === `${base}-IN`) ? `${base}-IN` : 'en-IN';
+}
+
+const VOICE_TEXTS = {
+  searchByVoice: 'Search by voice',
+  speakingIn: 'Speaking in',
+  change: 'Change',
+  listening: 'Listening... Speak now',
+  working: 'Working…',
+  tapToSpeak: 'Tap to speak',
+  done: 'Done',
+  didNotHear: "We didn't hear anything. Please try again.",
+  couldNotHear: 'Could not hear you. Please try again.',
+  youSaid: 'You said:',
+  speakClearly: 'Speak clearly, close to the phone',
+  inEnglish: 'In English:',
+  language: 'Language:',
+  cancel: 'Cancel',
+  stop: 'Stop',
+  ok: 'OK',
+  openSettings: 'Open Settings',
+  notAvailable: 'Voice search is not available right now. Please type your search.',
+  micPermission: 'Please allow microphone access to search by voice.',
+  couldNotStart: 'Could not start voice search. Please try again.',
+  couldNotUnderstand: 'Could not understand. Please try again.',
+};
+
+// Internal step codes (set during processing) -> the short, plain status shown.
+function statusKeyFor(step: string): keyof typeof VOICE_TEXTS {
+  const s = step.toLowerCase();
+  if (s.includes('no speech')) return 'didNotHear';
+  if (s.includes('fail') || s.includes('error')) return 'couldNotHear';
+  if (s.includes('complete')) return 'done';
+  if (s.includes('listening')) return 'listening';
+  return 'working';
+}
+
 const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
   onSearchResult,
   onOrderResult,
   style,
   placeholder = 'Tap to speak in any language...',
-  compact = false
+  compact = false,
+  iconColor,
+  hitSlop,
 }) => {
   const { translate } = useTranslation();
+  const { currentLanguage } = useLanguage();
+  const { t: vt } = useInstantTranslation(VOICE_TEXTS);
+  // Recognition language: starts in the app language; the user can change it
+  // from the chip in the listening dialog.
+  const [voiceLocale, setVoiceLocale] = useState<string>(() => voiceLocaleFor(currentLanguage));
+  const [showLanguagePicker, setShowLanguagePicker] = useState(false);
+  useEffect(() => {
+    setVoiceLocale(voiceLocaleFor(currentLanguage));
+  }, [currentLanguage]);
   const [isListening, setIsListening] = useState(false);
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [recognizedText, setRecognizedText] = useState('');
@@ -80,6 +153,8 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
   const [waveAnimation] = useState(new Animated.Value(0));
   const [processingStep, setProcessingStep] = useState('');
   const [serviceError, setServiceError] = useState<string | null>(null);
+  // Phone's Remove animations setting: no pulse/wave loops, static listening state.
+  const reducedMotion = useReducedMotion();
 
   // Supported languages for automatic detection
   const supportedLanguages = [
@@ -106,6 +181,7 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
   }, [voiceService]);
 
   const startPulseAnimation = () => {
+    if (reducedMotion) return;
     Animated.loop(
       Animated.sequence([
         Animated.timing(pulseAnimation, {
@@ -128,6 +204,7 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
   };
 
   const startWaveAnimation = () => {
+    if (reducedMotion) return;
     Animated.loop(
       Animated.timing(waveAnimation, {
         toValue: 1,
@@ -205,14 +282,29 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
   const startVoiceSearch = async () => {
     // Check for service errors first
     if (serviceError) {
-      Alert.alert(
-        'Configuration Error',
-        serviceError + '\n\nPlease check your voice service configuration.',
-        [{ text: 'OK' }]
-      );
+      console.error('[VoiceSearch] Service error:', serviceError);
+      Alert.alert('', vt.notAvailable, [{ text: vt.ok }]);
       return;
     }
 
+    // Explain and ask for the microphone first; the recognizer would otherwise
+    // fail with a cryptic permission error.
+    if (Platform.OS !== 'web') {
+      const mic = await ensureMicPermission();
+      if (mic !== 'granted') {
+        if (mic === 'blocked') {
+          Alert.alert(
+            translateNow('Allow microphone'),
+            translateNow('Microphone is turned off for Dukaaon. Turn it on in Settings to search by voice.'),
+            [
+              { text: translateNow('Cancel'), style: 'cancel' },
+              { text: translateNow('Open Settings'), onPress: openAppSettings },
+            ]
+          );
+        }
+        return;
+      }
+    }
     try {
       setIsModalVisible(true);
       setIsListening(true);
@@ -237,23 +329,12 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
 
       const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
 
-      // Check for specific React Native compatibility issues
-      if (errorMessage.includes('Web Audio API') ||
+      // Never show the raw error; the console has it.
+      const unsupported = errorMessage.includes('Web Audio API') ||
         errorMessage.includes('AudioContext') ||
         errorMessage.includes('privAudioSource') ||
-        errorMessage.includes('microphone')) {
-        Alert.alert(
-          'Platform Compatibility Issue',
-          'Speech recognition is not fully supported in this React Native environment. Please try using the web version of the app for optimal voice search functionality.',
-          [{ text: 'OK' }]
-        );
-      } else {
-        Alert.alert(
-          'Voice Search Error',
-          `Failed to start voice search: ${errorMessage}`,
-          [{ text: 'OK' }]
-        );
-      }
+        errorMessage.includes('microphone');
+      Alert.alert('', unsupported ? vt.notAvailable : vt.couldNotStart, [{ text: vt.ok }]);
 
       // Cleanup and reset state
       setTimeout(() => {
@@ -274,7 +355,7 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
       SpeechRecognition.startListening({
         continuous: true,
         interimResults: true,
-        language: 'en-US' // Default language, can be made dynamic
+        language: voiceLocale
       });
 
       setProcessingStep('Listening...');
@@ -285,12 +366,13 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
     }
   };
 
-  const startReactNativeSpeechRecognition = async () => {
+  const startReactNativeSpeechRecognition = async (localeOverride?: string) => {
     setProcessingStep('Starting recording...');
 
     try {
       console.log('Using Native Device Speech Recognition...');
-      const language = selectedLanguage || 'en-US';
+      // Start in the user's language (e.g. hi-IN), not always English.
+      const language = localeOverride || voiceLocale;
       console.log('Starting speech recognition with language:', language);
 
       setProcessingStep('Listening... Speak now');
@@ -343,21 +425,19 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
       const isPermissionError = errorMessage.toLowerCase().includes('permission');
 
       Alert.alert(
-        'Speech Recognition Error',
-        isPermissionError
-          ? 'Microphone permission is required for voice search. Please enable it in your device settings.'
-          : `Failed to start speech recognition: ${errorMessage}`,
+        '',
+        isPermissionError ? vt.micPermission : vt.couldNotStart,
         isPermissionError
           ? [
-            { text: 'Cancel', onPress: () => cancelVoiceSearch(), style: 'cancel' },
+            { text: vt.cancel, onPress: () => cancelVoiceSearch(), style: 'cancel' },
             {
-              text: 'Open Settings', onPress: () => {
+              text: vt.openSettings, onPress: () => {
                 Linking.openSettings();
                 cancelVoiceSearch();
               }
             }
           ]
-          : [{ text: 'OK', onPress: () => cancelVoiceSearch() }]
+          : [{ text: vt.ok, onPress: () => cancelVoiceSearch() }]
       );
     }
   };
@@ -449,11 +529,7 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
     } catch (error) {
       console.error('Error processing recognized text:', error);
       setProcessingStep('Processing failed');
-      Alert.alert(
-        'Processing Error',
-        'Failed to process the recognized speech. Please try again.',
-        [{ text: 'OK' }]
-      );
+      Alert.alert('', vt.couldNotUnderstand, [{ text: vt.ok }]);
     }
   };
 
@@ -498,11 +574,7 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
       } catch (error) {
         console.error('Error stopping speech recognition:', error);
         setProcessingStep('Processing failed');
-        Alert.alert(
-          'Processing Error',
-          'Failed to process speech. Please try again.',
-          [{ text: 'OK' }]
-        );
+        Alert.alert('', vt.couldNotUnderstand, [{ text: vt.ok }]);
       }
     }
 
@@ -588,7 +660,7 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
       setProcessingStep('Complete!');
     } catch (error) {
       console.error('Error processing voice result:', error);
-      Alert.alert('Error', 'Failed to process voice command. Please try again.');
+      Alert.alert('', vt.couldNotUnderstand, [{ text: vt.ok }]);
     }
   };
 
@@ -646,10 +718,23 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
     } catch (error) {
       console.error('Error handling voice search result:', error);
       setProcessingStep('Processing failed');
-      Alert.alert(
-        'Processing Error',
-        'Failed to process voice command. Please try again.',
-        [{ text: 'OK', onPress: () => cancelVoiceSearch() }]
+      Alert.alert('', vt.couldNotUnderstand, [{ text: vt.ok, onPress: () => cancelVoiceSearch() }]);
+    }
+  };
+
+  // Switch the recognition language. If we are listening, restart in the new one.
+  const changeVoiceLanguage = async (locale: string) => {
+    setVoiceLocale(locale);
+    setShowLanguagePicker(false);
+    if (Platform.OS !== 'web' && isListening) {
+      try {
+        await voiceService.cancel();
+      } catch (error) {
+        console.log('Error restarting speech recognition:', error);
+      }
+      setRecognizedText('');
+      startReactNativeSpeechRecognition(locale).catch((err) =>
+        console.error('Failed to restart speech recognition:', err)
       );
     }
   };
@@ -685,13 +770,18 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
     <>
       <TouchableOpacity
         style={[compact ? styles.compactVoiceButton : styles.voiceButton, style]}
+        // Stays tappable when voice is unavailable: startVoiceSearch explains
+        // why and asks the user to type instead.
         onPress={startVoiceSearch}
-        disabled={serviceError !== null}
+        accessibilityRole="button"
+        accessibilityLabel={vt.searchByVoice}
+        accessibilityHint={serviceError ? vt.notAvailable : undefined}
+        hitSlop={hitSlop}
       >
-        <Ionicons
-          name="mic"
-          size={compact ? 20 : 24}
-          color={serviceError ? "#ccc" : "#666"}
+        <MaterialCommunityIcons
+          name={serviceError ? 'microphone-off' : 'microphone-outline'}
+          size={24}
+          color={serviceError ? "#6E5A52" : (compact ? (iconColor ?? "#424242") : "#FFFFFF")}
         />
         {!compact && (
           <Text style={[styles.buttonText, serviceError && styles.disabledText]}>
@@ -716,14 +806,14 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
                     styles.micButton,
                     {
                       transform: [{ scale: pulseAnimation }],
-                      backgroundColor: isListening ? '#007AFF' : '#f0f0f0',
+                      backgroundColor: isListening ? SF.awning : SF.wash,
                     },
                   ]}
                 >
-                  <Ionicons
-                    name={isListening ? "mic" : "mic-off"}
+                  <MaterialCommunityIcons
+                    name={isListening ? 'microphone-outline' : 'microphone-off'}
                     size={32}
-                    color={isListening ? "white" : "#666"}
+                    color={isListening ? SF.paper : SF.ink2}
                   />
                 </Animated.View>
 
@@ -753,21 +843,55 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
 
               {/* Status Text */}
               <Text style={styles.statusText}>
-                {isProcessing ? processingStep : isListening ? 'Listening...' : 'Tap to speak'}
+                {processingStep ? vt[statusKeyFor(processingStep)] : isListening ? vt.listening : vt.tapToSpeak}
               </Text>
+
+              {/* Recognition language (starts in the app language; tap to change) */}
+              <Pressable
+                style={styles.voiceLangChip}
+                onPress={() => setShowLanguagePicker((v) => !v)}
+                accessibilityRole="button"
+                accessibilityLabel={`${vt.speakingIn} ${VOICE_LANGUAGES.find((l) => l.code === voiceLocale)?.label || ''}. ${vt.change}`}
+              >
+                <Ionicons name="language" size={20} color="#9A4800" />
+                <Text style={styles.voiceLangChipText}>
+                  {vt.speakingIn}: {VOICE_LANGUAGES.find((l) => l.code === voiceLocale)?.label || 'English'}
+                </Text>
+                <Ionicons name={showLanguagePicker ? 'chevron-up' : 'chevron-down'} size={20} color="#9A4800" />
+              </Pressable>
+              {showLanguagePicker && (
+                <View style={styles.voiceLangList}>
+                  {VOICE_LANGUAGES.map((lang) => {
+                    const active = lang.code === voiceLocale;
+                    return (
+                      <Pressable
+                        key={lang.code}
+                        onPress={() => changeVoiceLanguage(lang.code)}
+                        style={[styles.voiceLangOption, active && styles.voiceLangOptionActive]}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                      >
+                        <Text style={[styles.voiceLangOptionText, active && styles.voiceLangOptionTextActive]}>
+                          {lang.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
 
               {/* Transcription */}
               {(recognizedText || isListening) && (
                 <View style={styles.transcriptionContainer}>
                   <Text style={styles.transcriptionLabel}>
-                    {isListening ? '🎤 Live Transcription:' : '📝 Transcription:'}
+                    {vt.youSaid}
                   </Text>
                   <View style={[styles.textContainer, isListening && styles.listeningContainer]}>
                     <Text style={[styles.recognizedText, isListening && styles.listeningText]}>
-                      {recognizedText || (isListening ? 'Listening for speech...' : '')}
+                      {recognizedText || ''}
                     </Text>
                     {isListening && !recognizedText && (
-                      <Text style={styles.hintText}>Speak clearly for better recognition</Text>
+                      <Text style={styles.hintText}>{vt.speakClearly}</Text>
                     )}
                   </View>
                 </View>
@@ -776,14 +900,12 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
               {/* Translation */}
               {showTranslation && translatedText && (
                 <View style={styles.translationContainer}>
-                  <Text style={styles.translationLabel}>🌐 English Translation:</Text>
+                  <Text style={styles.translationLabel}>{vt.inEnglish}</Text>
                   <View style={styles.textContainer}>
                     <Text style={styles.translatedText}>
                       {translatedText}
                     </Text>
-                    <Text style={styles.translationNote}>
-                      Search will use this translation for better results
-                    </Text>
+
                   </View>
                 </View>
               )}
@@ -791,14 +913,14 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
               {/* Detected Languages */}
               {detectedLanguages.length > 0 && (
                 <View style={styles.languageContainer}>
-                  <Text style={styles.languageLabel}>Detected Language:</Text>
+                  <Text style={styles.languageLabel}>{vt.language}</Text>
                   {detectedLanguages.map((lang, index) => (
                     <Chip
                       key={index}
                       style={styles.languageChip}
                       textStyle={styles.languageChipText}
                     >
-                      {lang.displayName} ({Math.round(lang.confidence * 100)}%)
+                      {lang.displayName}
                     </Chip>
                   ))}
                 </View>
@@ -807,7 +929,7 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
               {/* Processing Indicator */}
               {isProcessing && (
                 <View style={styles.processingContainer}>
-                  <ActivityIndicator size="small" color="#007AFF" />
+                  <ActivityIndicator size="small" color={SF.awning} />
                 </View>
               )}
 
@@ -817,16 +939,22 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
                   mode="outlined"
                   onPress={cancelVoiceSearch}
                   style={styles.cancelButton}
+                  contentStyle={styles.modalButtonContent}
+                  labelStyle={styles.modalButtonLabel}
+                  textColor="#9A4800"
                 >
-                  Cancel
+                  {vt.cancel}
                 </Button>
                 {isListening && (
                   <Button
                     mode="contained"
                     onPress={stopVoiceSearch}
                     style={styles.stopButton}
+                    contentStyle={styles.modalButtonContent}
+                    labelStyle={styles.modalButtonLabel}
+                    buttonColor="#B35400"
                   >
-                    Stop
+                    {vt.stop}
                   </Button>
                 )}
               </View>
@@ -839,11 +967,66 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
 };
 
 const styles = StyleSheet.create({
+  voiceLangChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'center',
+    minHeight: 44,
+    paddingHorizontal: 14,
+    borderRadius: 22,
+    borderWidth: 1.5,
+    borderColor: '#9A4800',
+    backgroundColor: '#FFF1E3',
+    gap: 6,
+    marginBottom: 8,
+  },
+  voiceLangChipText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#9A4800',
+  },
+  voiceLangList: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: 8,
+    marginBottom: 12,
+  },
+  voiceLangOption: {
+    minHeight: 44,
+    minWidth: 72,
+    paddingHorizontal: 12,
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: '#BDBDBD',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#FFFFFF',
+  },
+  voiceLangOptionActive: {
+    backgroundColor: '#B35400',
+    borderColor: '#B35400',
+  },
+  voiceLangOptionText: {
+    fontSize: 15,
+    color: '#1A1A1A',
+  },
+  voiceLangOptionTextActive: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+  },
+  modalButtonContent: {
+    minHeight: 48,
+  },
+  modalButtonLabel: {
+    fontSize: 16,
+    fontWeight: '700',
+  },
   voiceButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: '#FF7D00',
+    backgroundColor: '#C43A00',
     borderRadius: 12,
     paddingHorizontal: 16,
     paddingVertical: 12,
@@ -861,9 +1044,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: '#FFFFFF',
-    borderRadius: 20,
-    width: 40,
-    height: 40,
+    borderRadius: 24,
+    width: 48,
+    height: 48,
     borderWidth: 1,
     borderColor: '#E0E0E0',
     elevation: 2,
@@ -925,7 +1108,7 @@ const styles = StyleSheet.create({
     height: 80,
     borderRadius: 40,
     borderWidth: 2,
-    borderColor: '#007AFF',
+    borderColor: SF.awning,
   },
   statusText: {
     fontSize: 18,
@@ -941,7 +1124,7 @@ const styles = StyleSheet.create({
   transcriptionLabel: {
     fontSize: 14,
     fontWeight: '600',
-    color: '#007AFF',
+    color: '#1A1A1A',
     marginBottom: 8,
     textAlign: 'left',
   },
@@ -977,7 +1160,7 @@ const styles = StyleSheet.create({
     width: '100%',
     minHeight: 50,
     borderLeftWidth: 3,
-    borderLeftColor: '#007AFF',
+    borderLeftColor: SF.awning,
   },
   recognizedText: {
     fontSize: 16,
@@ -995,8 +1178,8 @@ const styles = StyleSheet.create({
     fontWeight: '500',
   },
   hintText: {
-    fontSize: 12,
-    color: '#666',
+    fontSize: 14,
+    color: '#555555',
     fontStyle: 'italic',
     marginTop: 4,
     textAlign: 'center',
@@ -1007,7 +1190,7 @@ const styles = StyleSheet.create({
   },
   languageLabel: {
     fontSize: 14,
-    color: '#666',
+    color: '#555555',
     marginBottom: 8,
   },
   languageChip: {
@@ -1015,7 +1198,7 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   languageChipText: {
-    fontSize: 12,
+    fontSize: 14,
     color: '#1976d2',
   },
   processingContainer: {
@@ -1032,7 +1215,7 @@ const styles = StyleSheet.create({
   },
   stopButton: {
     flex: 1,
-    backgroundColor: '#007AFF',
+    backgroundColor: SF.awning,
   },
 });
 

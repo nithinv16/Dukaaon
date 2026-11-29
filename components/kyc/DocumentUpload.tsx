@@ -1,10 +1,33 @@
 import React, { useState } from 'react';
-import { View, Image, StyleSheet, Platform, Alert } from 'react-native';
-import { Button, Text, IconButton } from 'react-native-paper';
+import { View, Image, StyleSheet, Alert, Text, ActivityIndicator } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
 import { supabase } from '../../services/supabase/supabase';
-import { decode } from 'base64-arraybuffer';  
+import { decode } from 'base64-arraybuffer';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { userFacingError, withTimeout } from '../../utils/userFacingError';
+import { RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
+import { DisplayText } from '../shopfront/DisplayText';
+import { KycButton } from './KycButton';
+
+// Bundled in constants/translations/auth.ts.
+const TEXTS = {
+  permissionsRequired: 'Permissions Required',
+  mediaPermission: 'Please allow photo access to upload documents. You can turn it on in your phone settings.',
+  cameraPermission: 'Please allow camera access to take photos. You can turn it on in your phone settings.',
+  ok: 'OK',
+  pickFailed: 'Could not open the photo. Please try again.',
+  documentUpload: 'Document Upload',
+  uploadRequired: 'Please upload the required document',
+  retake: 'Change photo',
+  takePhoto: 'Take Photo',
+  chooseFile: 'Choose File',
+  uploading: 'Uploading photo...',
+};
+
+const UPLOAD_FAILED = 'Could not upload the photo. Please try again.';
+const UPLOAD_TIMEOUT_MS = 60000;  
 
 export type DocumentType = 
   | 'business_proof'
@@ -28,11 +51,12 @@ export function DocumentUpload({
   title, 
   description, 
   onUpload, 
-  takePhotoText = 'Take Photo', 
-  chooseFileText = 'Choose File' 
+  takePhotoText,
+  chooseFileText,
 }: DocumentUploadProps) {
   const [image, setImage] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const { t } = useInstantTranslation(TEXTS);
 
   const requestPermissions = async (): Promise<boolean> => {
     try {
@@ -49,11 +73,7 @@ export function DocumentUpload({
       // Request permissions first
       const hasPermissions = await requestPermissions();
       if (!hasPermissions) {
-        Alert.alert(
-          'Permissions Required',
-          'Media library permissions are required to upload documents. Please grant permissions in your device settings.',
-          [{ text: 'OK' }]
-        );
+        Alert.alert(t.permissionsRequired, t.mediaPermission, [{ text: t.ok }]);
         return;
       }
 
@@ -83,7 +103,7 @@ export function DocumentUpload({
       }
     } catch (error) {
       console.error('Error picking image:', error);
-      Alert.alert('Error', `Failed to pick image: ${(error as any).message || 'Unknown error'}. Please try again.`);
+      Alert.alert('', t.pickFailed);
     }
   };
 
@@ -92,11 +112,7 @@ export function DocumentUpload({
       // Request camera permissions
       const { status } = await ImagePicker.requestCameraPermissionsAsync();
       if (status !== 'granted') {
-        Alert.alert(
-          'Permissions Required',
-          'Camera permissions are required to take photos. Please grant permissions in your device settings.',
-          [{ text: 'OK' }]
-        );
+        Alert.alert(t.permissionsRequired, t.cameraPermission, [{ text: t.ok }]);
         return;
       }
 
@@ -126,7 +142,7 @@ export function DocumentUpload({
       }
     } catch (error) {
       console.error('Error taking photo:', error);
-      Alert.alert('Error', `Failed to take photo: ${(error as any).message || 'Unknown error'}. Please try again.`);
+      Alert.alert('', t.pickFailed);
     }
   };
 
@@ -163,12 +179,15 @@ export function DocumentUpload({
       
       console.log(`Uploading to building_image bucket, path: ${filePath}`);
       
-      const { data, error } = await supabase.storage
-        .from('building_image')
-        .upload(filePath, decode(finalBase64), {
-          contentType: 'image/jpeg',
-          upsert: true
-        });
+      const { data, error } = await withTimeout(
+        supabase.storage
+          .from('building_image')
+          .upload(filePath, decode(finalBase64), {
+            contentType: 'image/jpeg',
+            upsert: true
+          }),
+        UPLOAD_TIMEOUT_MS
+      );
 
       if (error) {
         console.error('Supabase upload error:', error);
@@ -195,7 +214,7 @@ export function DocumentUpload({
     } catch (error) {
       console.error('Upload error:', error);
       console.error('Upload error details:', JSON.stringify(error, null, 2));
-      alert(`Failed to upload document: ${error.message || 'Unknown error'}. Please try again.`);
+      Alert.alert('', userFacingError(error, UPLOAD_FAILED));
       setImage(null);
     } finally {
       setLoading(false);
@@ -204,39 +223,54 @@ export function DocumentUpload({
 
   return (
     <View style={styles.container}>
-      <Text variant="titleMedium" style={styles.title}>{title || 'Document Upload'}</Text>
-      <Text variant="bodySmall" style={styles.description}>{description || 'Please upload the required document'}</Text>
+      <DisplayText style={styles.title} accessibilityRole="header">{title || t.documentUpload}</DisplayText>
+      <Text style={styles.description}>{description || t.uploadRequired}</Text>
+
+      {/* Cream preview well: the photo once chosen, else a camera pictogram. */}
+      <View style={styles.previewWell}>
+        {image ? (
+          <Image source={{ uri: image }} style={styles.image} />
+        ) : (
+          <MaterialCommunityIcons name="camera-plus-outline" size={40} color={SF.awning} />
+        )}
+      </View>
+
+      {loading ? (
+        <View style={styles.uploadingRow} accessibilityLiveRegion="polite">
+          <ActivityIndicator size="small" color={SF.awning} />
+          <Text style={styles.uploadingText}>{t.uploading}</Text>
+        </View>
+      ) : null}
 
       {image ? (
-        <View style={styles.imageContainer}>
-          <Image source={{ uri: image }} style={styles.image} />
-          <IconButton
-            icon="refresh"
-            mode="contained"
-            onPress={pickImage}
-            style={styles.retakeButton}
-          />
-        </View>
+        <KycButton
+          variant="secondary"
+          icon="refresh"
+          label={t.retake}
+          onPress={pickImage}
+          disabled={loading}
+          style={styles.changeButton}
+        />
       ) : (
         <View style={styles.buttonContainer}>
-          <Button
-            mode="outlined"
-            icon="camera"
+          <KycButton
+            variant="secondary"
+            icon="camera-outline"
+            label={takePhotoText ?? t.takePhoto}
             onPress={takePhoto}
             loading={loading}
+            disabled={loading}
             style={styles.button}
-          >
-            {takePhotoText}
-          </Button>
-          <Button
-            mode="outlined"
-            icon="image"
+          />
+          <KycButton
+            variant="secondary"
+            icon="image-outline"
+            label={chooseFileText ?? t.chooseFile}
             onPress={pickImage}
             loading={loading}
+            disabled={loading}
             style={styles.button}
-          >
-            {chooseFileText}
-          </Button>
+          />
         </View>
       )}
     </View>
@@ -245,38 +279,53 @@ export function DocumentUpload({
 
 const styles = StyleSheet.create({
   container: {
-    marginBottom: 24,
-    padding: 16,
-    backgroundColor: '#f5f5f5',
-    borderRadius: 8,
+    marginBottom: SPACE.sm,
   },
   title: {
-    marginBottom: 8,
+    fontSize: 18,
+    lineHeight: 24,
+    color: SF.cocoa,
+    marginBottom: SPACE.xs,
   },
   description: {
-    marginBottom: 16,
-    opacity: 0.7,
+    ...TYPE.body,
+    marginBottom: SPACE.md,
+    color: SF.ink,
   },
-  buttonContainer: {
-    flexDirection: 'row',
-    justifyContent: 'space-around',
-  },
-  button: {
-    flex: 1,
-    marginHorizontal: 8,
-  },
-  imageContainer: {
-    position: 'relative',
+  previewWell: {
+    minHeight: 168,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.cream,
     alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
   },
   image: {
     width: '100%',
     height: 200,
-    borderRadius: 8,
+    resizeMode: 'cover',
   },
-  retakeButton: {
-    position: 'absolute',
-    bottom: -20,
-    backgroundColor: 'white',
+  uploadingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACE.sm,
+    marginTop: SPACE.md,
+  },
+  uploadingText: {
+    ...TYPE.body,
+    color: SF.ink,
+  },
+  buttonContainer: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: SPACE.sm,
+    marginTop: SPACE.md,
+  },
+  button: {
+    flexGrow: 1,
+    flexBasis: 140,
+  },
+  changeButton: {
+    marginTop: SPACE.md,
   },
 });

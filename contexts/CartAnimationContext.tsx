@@ -74,10 +74,10 @@ export function CartAnimationProvider({ children }: { children: React.ReactNode 
     setToastMessage(message);
     setToastType(type);
 
-    // Auto-hide after 3 seconds
+    // Errors stay longer: they need to be read, often slowly.
     toastTimeoutRef.current = setTimeout(() => {
       setToastMessage(null);
-    }, 3000);
+    }, type === 'error' ? 6000 : 3500);
   }, []);
 
   const hideToast = useCallback(() => {

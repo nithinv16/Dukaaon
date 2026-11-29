@@ -30,7 +30,7 @@ ON products(subcategory);
 -- Update table statistics for query planner
 ANALYZE products;
 
-RAISE NOTICE 'Part 1 Complete: Created composite indexes';
+DO $$ BEGIN RAISE NOTICE 'Part 1 Complete: Created composite indexes'; END $$;
 
 -- ============================================
 -- PART 2: FULL-TEXT SEARCH SETUP
@@ -81,7 +81,7 @@ SET search_vector = to_tsvector('english',
 )
 WHERE search_vector IS NULL;
 
-RAISE NOTICE 'Part 2 Complete: Added full-text search';
+DO $$ BEGIN RAISE NOTICE 'Part 2 Complete: Added full-text search'; END $$;
 
 -- ============================================
 -- PART 3: CURSOR-BASED PAGINATION RPC FUNCTION
@@ -176,7 +176,7 @@ $$;
 GRANT EXECUTE ON FUNCTION get_products_cursor TO authenticated;
 GRANT EXECUTE ON FUNCTION get_products_cursor TO anon;
 
-RAISE NOTICE 'Part 3 Complete: Created cursor pagination RPC';
+DO $$ BEGIN RAISE NOTICE 'Part 3 Complete: Created cursor pagination RPC'; END $$;
 
 -- ============================================
 -- PART 4: MATERIALIZED VIEW FOR CATEGORY COUNTS
@@ -247,18 +247,21 @@ $$;
 GRANT EXECUTE ON FUNCTION get_seller_category_counts TO authenticated;
 GRANT EXECUTE ON FUNCTION get_seller_category_counts TO anon;
 
-RAISE NOTICE 'Part 4 Complete: Created category counts materialized view';
+DO $$ BEGIN RAISE NOTICE 'Part 4 Complete: Created category counts materialized view'; END $$;
 
 -- ============================================
 -- MIGRATION COMPLETE
 -- ============================================
-RAISE NOTICE '========================================';
-RAISE NOTICE 'SCALABLE PRODUCT LOADING MIGRATION COMPLETE!';
-RAISE NOTICE '========================================';
-RAISE NOTICE 'Created:';
-RAISE NOTICE '  - Composite indexes for cursor pagination';
-RAISE NOTICE '  - Full-text search with GIN index';
-RAISE NOTICE '  - get_products_cursor RPC function';
-RAISE NOTICE '  - seller_category_counts materialized view';
-RAISE NOTICE '  - get_seller_category_counts RPC function';
-RAISE NOTICE '========================================';
+DO $$
+BEGIN
+  RAISE NOTICE '========================================';
+  RAISE NOTICE 'SCALABLE PRODUCT LOADING MIGRATION COMPLETE!';
+  RAISE NOTICE '========================================';
+  RAISE NOTICE 'Created:';
+  RAISE NOTICE '  - Composite indexes for cursor pagination';
+  RAISE NOTICE '  - Full-text search with GIN index';
+  RAISE NOTICE '  - get_products_cursor RPC function';
+  RAISE NOTICE '  - seller_category_counts materialized view';
+  RAISE NOTICE '  - get_seller_category_counts RPC function';
+  RAISE NOTICE '========================================';
+END $$;

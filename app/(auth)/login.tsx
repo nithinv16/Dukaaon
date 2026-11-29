@@ -1,93 +1,68 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, StyleSheet, Alert, Platform, Image, TouchableOpacity, ScrollView, Animated, Dimensions, KeyboardAvoidingView, Keyboard } from 'react-native';
-import { Text, ActivityIndicator } from 'react-native-paper';
-import { useRouter } from 'expo-router';
+import { View, StyleSheet, Platform, Image, Pressable, ScrollView, KeyboardAvoidingView, Keyboard, Text, ActivityIndicator } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useRouter, useLocalSearchParams } from 'expo-router';
 import { SystemStatusBar } from '../../components/SystemStatusBar';
 import { PhoneInput } from '../../components/forms/PhoneInput';
 import { RoleSelector } from '../../components/forms/RoleSelector';
 import { supabase } from '../../services/supabase/supabase';
+import { sendPhoneOtp, type OtpError } from '../../services/auth/phoneOtp';
 import { useLanguage } from '../../contexts/LanguageContext';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { translationService } from '../../services/translationService';
-import { LinearGradient } from 'expo-linear-gradient';
-import { Ionicons } from '@expo/vector-icons';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { userFacingError } from '../../utils/userFacingError';
+import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
+import { DisplayText } from '../../components/shopfront/DisplayText';
+import { Awning } from '../../components/shopfront/Awning';
+import { warningHaptic } from '../../utils/haptics';
+import { callSupport, whatsappSupport } from '../../constants/support';
 
-const { width, height } = Dimensions.get('window');
+const VALID_LOGIN_ROLES = ['retailer', 'seller'];
 
-// Premium Color Palette
-const COLORS = {
-  primary: '#FF7D00',
-  primarySoft: '#FFAB58',
-  white: '#FFFFFF',
-  background: '#FAFBFC',
-  text: '#1A1A1A',
-  textSecondary: '#6B7280',
-  border: '#E5E7EB',
+// Original English text (never changes). Bundled in constants/translations/auth.ts.
+const TEXTS = {
+  title: 'Welcome to Dukaaon',
+  subtitle: 'Enter your mobile number to continue',
+  continue: 'Continue',
+  loading: 'Loading...',
+  termsPolicy: 'By continuing, you agree to our Terms & Privacy Policy',
+  invalidPhone: 'Please enter your 10-digit mobile number',
+  startsWithZero: 'Mobile number should not start with 0',
+  tooManyRequests: 'Too many requests. Please try again later.',
+  numberNotValid: 'This mobile number is not valid. Please check and try again.',
+  goBack: 'Go back',
+  needHelp: 'Need help?',
+  callUs: 'Call us',
+  whatsapp: 'WhatsApp',
+  helpMessage: 'Hello, I need help logging in to Dukaaon.',
 };
+
+const SEND_FAILED = 'Could not send the code. Please try again.';
 
 export default function Login() {
   const router = useRouter();
-  const { currentLanguage, isLoading: languageLoading } = useLanguage();
+  const params = useLocalSearchParams<{ phone?: string; role?: string }>();
+  const { isLoading: languageLoading } = useLanguage();
+  const { t: translations } = useInstantTranslation(TEXTS);
 
-  const [phone, setPhone] = useState('');
-  const [role, setRole] = useState<string | null>(null);
+  // Prefill from params when coming back from the OTP screen ("Wrong number? Change").
+  const initialPhone = typeof params.phone === 'string' && /^\d{0,10}$/.test(params.phone) ? params.phone : '';
+  const initialRole = typeof params.role === 'string' && VALID_LOGIN_ROLES.includes(params.role) ? params.role : 'retailer';
+
+  const [phone, setPhone] = useState(initialPhone);
+  // Most users are retailers, so default to it; the selector still lets sellers switch.
+  const [role, setRole] = useState<string>(initialRole);
+  // Field validation error (shown under the phone field) and send error (shown in
+  // the box above Continue) are kept apart so each message appears only once.
+  const [phoneError, setPhoneError] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // Animation values - start fully visible (no entrance animation needed, Stack handles it)
-  const fadeAnim = useRef(new Animated.Value(1)).current;
-  const slideAnim = useRef(new Animated.Value(0)).current;
-
-  // Input section animation - start fully visible (no fade-in effect)
-  const inputFadeAnim = useRef(new Animated.Value(1)).current;
-  const inputSlideAnim = useRef(new Animated.Value(0)).current;
+  const insets = useSafeAreaInsets();
 
   // ScrollView ref for keyboard handling
   const scrollViewRef = useRef<ScrollView>(null);
-
-  // Original English text (never changes)
-  const originalTexts = {
-    title: 'Welcome Back',
-    subtitle: 'Sign in to access your account',
-    continue: 'Continue',
-    loading: 'Loading...',
-    termsPolicy: 'By continuing, you agree to our Terms & Privacy Policy'
-  };
-
-  // Dynamic translations state
-  const [translations, setTranslations] = useState(originalTexts);
-
-  // Load translations when language changes
-  useEffect(() => {
-    const loadTranslations = async () => {
-      console.log('Loading login translations for language:', currentLanguage);
-
-      if (currentLanguage === 'en') {
-        setTranslations(originalTexts);
-        return;
-      }
-
-      try {
-        const translationPromises = Object.entries(originalTexts).map(async ([key, value]) => {
-          console.log(`Translating login "${value}" to ${currentLanguage}`);
-          const translated = await translationService.translateText(value, currentLanguage);
-          console.log(`Login translation result: "${translated.translatedText}"`);
-          return [key, translated.translatedText];
-        });
-
-        const translatedEntries = await Promise.all(translationPromises);
-        const newTranslations = Object.fromEntries(translatedEntries);
-        console.log('All login translations loaded:', newTranslations);
-        setTranslations(newTranslations);
-      } catch (error) {
-        console.error('Login screen translation error:', error);
-        // Fallback to original text on error
-        setTranslations(originalTexts);
-      }
-    };
-
-    loadTranslations();
-  }, [currentLanguage]);
 
   // Handle Supabase auth state changes
   useEffect(() => {
@@ -119,12 +94,17 @@ export default function Login() {
     };
   }, []);
 
+  // A short warning buzz whenever an error message appears.
+  useEffect(() => {
+    if (phoneError || error) warningHaptic();
+  }, [phoneError, error]);
+
   // Show loading state while language is being loaded (placed after all hooks)
   if (languageLoading) {
     return (
       <View style={[styles.container, styles.loadingContainer]}>
         <SystemStatusBar style="dark" />
-        <ActivityIndicator size="large" color={COLORS.primary} />
+        <ActivityIndicator size="large" color={SF.awning} />
         <Text style={styles.loadingText}>{translations.loading}</Text>
       </View>
     );
@@ -135,84 +115,69 @@ export default function Login() {
     console.log('Role changed to:', newRole);
     setRole(newRole);
     setError('');
-    setPhone('');
+    // Keep the typed number: switching role should not make the user retype it.
+  };
+
+  const handlePhoneChange = (value: string) => {
+    setPhone(value);
+    if (phoneError) setPhoneError('');
+    if (error) setError('');
   };
 
   const validatePhone = () => {
     if (!/^\d{10}$/.test(phone)) {
-      setError('Please enter a valid 10-digit phone number (digits only)');
+      setPhoneError(translations.invalidPhone);
       return false;
     }
     if (phone.startsWith('0')) {
-      setError('Phone number should not start with 0');
+      setPhoneError(translations.startsWithZero);
       return false;
     }
-    setError('');
+    setPhoneError('');
     return true;
   };
 
+  /** Map an otp-send failure to one short, translated message. */
+  const sendErrorMessage = (err: OtpError | null | undefined): string => {
+    const code = err?.code;
+    if (code === 'rate_limited' || err?.status === 429) {
+      return translations.tooManyRequests;
+    }
+    if (code === 'invalid_phone') {
+      return translations.numberNotValid;
+    }
+    // Offline / timeout get their standard wording; anything else the fallback.
+    return userFacingError(err, SEND_FAILED);
+  };
+
   const handleLogin = async () => {
-    setLoading(true);
+    if (loading) return;
     setError('');
 
+    if (!validatePhone()) {
+      return;
+    }
+
+    setLoading(true);
     try {
-      if (!validatePhone()) {
-        setLoading(false);
+      // Store role and phone in local storage for later use
+      await AsyncStorage.setItem('user_role', role);
+      await AsyncStorage.setItem('user_phone', phone);
+
+      console.log('Sending OTP via otp-send to phone:', phone);
+      const { error: sendError } = await sendPhoneOtp(phone);
+
+      if (sendError) {
+        console.error('OTP send error:', sendError);
+        setError(sendErrorMessage(sendError));
         return;
       }
 
-      // Store role and phone in local storage for later use
-      if (role) {
-        await AsyncStorage.setItem('user_role', role);
-      }
-      await AsyncStorage.setItem('user_phone', phone);
-
-      // Use phone number without country code prefix
-      const formattedPhone = phone;
-      console.log('Sending OTP via Supabase Auth Hook to phone:', formattedPhone);
-
-      try {
-        // Send OTP using Supabase directly (like working sample)
-        console.log('Sending OTP via Supabase to:', formattedPhone);
-        console.log('Note: OTP will be sent via configured Auth Hook (AuthKey API)');
-
-        // Send OTP using Supabase (will trigger Auth Hook to AuthKey API)
-        const { error } = await supabase.auth.signInWithOtp({
-          phone: formattedPhone,
-        });
-
-        if (error) {
-          console.error('Supabase OTP error:', error);
-          // Provide more specific error messages
-          if (error.message.includes('Hook')) {
-            throw new Error('OTP service temporarily unavailable. Please try again.');
-          }
-          throw error;
-        }
-
-        console.log('OTP sent successfully via Supabase Auth Hook');
-        router.replace(`/(auth)/otp?phone=${phone}&role=${role}&isNewUser=true`);
-      } catch (supabaseError: any) {
-        console.error('Supabase phone auth error:', supabaseError);
-
-        let errorMsg = supabaseError.message || 'Failed to send verification code';
-
-        // Handle specific Supabase/Auth Hook errors
-        if (errorMsg.includes('rate')) {
-          errorMsg = 'Too many requests. Please try again later.';
-        } else if (errorMsg.includes('Hook')) {
-          errorMsg = 'OTP service temporarily unavailable. Please try again.';
-        } else if (errorMsg.includes('phone')) {
-          errorMsg = 'The phone number format is incorrect. Please use format: 9876543210';
-        } else if (errorMsg.includes('network') || errorMsg.includes('connection')) {
-          errorMsg = 'Network error. Please check your internet connection and try again.';
-        }
-
-        setError(errorMsg);
-      }
-    } catch (error: any) {
-      console.error('Login error:', error);
-      setError(error.message || 'An error occurred during login');
+      console.log('OTP sent successfully');
+      router.replace(`/(auth)/otp?phone=${phone}&role=${role}&isNewUser=true`);
+    } catch (err: any) {
+      console.error('Login error:', err);
+      setError(userFacingError(err, SEND_FAILED));
     } finally {
       setLoading(false);
     }
@@ -220,25 +185,7 @@ export default function Login() {
 
   return (
     <View style={styles.container}>
-
-      <SystemStatusBar style="light" />
-
-      {/* Orange Gradient Header */}
-      <LinearGradient
-        colors={[COLORS.primary, COLORS.primarySoft]}
-        start={{ x: 0, y: 0 }}
-        end={{ x: 1, y: 1 }}
-        style={styles.headerBackground}
-      />
-
-      {/* Back Button */}
-      <TouchableOpacity
-        style={styles.backButton}
-        onPress={() => router.push('/(auth)/language')}
-        activeOpacity={0.7}
-      >
-        <Ionicons name="chevron-back" size={28} color={COLORS.white} />
-      </TouchableOpacity>
+      <SystemStatusBar style="dark" />
 
       <KeyboardAvoidingView
         style={{ flex: 1 }}
@@ -247,224 +194,237 @@ export default function Login() {
       >
         <ScrollView
           ref={scrollViewRef}
-          contentContainerStyle={styles.scrollContent}
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + SPACE.lg }]}
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
           bounces={false}
         >
-
-          <View style={styles.headerContent}>
-            <View style={styles.logoContainer}>
-              <Image
-                source={require('../../assets/images/logo.png')}
-                style={styles.logo}
-              />
-            </View>
-            <Text style={styles.headerTitle}>{translations.title}</Text>
+          {/* Saffron shopfront header with the logo; the awning hangs over the form. */}
+          <View style={[styles.header, { paddingTop: insets.top + SPACE.sm }]}>
+            <Pressable
+              style={styles.backButton}
+              android_ripple={{ color: SF.cream2, borderless: true }}
+              onPress={() => router.push('/(auth)/language')}
+              accessibilityRole="button"
+              accessibilityLabel={translations.goBack}
+            >
+              <MaterialCommunityIcons name="arrow-left" size={26} color={SF.cocoa} />
+            </Pressable>
+            <Image
+              source={require('../../assets/images/logo.png')}
+              style={styles.logo}
+              resizeMode="contain"
+              accessibilityRole="image"
+              accessibilityLabel="dukaaOn"
+            />
+            <DisplayText style={styles.headerTitle} accessibilityRole="header">
+              {translations.title}
+            </DisplayText>
             <Text style={styles.headerSubtitle}>{translations.subtitle}</Text>
+            <View style={styles.awning} pointerEvents="none">
+              <Awning />
+            </View>
           </View>
 
-          {/* White Card Section */}
-          <Animated.View
-            style={[
-              styles.formCard,
-              {
-                opacity: fadeAnim,
-                transform: [{ translateY: slideAnim }]
-              }
-            ]}
-          >
-            <View style={styles.formContent}>
-              <RoleSelector
-                value={role || ''}
-                onChange={handleRoleChange}
-              />
+          <View style={styles.formContent}>
+            <RoleSelector
+              value={role}
+              onChange={handleRoleChange}
+            />
 
-              {role && (
-                <Animated.View style={{
-                  opacity: inputFadeAnim,
-                  transform: [{ translateY: inputSlideAnim }]
-                }}>
-                  <PhoneInput
-                    value={phone}
-                    onChange={setPhone}
-                    error={error}
-                  />
+            <PhoneInput
+              value={phone}
+              onChange={handlePhoneChange}
+              error={phoneError}
+            />
 
-                  {error ? (
-                    <View style={styles.errorContainer}>
-                      <Ionicons name="alert-circle" size={20} color={COLORS.primary} style={{ marginRight: 6 }} />
-                      <Text style={styles.errorText}>{error}</Text>
-                    </View>
-                  ) : null}
+            {error ? (
+              <View style={styles.errorContainer} accessibilityLiveRegion="polite">
+                <MaterialCommunityIcons name="alert-circle-outline" size={20} color={SF.danger} style={styles.errorIcon} />
+                <Text style={styles.errorText}>{error}</Text>
+              </View>
+            ) : null}
 
-                  <TouchableOpacity
-                    style={styles.loginButton}
-                    onPress={handleLogin}
-                    disabled={loading}
-                    activeOpacity={0.8}
-                  >
-                    {loading ? (
-                      <ActivityIndicator color={COLORS.white} size="small" />
-                    ) : (
-                      <>
-                        <Text style={styles.loginButtonText}>{translations.continue}</Text>
-                        <Ionicons name="arrow-forward" size={20} color={COLORS.white} />
-                      </>
-                    )}
-                  </TouchableOpacity>
-                </Animated.View>
+            <Pressable
+              style={[styles.loginButton, loading && styles.loginButtonBusy]}
+              android_ripple={{ color: 'rgba(255,255,255,0.25)' }}
+              onPress={handleLogin}
+              disabled={loading}
+              accessibilityRole="button"
+              accessibilityLabel={translations.continue}
+              accessibilityState={{ busy: loading, disabled: loading }}
+            >
+              {loading ? (
+                <ActivityIndicator color={SF.paper} size="small" />
+              ) : (
+                <>
+                  <DisplayText style={styles.loginButtonText}>{translations.continue}</DisplayText>
+                  <MaterialCommunityIcons name="arrow-right" size={22} color={SF.paper} />
+                </>
               )}
+            </Pressable>
 
-              <Text style={styles.footerText}>
-                {translations.termsPolicy}
-              </Text>
+            {/* A person is always one tap away (PRODUCT.md), even before login. */}
+            <View style={styles.helpRow}>
+              <Text style={styles.helpLabel}>{translations.needHelp}</Text>
+              <Pressable
+                onPress={callSupport}
+                style={styles.helpLink}
+                android_ripple={{ color: SF.cream2 }}
+                accessibilityRole="button"
+                accessibilityLabel={`${translations.needHelp} ${translations.callUs}`}
+              >
+                <MaterialCommunityIcons name="phone-outline" size={20} color={SF.awning} />
+                <Text style={styles.helpLinkText}>{translations.callUs}</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => whatsappSupport(translations.helpMessage)}
+                style={styles.helpLink}
+                android_ripple={{ color: SF.cream2 }}
+                accessibilityRole="button"
+                accessibilityLabel={`${translations.needHelp} ${translations.whatsapp}`}
+              >
+                <MaterialCommunityIcons name="whatsapp" size={20} color={SF.awning} />
+                <Text style={styles.helpLinkText}>{translations.whatsapp}</Text>
+              </Pressable>
             </View>
-          </Animated.View>
+
+            <Text style={styles.footerText}>
+              {translations.termsPolicy}
+            </Text>
+          </View>
         </ScrollView>
       </KeyboardAvoidingView>
     </View>
   );
 }
 
+const LOGO_HEIGHT = 60;
+
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: COLORS.background,
+    backgroundColor: SF.paper,
   },
   loadingContainer: {
     justifyContent: 'center',
     alignItems: 'center',
-    backgroundColor: COLORS.white,
   },
   loadingText: {
+    ...TYPE.body,
     marginTop: 12,
-    color: COLORS.textSecondary,
-  },
-  headerBackground: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    height: height * 0.45, // Top 45% is orange
-  },
-  backButton: {
-    position: 'absolute',
-    top: Platform.OS === 'android' ? 40 : 50,
-    left: 16,
-    zIndex: 10,
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: 'rgba(255, 255, 255, 0.2)',
-    justifyContent: 'center',
-    alignItems: 'center',
+    color: SF.ink2,
   },
   scrollContent: {
     flexGrow: 1,
-    justifyContent: 'flex-start', // Allow content to flow
   },
-  headerContent: {
+  header: {
+    backgroundColor: SF.saffron,
     alignItems: 'center',
-    paddingTop: Platform.OS === 'android' ? 60 : 80,
-    paddingBottom: 40,
-    paddingHorizontal: 20,
-    zIndex: 1,
+    paddingHorizontal: SPACE.xl,
+    paddingBottom: SPACE.lg,
+    zIndex: 2,
   },
-  logoContainer: {
-    marginBottom: 16,
-    borderRadius: 24,
-    overflow: 'hidden',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.15,
-    shadowRadius: 12,
-    elevation: 8,
-    // Add white background for the logo cutout if the image is transparent
-    backgroundColor: 'rgba(255,255,255,0.2)', // Subtle glass effect container
+  backButton: {
+    alignSelf: 'flex-start',
+    marginLeft: -SPACE.md,
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   logo: {
-    width: 120,
-    height: 60,
-    resizeMode: 'cover',
-    borderRadius: 24,
-  },
-  brandText: {
-    fontSize: 28,
-    fontWeight: '800',
-    color: COLORS.white,
-    marginBottom: 8,
-    textAlign: 'center',
-    letterSpacing: 0.5,
+    // The logo's own saffron ground blends into the header.
+    height: LOGO_HEIGHT,
+    width: Math.round((LOGO_HEIGHT * 402) / 226),
+    marginTop: -SPACE.sm,
   },
   headerTitle: {
-    fontSize: 24,
-    fontWeight: 'bold',
-    color: COLORS.white,
-    marginBottom: 8,
+    ...TYPE.title,
+    color: SF.cocoa,
     textAlign: 'center',
   },
   headerSubtitle: {
-    fontSize: 16,
-    color: 'rgba(255, 255, 255, 0.9)',
+    ...TYPE.body,
+    color: SF.cocoa,
     textAlign: 'center',
+    marginTop: 2,
   },
-  formCard: {
-    backgroundColor: COLORS.white,
-    borderTopLeftRadius: 30,
-    borderTopRightRadius: 30,
-    padding: 24,
-    minHeight: height * 0.6, // Ensure card takes up remaining space
-    elevation: 20,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: -5 }, // Shadow moving UP
-    shadowOpacity: 0.1,
-    shadowRadius: 20,
+  awning: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: -13,
   },
   formContent: {
-    paddingTop: 10,
+    flex: 1,
+    paddingHorizontal: SPACE.lg + 4,
+    paddingTop: SPACE.xl + 8,
   },
   errorContainer: {
     flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#FFF0ED',
-    padding: 12,
-    borderRadius: 8,
-    marginBottom: 16,
-    borderWidth: 1,
-    borderColor: '#FFCDC2',
+    alignItems: 'flex-start',
+    marginBottom: SPACE.md,
+  },
+  errorIcon: {
+    marginRight: 6,
   },
   errorText: {
-    color: '#D32F2F',
     flex: 1,
     fontSize: 14,
+    lineHeight: 19,
+    color: SF.danger,
+  },
+  loginButtonBusy: {
+    opacity: 0.85,
   },
   loginButton: {
-    backgroundColor: COLORS.primary,
-    borderRadius: 16,
-    height: 56,
+    backgroundColor: SF.awning,
+    borderRadius: RADIUS.lg,
+    minHeight: 56,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    shadowColor: COLORS.primary,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 12,
-    elevation: 8,
-    marginTop: 8,
-    marginBottom: 24,
+    gap: SPACE.sm,
+    paddingHorizontal: SPACE.lg,
+    marginTop: SPACE.xs,
+    marginBottom: SPACE.xl,
+    overflow: 'hidden',
   },
   loginButtonText: {
-    color: COLORS.white,
-    fontSize: 18,
-    fontWeight: '600',
-    marginRight: 8,
+    ...TYPE.button,
+    color: SF.paper,
+  },
+  helpRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 'auto', // sits quietly at the bottom, just above the terms line
+    marginBottom: SPACE.xs,
+  },
+  helpLabel: {
+    ...TYPE.meta,
+    color: SF.ink2,
+    marginRight: SPACE.xs,
+  },
+  helpLink: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: MIN_TOUCH,
+    paddingHorizontal: SPACE.sm,
+    borderRadius: RADIUS.md,
+    gap: 6,
+  },
+  helpLinkText: {
+    ...TYPE.label,
+    color: SF.awning,
   },
   footerText: {
+    ...TYPE.meta,
     textAlign: 'center',
-    color: COLORS.textSecondary,
-    fontSize: 12,
-    marginTop: 'auto',
-    marginBottom: 20,
+    color: SF.ink2,
+    marginBottom: SPACE.sm,
   },
 });

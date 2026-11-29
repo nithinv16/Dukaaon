@@ -1,5 +1,6 @@
 import messaging from '@react-native-firebase/messaging';
 import { Platform, Alert, Linking } from 'react-native';
+import { router } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../supabase/supabase';
 import { NotificationPermissionService } from '../permissions/NotificationPermissionService';
@@ -188,32 +189,91 @@ class FCMService {
     this.addToNotificationStore(remoteMessage);
   }
 
-  private handleNotificationPress(remoteMessage: any) {
-    const { data } = remoteMessage;
-    
-    if (data?.type) {
-      switch (data.type) {
-        case 'order_update':
-          // Navigate to order details
-          if (data.orderId) {
-            // You can use a navigation service here
-            console.log('Navigate to order:', data.orderId);
-          }
-          break;
-        case 'delivery_update':
-          // Navigate to delivery tracking
-          if (data.orderId) {
-            console.log('Navigate to delivery tracking:', data.orderId);
-          }
-          break;
-        case 'otp':
-          // Handle OTP notification
-          console.log('OTP notification:', data.otp);
-          break;
-        default:
-          console.log('General notification pressed');
+  /**
+   * Resolve a notification payload to a route.
+   *
+   * Returns null when there is nothing better to do than leave the user where
+   * they are — an OTP notification, for instance, is informational and should not
+   * yank the screen out from under someone mid-task.
+   */
+  private resolveNotificationRoute(
+    data: Record<string, any> | undefined
+  ): { pathname: string; params?: Record<string, string> } | null {
+    if (!data) return null;
+
+    const orderId = data.orderId || data.order_id || data.master_order_id;
+
+    switch (data.type) {
+      case 'order_update':
+      case 'delivery_update':
+      case 'payment':
+      case 'payment_update':
+        // A concrete order to show; otherwise fall through to the list.
+        return orderId
+          ? { pathname: '/(main)/orders/[id]', params: { id: String(orderId) } }
+          : { pathname: '/(main)/orders' };
+
+      case 'new_order':
+        // Seller-facing. The inbox is correct here rather than the buyer's order
+        // detail screen, which is not the seller's view of the order.
+        return { pathname: '/(main)/notifications' };
+
+      case 'otp':
+        // Deliberately no navigation: the code is in the notification itself.
+        return null;
+
+      default:
+        return { pathname: '/(main)/notifications' };
+    }
+  }
+
+  /**
+   * Navigate, retrying briefly while the router mounts.
+   *
+   * getInitialNotification() resolves during startup, which can be before the
+   * Expo Router tree exists. A single push at that moment is silently lost, which
+   * is the cold-start half of "tapping a notification does nothing". Retrying for
+   * a few seconds covers the gap without needing the navigator to call back into
+   * this service.
+   */
+  private navigateToRoute(
+    route: { pathname: string; params?: Record<string, string> },
+    attempt: number = 0
+  ) {
+    const MAX_ATTEMPTS = 12; // ~6s at 500ms
+    try {
+      router.push({ pathname: route.pathname, params: route.params });
+      console.log('FCM: navigated to', route.pathname);
+    } catch (error) {
+      if (attempt < MAX_ATTEMPTS) {
+        setTimeout(() => this.navigateToRoute(route, attempt + 1), 500);
+      } else {
+        console.warn(
+          'FCM: could not navigate to',
+          route.pathname,
+          '- navigation never became ready',
+          error
+        );
       }
     }
+  }
+
+  private handleNotificationPress(remoteMessage: any) {
+    const { data } = remoteMessage;
+
+    // This previously only console.logged the intended destination, so every
+    // notification tap — foreground, background and cold start — left the user on
+    // whatever screen they were already on.
+    const route = this.resolveNotificationRoute(data);
+
+    if (!route) {
+      console.log('FCM: notification has no destination, staying put', {
+        type: data?.type,
+      });
+      return;
+    }
+
+    this.navigateToRoute(route);
   }
 
   private addToNotificationStore(remoteMessage: any) {

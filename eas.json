@@ -2,7 +2,6 @@
   "cli": {
     "version": ">= 12.0.0"
   },
-
   "build": {
     "development": {
       "developmentClient": true,
@@ -13,7 +12,6 @@
       "android": {
         "buildType": "apk",
         "env": {
-          "EXPO_UPDATES_NATIVE_DEBUG": "1",
           "GRADLE_OPTS": "-Xmx4g -XX:MaxMetaspaceSize=512m",
           "ANDROID_USE_ANDROIDX": "true",
           "ANDROID_ENABLE_JETIFIER": "true",
@@ -41,9 +39,6 @@
         "gradleCommand": ":app:bundleRelease",
         "buildType": "app-bundle",
         "env": {
-          "EXPO_UPDATES_ENABLED": "false",
-          "EXPO_UPDATES_CHECK_ON_LAUNCH": "NEVER",
-          "EXPO_UPDATES_USE_CLASSIC_UPDATES": "true",
           "GRADLE_OPTS": "-Xmx8g -XX:MaxMetaspaceSize=2g -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -Dfile.encoding=UTF-8 -Dorg.gradle.jvmargs=-Xmx8g -Dorg.gradle.daemon=false",
           "ANDROID_USE_ANDROIDX": "true",
           "ANDROID_ENABLE_JETIFIER": "false",
@@ -68,9 +63,6 @@
         "gradleCommand": ":app:assembleRelease",
         "buildType": "apk",
         "env": {
-          "EXPO_UPDATES_ENABLED": "false",
-          "EXPO_UPDATES_CHECK_ON_LAUNCH": "NEVER",
-          "EXPO_UPDATES_USE_CLASSIC_UPDATES": "true",
           "GRADLE_OPTS": "-Xmx8g -XX:MaxMetaspaceSize=2g -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -Dfile.encoding=UTF-8 -Dorg.gradle.jvmargs=-Xmx8g -Dorg.gradle.daemon=false",
           "ANDROID_USE_ANDROIDX": "true",
           "ANDROID_ENABLE_JETIFIER": "false",
@@ -93,9 +85,6 @@
     "base": {
       "node": "18.18.0",
       "yarn": "1.22.19",
-      "env": {
-        "EXPO_UPDATES_ENABLED": "false"
-      },
       "cache": {
         "key": "eas-build-pre-1.0"
       }

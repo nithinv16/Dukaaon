@@ -90,6 +90,7 @@ export const useAuthStore = create<SimplifiedAuthState>((set, get) => ({
           business_details,
           latitude,
           longitude,
+          location_address,
           seller_details:seller_details(*)
         `)
         .eq('id', session.user.id)

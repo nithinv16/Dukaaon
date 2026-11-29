@@ -1,18 +1,35 @@
-import React, { useEffect, useState } from 'react';
-import { View, StyleSheet, ScrollView, Image, ActivityIndicator, Alert, Animated, TextInput } from 'react-native';
-import { Text, Button, Card, IconButton, Divider, Portal, Snackbar, Chip } from 'react-native-paper';
-import { Stack, useRouter } from 'expo-router';
-import { useCartStore } from '../../../store/cart';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { View, StyleSheet, ScrollView, ActivityIndicator, Alert, Text, Pressable, Image } from 'react-native';
+import { Portal, Snackbar, Modal } from 'react-native-paper';
+import { useRouter } from 'expo-router';
+import { useFocusEffect } from '@react-navigation/native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import NetInfo from '@react-native-community/netinfo';
+import { useCartStore, CartItem } from '../../../store/cart';
 import { usePaymentStore } from '../../../store/payment';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
+import { userFacingError, withTimeout, translateNow } from '../../../utils/userFacingError';
+import { SF, RADIUS, SPACE, TYPE, MIN_TOUCH } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import { Pictogram, pictogramFor } from '../../../components/shopfront/Pictogram';
+import { formatRupees } from '../../../components/shopfront/PackTile';
+import { parsePackSize } from '../../../utils/packSize';
+import { thumbUrl } from '../../../utils/imageThumb';
+import { tapHaptic } from '../../../utils/haptics';
+import { callNumber } from '../../../constants/support';
+import { useHideBottomNavWhileFocused } from '../../../contexts/BottomNavContext';
+import { PendingPaymentBanner } from '../../../components/payment/PendingPaymentBanner';
 import { supabase } from '../../../services/supabase/supabase';
 import { useAuthStore } from '../../../store/auth';
 import { useEdgeToEdge, getSafeAreaStyles } from '../../../utils/android15EdgeToEdge';
-import ProductImage from '../../../components/common/ProductImage';
-import * as Location from 'expo-location';
 import { useLanguage } from '../../../contexts/LanguageContext';
 import { translationService } from '../../../services/translationService';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTranslateDynamic } from '../../../utils/translationUtils';
+import { SuccessTick } from '../../../components/shopfront/SuccessTick';
+import { MasterOrderService } from '../../../services/masterOrderService';
+import { ScaledTextInput } from '../../../components/common/ScaledTextInput';
+import { quoteDeliveryFee } from '../../../services/delivery/deliveryQuote';
 
 // Safe router hook with validation
 const useSafeRouter = () => {
@@ -220,12 +237,91 @@ const evaluateNudgeCondition = async (
   }
 };
 
+const TEXTS = {
+  cartCleared: 'Cart cleared',
+  clearFailed: 'Could not clear the cart. Please try again.',
+  clearTitle: 'Clear cart?',
+  clearMessage: 'All items will be removed from your cart.',
+  clearConfirm: 'Clear cart',
+  cancel: 'Cancel',
+  locationRequired: 'Shop location needed',
+  locationRequiredMessage: 'Your shop location is not set. We need it to work out the delivery fee and deliver your order.',
+  setLocation: 'Set shop location',
+  ok: 'OK',
+  orderError: 'Order Error',
+  sellerLocationError: "Couldn't calculate delivery fee",
+  sellerLocationDetail: "A shop in your cart has no location saved, so we can't work out the delivery fee. Remove its items or call support.",
+  noInternet: 'No internet connection. Please check your network and try again.',
+  cartSaved: 'Your cart is saved. Place the order when you are back online.',
+  orderFailed: 'Could not place your order. Please try again.',
+  feeChanged: 'The delivery fee changed. Please check the new total and try again.',
+  addPaymentMethod: 'Add payment method',
+  placeOrderCod: 'Place order',
+  proceedToCheckout: 'Continue to payment',
+  emptyTitle: 'Your cart is empty',
+  emptyMessage: 'Add some products to get started',
+  browseProducts: 'Browse products',
+  orderByCall: 'Order by call',
+  yourCart: 'Your cart',
+  itemsLabel: 'Items',
+  deliveryFee: 'Delivery fee',
+  feeCalculating: 'Delivery fee: calculating…',
+  feeFailed: "Couldn't calculate delivery fee",
+  retry: 'Try again',
+  freeDelivery: 'Free delivery',
+  freeDeliveryHint: 'Add items worth ₹{amount} more for free delivery',
+  toPay: 'To pay',
+  totalPlusDelivery: '₹{amount} + delivery fee',
+  payWith: 'Pay with {method}',
+  cashOnDelivery: 'Cash on delivery',
+  onlineMethod: 'UPI, card or net banking',
+  change: 'Change',
+  call: 'Call',
+  kmAway: '{km} km away',
+  each: '₹{price} each',
+  sellerTotal: '{name} total',
+  removeShort: 'Remove',
+  quantity: 'Quantity',
+  dismiss: 'Dismiss',
+  removed: '{name} removed',
+  undo: 'Undo',
+  undoFailed: 'Could not put the item back. Please add it again.',
+  priceChanged: 'Price changed ₹{old} → ₹{new}',
+  items: 'items',
+  item: 'item',
+  unknownSeller: 'Unknown Seller',
+  product: 'Product',
+  twoWheeler: 'Two-wheeler',
+  threeWheeler: 'Three-wheeler',
+  fourWheeler: 'Four-wheeler',
+  km: 'km',
+  decrease: 'Decrease quantity',
+  increase: 'Increase quantity',
+  remove: 'Remove item',
+  // Confirmation sheet
+  confirmTitle: 'Check your order',
+  deliverTo: 'Deliver to',
+  noAddress: 'No shop address saved',
+  grandTotal: 'Grand total',
+  payCash: 'Pay ₹{amount} cash on delivery',
+  placeOrder: 'Place order',
+  goBack: 'Go back',
+  // Success
+  orderPlaced: 'Order placed',
+  orderNumber: 'Order number',
+  amount: 'Amount',
+  viewMyOrders: 'View my orders',
+};
+
+type FeeStatus = 'calculating' | 'ready' | 'noLocation' | 'error';
+
 export default function Cart() {
   const user = useAuthStore(state => state.user);
   const { insets } = useEdgeToEdge({ statusBarStyle: 'dark' });
   const [snackbarVisible, setSnackbarVisible] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState('');
-  const { items, removeItem, updateQuantity, loading, clearCart, calculateDeliveryFee } = useCartStore();
+  const [undoItem, setUndoItem] = useState<CartItem | null>(null);
+  const { items, removeItem, updateQuantity, loading, clearCart, calculateDeliveryFee, addToCart } = useCartStore();
   const [clearingCart, setClearingCart] = useState(false);
   const [deletingItems, setDeletingItems] = useState<Set<string>>(new Set());
   const [editableQuantities, setEditableQuantities] = useState<{ [key: string]: string }>({});
@@ -240,94 +336,60 @@ export default function Cart() {
   const [translatedNudges, setTranslatedNudges] = useState<CartNudge[]>([]);
   const [nudgesLoading, setNudgesLoading] = useState(true);
 
-  // Animation and Scroll State
-  const scrollY = React.useRef(new Animated.Value(0)).current;
-  const [contentHeight, setContentHeight] = useState(0);
-  const [containerHeight, setContainerHeight] = useState(0);
-  const [scrollPosition, setScrollPosition] = useState(0);
-  const isScrollable = contentHeight > containerHeight + 20; // +20 threshold
+  // COD placement: confirmation first, one order per tap.
+  const [confirmVisible, setConfirmVisible] = useState(false);
+  const [isPlacing, setIsPlacing] = useState(false);
+  const placingRef = useRef(false);
+  const [successInfo, setSuccessInfo] = useState<{ orderNumbers: string[]; amount: number } | null>(null);
+  const [feeStatus, setFeeStatus] = useState<FeeStatus>('calculating');
 
-  const floatingCardOpacity = scrollY.interpolate({
-    inputRange: [0, 50],
-    outputRange: [1, 0],
-    extrapolate: 'clamp',
-  });
+  const { t: tx } = useInstantTranslation(TEXTS);
+  const t = (key: keyof typeof TEXTS) => tx[key];
+  const fill = (key: keyof typeof TEXTS, values: Record<string, string>) =>
+    Object.entries(values).reduce((acc, [k, v]) => acc.replace(`{${k}}`, v), tx[key]);
 
-  const floatingCardTranslateY = scrollY.interpolate({
-    inputRange: [0, 50],
-    outputRange: [0, 100],
-    extrapolate: 'clamp',
-  });
+  // Task screen: the cart has its own bottom action bar, so the floating nav
+  // steps aside while the cart has items, and comes back when leaving.
+  const hasItems = items.length > 0;
+  useHideBottomNavWhileFocused(hasItems);
 
-  // Define original texts for translation
-  const originalTexts = {
-    cartCleared: 'Cart cleared successfully',
-    clearFailed: 'Failed to clear cart',
-    locationRequired: 'Location Required',
-    locationRequiredMessage: 'Please enable location access to calculate delivery fees and place orders.',
-    ok: 'OK',
-    orderError: 'Order Error',
-    sellerLocationError: 'Unable to get seller location information',
-    orderFailed: 'Failed to place order',
-    orderPlacedSuccessfully: 'Order placed successfully!',
-    addPaymentMethod: 'Add Payment Method',
-    placeOrder: 'Place Order',
-    proceedToCheckout: 'Proceed to Checkout',
-    emptyTitle: 'Your cart is empty',
-    emptyMessage: 'Add some products to get started',
-    browseProducts: 'Browse Products',
-    orderByCall: 'Order by Call',
-    title: 'Cart',
-    totalItems: 'Total Items',
-    subtotal: 'Subtotal',
-    deliveryFee: 'Delivery Fee',
-    total: 'Total',
-    payment: 'Payment',
-    change: 'Change',
-    priceWarningTitle: 'Price may vary for some products',
-    priceWarningMessage: 'Some products like Onions, Potatoes, Garlic, and Rice have prices that change frequently. The seller may not update prices in real-time. You can check the final bill and pay by Cash on Delivery.',
-    dismiss: 'Dismiss',
-    // Add more nudge translations here as needed
-    minOrderTitle: 'Minimum order value',
-    minOrderMessage: 'Add more items to qualify for special offers.',
-    deliveryTimeTitle: 'Estimated delivery time',
-    deliveryTimeMessage: 'Your order will be delivered within the estimated time.'
-  };
-
-  // State for translations
-  const [translations, setTranslations] = useState(originalTexts);
-
-  // Load translations when language changes
+  // Seller headings: distance and phone for the Call button (display only;
+  // the delivery fee has its own lookup below).
+  const [sellerMeta, setSellerMeta] = useState<Record<string, { latitude?: number; longitude?: number; phone?: string }>>({});
+  const sellerIdsKey = useMemo(
+    () => [...new Set(items.map(item => item.seller_id).filter(Boolean))].sort().join(','),
+    [items]
+  );
   useEffect(() => {
-    const loadTranslations = async () => {
+    const ids = sellerIdsKey ? sellerIdsKey.split(',') : [];
+    if (ids.length === 0) return;
+    let cancelled = false;
+    (async () => {
       try {
-        if (!currentLanguage || currentLanguage === 'en') {
-          setTranslations(originalTexts);
-          return;
-        }
-
-        // Translate each text individually using translateText method (like stock screen)
-        const translationPromises = Object.entries(originalTexts).map(async ([key, value]) => {
-          const translated = await translationService.translateText(value, currentLanguage);
-          return [key, translated.translatedText];
+        const [locations, phones] = await Promise.all([
+          withTimeout(supabase.from('seller_details').select('user_id, latitude, longitude').in('user_id', ids), 15000),
+          withTimeout(supabase.from('profiles').select('id, phone_number').in('id', ids), 15000),
+        ]);
+        if (cancelled) return;
+        const next: Record<string, { latitude?: number; longitude?: number; phone?: string }> = {};
+        ((locations as any)?.data || []).forEach((row: any) => {
+          if (row?.latitude && row?.longitude) {
+            next[row.user_id] = { ...next[row.user_id], latitude: Number(row.latitude), longitude: Number(row.longitude) };
+          }
         });
-
-        const translatedEntries = await Promise.all(translationPromises);
-        const newTranslations = Object.fromEntries(translatedEntries);
-        setTranslations(newTranslations);
+        ((phones as any)?.data || []).forEach((row: any) => {
+          if (row?.phone_number) next[row.id] = { ...next[row.id], phone: String(row.phone_number) };
+        });
+        setSellerMeta(next);
       } catch (error) {
-        console.error('Error loading translations:', error);
-        setTranslations(originalTexts); // Fallback to original texts
+        console.warn('[Cart] Could not load seller headings:', error);
       }
+    })();
+    return () => {
+      cancelled = true;
     };
+  }, [sellerIdsKey]);
 
-    loadTranslations();
-  }, [currentLanguage]);
-
-  // Create a synchronous translation function for UI text
-  const t = (key: string) => {
-    return translations[key as keyof typeof translations] || key;
-  };
   // Sync editable quantities with cart items (only add new items, don't overwrite existing edits)
   useEffect(() => {
     setEditableQuantities(prev => {
@@ -336,17 +398,6 @@ export default function Cart() {
         // Only initialize if not already set (allows user to edit without interference)
         if (!(item.uniqueId in updated)) {
           updated[item.uniqueId] = item.quantity.toString();
-        } else {
-          // If item quantity changed externally (e.g., from +/- buttons), update the editable value
-          // Only update if the editable value doesn't match the actual quantity (user might be editing)
-          const currentEditable = parseInt(updated[item.uniqueId] || '0', 10);
-          if (currentEditable === item.quantity) {
-            // Values match, keep editable value as-is
-          } else if (!isNaN(currentEditable) && currentEditable !== item.quantity) {
-            // Editable value exists and doesn't match - this means user edited it, keep it
-            // But if the actual quantity changed from +/- buttons, we need to sync
-            // We'll let onBlur handle the sync to avoid interrupting user input
-          }
         }
       });
       // Remove quantities for items that no longer exist in cart
@@ -410,12 +461,13 @@ export default function Cart() {
   };
 
   const [locationLoading, setLocationLoading] = useState(true);
-  const [locationError, setLocationError] = useState('');
   const [deliveryDetails, setDeliveryDetails] = useState({
     fee: 0,
     vehicleType: '2 wheeler',
     distance: 0
   });
+  // Set by the database (app_config 'delivery_fee'); null = no free delivery.
+  const [freeDeliveryMin, setFreeDeliveryMin] = useState<number | null>(null);
 
   // Store locations for delivery calculation
   const [userLocation, setUserLocation] = useState({
@@ -423,11 +475,10 @@ export default function Cart() {
     longitude: 0
   });
 
-  // Add this state to track if we have all needed locations
-  const [locationsReady, setLocationsReady] = useState(false);
-
   useEffect(() => {
     useCartStore.getState().loadCart();
+    // Restore the remembered payment method (Cash on Delivery if none).
+    usePaymentStore.getState().hydrateDefaultMethod?.();
     loadUserLocation();
     loadDismissedNudges();
     loadCartNudges();
@@ -559,7 +610,8 @@ export default function Cart() {
         // Note: Product names (item.name) should NOT be translated - they are brand names/proper nouns
         // Note: Unit should NOT be translated - it's a measurement unit (kg, liter, etc.)
         // Only translate seller_name field
-        const translated = await translateArrayFields(items, ['seller_name'], currentLanguage);
+        // Seller names are proper nouns too, so nothing in a cart line is translated.
+        const translated = items;
         setTranslatedItems(translated);
       } catch (error) {
         console.error('Error translating cart items:', error);
@@ -714,10 +766,11 @@ export default function Cart() {
 
   // Effect to calculate delivery fee when locations and loading state change
   useEffect(() => {
-    if (!locationLoading &&
-      userLocation?.latitude &&
-      userLocation?.longitude) {
+    if (locationLoading || items.length === 0) return;
+    if (userLocation?.latitude && userLocation?.longitude) {
       calculateDeliveryFeeForCart();
+    } else {
+      setFeeStatus('noLocation');
     }
   }, [locationLoading, userLocation, items]);
 
@@ -725,177 +778,140 @@ export default function Cart() {
   const loadUserLocation = async () => {
     try {
       const user = useAuthStore.getState().user;
-      if (!user?.id) return;
+      if (!user?.id) return false;
 
       // Get retailer's location directly from profiles table
-      const { data, error } = await supabase
-        .from('profiles')
-        .select('latitude, longitude')
-        .eq('id', user.id)
-        .single();
+      const { data, error } = await withTimeout(
+        supabase
+          .from('profiles')
+          .select('latitude, longitude')
+          .eq('id', user.id)
+          .single(),
+        15000
+      );
 
       if (!error && data && data.latitude && data.longitude) {
-        console.log('Got retailer location from profile:', data);
         setUserLocation({
           latitude: Number(data.latitude),
           longitude: Number(data.longitude)
         });
         return true;
-      } else {
-        console.error('No retailer location in profile:', error || 'Missing data');
-        // Don't auto-update location - retailer should set shop location during KYC
-        // If location is missing, show error to user
-        return false;
       }
+      // Fall back to the signed-in profile, which may be all we have offline.
+      if (Number(user.latitude) && Number(user.longitude)) {
+        setUserLocation({ latitude: Number(user.latitude), longitude: Number(user.longitude) });
+        return true;
+      }
+      console.error('No retailer location in profile:', error || 'Missing data');
       return false;
     } catch (error) {
       console.error('Error loading user location:', error);
+      const fallback = useAuthStore.getState().user;
+      if (Number(fallback?.latitude) && Number(fallback?.longitude)) {
+        setUserLocation({ latitude: Number(fallback!.latitude), longitude: Number(fallback!.longitude) });
+        return true;
+      }
       return false;
     }
   };
 
+  /** Seller coordinates for every seller in the cart, or null if any is missing. */
+  const fetchSellerLocations = async (sellerIds: string[]) => {
+    const { data, error } = await withTimeout(
+      supabase
+        .from('seller_details')
+        .select('user_id, latitude, longitude')
+        .in('user_id', sellerIds),
+      15000
+    );
+    if (error) throw error;
+    const map: Record<string, { latitude: number; longitude: number }> = {};
+    (data || []).forEach((row: any) => {
+      if (row?.latitude && row?.longitude) {
+        map[row.user_id] = { latitude: Number(row.latitude), longitude: Number(row.longitude) };
+      }
+    });
+    return sellerIds.every(id => map[id]) ? map : null;
+  };
 
+  /**
+   * Delivery fee for the whole cart: one trip, priced from the farthest seller
+   * and the combined order. Never shows ₹0 for "unknown": the status says
+   * whether the fee is still being worked out or could not be worked out.
+   */
+  const computeCartDeliveryFee = async () => {
+    if (!userLocation?.latitude || !userLocation?.longitude) {
+      return { status: 'noLocation' as FeeStatus, details: null, farthestSellerId: '' };
+    }
+    const sellerIds = [...new Set(items.map(item => item.seller_id).filter(Boolean))];
+    if (sellerIds.length === 0) {
+      return { status: 'error' as FeeStatus, details: null, farthestSellerId: '' };
+    }
+    const unitCount = items.reduce((count, item) => count + item.quantity, 0);
+    // The database decides the fee (quote_delivery_fee). The built-in formula
+    // below is only used while the database cannot quote.
+    const quote = await quoteDeliveryFee(sellerIds, calculateSubtotal(), unitCount);
+    if (quote.status === 'ok') {
+      setFreeDeliveryMin(quote.freeDeliveryMinSubtotal);
+      return {
+        status: 'ready' as FeeStatus,
+        details: { fee: quote.fee, vehicleType: quote.vehicleType, distance: quote.distance },
+        farthestSellerId: sellerIds.includes(quote.farthestSellerId) ? quote.farthestSellerId : sellerIds[0],
+      };
+    }
+    if (quote.status === 'noLocation') {
+      return { status: 'noLocation' as FeeStatus, details: null, farthestSellerId: '' };
+    }
+    if (quote.status === 'sellerLocationMissing') {
+      return { status: 'error' as FeeStatus, details: null, farthestSellerId: '' };
+    }
+    setFreeDeliveryMin(null);
+    const locations = await fetchSellerLocations(sellerIds);
+    if (!locations) {
+      return { status: 'error' as FeeStatus, details: null, farthestSellerId: '' };
+    }
+    let farthestSellerId = sellerIds[0];
+    let farthestDistance = -1;
+    for (const sellerId of sellerIds) {
+      const loc = locations[sellerId];
+      const distance = calculateDistance(
+        Number(userLocation.latitude),
+        Number(userLocation.longitude),
+        loc.latitude,
+        loc.longitude
+      );
+      if (distance > farthestDistance) {
+        farthestDistance = distance;
+        farthestSellerId = sellerId;
+      }
+    }
+    const farthest = locations[farthestSellerId];
+    const details = calculateDeliveryFee(
+      calculateSubtotal(),
+      unitCount,
+      Number(userLocation.latitude),
+      Number(userLocation.longitude),
+      farthest.latitude,
+      farthest.longitude
+    );
+    return { status: 'ready' as FeeStatus, details, farthestSellerId };
+  };
 
   // Batch delivery fee calculation for cart display
   const calculateDeliveryFeeForCart = async () => {
+    setFeeStatus('calculating');
     try {
-      if (!userLocation?.latitude || !userLocation?.longitude) {
-        console.error('Missing user coordinates for delivery calculation');
-        setDeliveryDetails({
-          fee: 0,
-          vehicleType: '2 wheeler',
-          distance: 0
-        });
-        return 0;
+      const result = await computeCartDeliveryFee();
+      setFeeStatus(result.status);
+      if (result.details) {
+        setDeliveryDetails(result.details);
+        return result.details.fee;
       }
-
-      // Group items by seller
-      const itemsBySeller = items.reduce((acc, item) => {
-        if (!acc[item.seller_id]) {
-          acc[item.seller_id] = [];
-        }
-        acc[item.seller_id].push(item);
-        return acc;
-      }, {} as Record<string, typeof items>);
-
-      const sellerIds = Object.keys(itemsBySeller);
-
-      // If only one seller, use simple calculation
-      if (sellerIds.length === 1) {
-        const sellerId = sellerIds[0];
-
-        // Fetch seller location dynamically
-        const { data: sellerData, error: sellerError } = await supabase
-          .from('seller_details')
-          .select('latitude, longitude')
-          .eq('user_id', sellerId)
-          .single();
-
-        if (sellerError || !sellerData?.latitude || !sellerData?.longitude) {
-          console.error('Missing store coordinates for delivery calculation:', sellerError);
-          setDeliveryDetails({
-            fee: 0,
-            vehicleType: '2 wheeler',
-            distance: 0
-          });
-          return 0;
-        }
-
-        const sellerLocation = {
-          latitude: Number(sellerData.latitude),
-          longitude: Number(sellerData.longitude)
-        };
-
-        const subtotal = calculateSubtotal();
-        const itemCount = items.reduce((count, item) => count + item.quantity, 0);
-
-        const details = calculateDeliveryFee(
-          subtotal,
-          itemCount,
-          Number(userLocation.latitude),
-          Number(userLocation.longitude),
-          sellerLocation.latitude,
-          sellerLocation.longitude
-        );
-
-        setDeliveryDetails(details);
-        return details.fee;
-      }
-
-      // For multiple sellers, calculate batch delivery fee
-      const sellerDistances: Record<string, { distance: number; location: { latitude: number; longitude: number } }> = {};
-
-      // Get all seller locations and calculate distances
-      for (const sellerId of sellerIds) {
-        const { data: sellerData, error: sellerError } = await supabase
-          .from('seller_details')
-          .select('latitude, longitude')
-          .eq('user_id', sellerId)
-          .single();
-
-        if (sellerError || !sellerData?.latitude || !sellerData?.longitude) {
-          console.error('Missing seller location for:', sellerId);
-          continue;
-        }
-
-        const sellerLocation = {
-          latitude: Number(sellerData.latitude),
-          longitude: Number(sellerData.longitude)
-        };
-
-        // Calculate distance to this seller
-        const distance = calculateDistance(
-          Number(userLocation.latitude),
-          Number(userLocation.longitude),
-          sellerLocation.latitude,
-          sellerLocation.longitude
-        );
-
-        sellerDistances[sellerId] = {
-          distance,
-          location: sellerLocation
-        };
-      }
-
-      // Find the farthest seller
-      const farthestSeller = Object.entries(sellerDistances).reduce((farthest, [sellerId, data]) =>
-        data.distance > farthest.distance ? { sellerId, distance: data.distance, location: data.location } : farthest,
-        { sellerId: '', distance: 0, location: { latitude: 0, longitude: 0 } }
-      );
-
-      if (!farthestSeller.sellerId) {
-        setDeliveryDetails({
-          fee: 0,
-          vehicleType: '2 wheeler',
-          distance: 0
-        });
-        return 0;
-      }
-
-      // Calculate delivery fee based on farthest seller and total order value
-      const totalSubtotal = calculateSubtotal();
-      const totalItemCount = items.reduce((count, item) => count + item.quantity, 0);
-
-      const batchDeliveryDetails = calculateDeliveryFee(
-        totalSubtotal,
-        totalItemCount,
-        Number(userLocation.latitude),
-        Number(userLocation.longitude),
-        farthestSeller.location.latitude,
-        farthestSeller.location.longitude
-      );
-
-      setDeliveryDetails(batchDeliveryDetails);
-      return batchDeliveryDetails.fee;
-
+      return null;
     } catch (error) {
       console.error('Error in delivery calculation wrapper:', error);
-      setDeliveryDetails({
-        fee: 0,
-        vehicleType: '2 wheeler',
-        distance: 0
-      });
-      return 0;
+      setFeeStatus('error');
+      return null;
     }
   };
 
@@ -916,33 +932,17 @@ export default function Cart() {
     return deg * (Math.PI / 180);
   };
 
-  // Helper to get styles based on nudge type
+  // Nudge tones (Shopfront colours; text stays readable on each ground)
   const getNudgeStyles = (type: NudgeType) => {
     switch (type) {
       case 'warning':
-        return {
-          cardStyle: { backgroundColor: '#FFF3E0', borderLeftColor: '#FF9800' },
-          iconColor: '#FF9800',
-          titleStyle: { color: '#E65100' }
-        };
+        return { background: SF.cream, iconColor: SF.awning, titleColor: SF.cocoa };
       case 'error':
-        return {
-          cardStyle: { backgroundColor: '#FFEBEE', borderLeftColor: '#F44336' },
-          iconColor: '#F44336',
-          titleStyle: { color: '#C62828' }
-        };
+        return { background: SF.wash, iconColor: SF.danger, titleColor: SF.danger };
       case 'success':
-        return {
-          cardStyle: { backgroundColor: '#E8F5E9', borderLeftColor: '#4CAF50' },
-          iconColor: '#4CAF50',
-          titleStyle: { color: '#2E7D32' }
-        };
+        return { background: SF.wash, iconColor: SF.save, titleColor: SF.save };
       default: // info
-        return {
-          cardStyle: { backgroundColor: '#E3F2FD', borderLeftColor: '#2196F3' },
-          iconColor: '#2196F3',
-          titleStyle: { color: '#1565C0' }
-        };
+        return { background: SF.wash, iconColor: SF.ink, titleColor: SF.cocoa };
     }
   };
 
@@ -960,43 +960,140 @@ export default function Cart() {
     }
   };
 
-  const calculateItemTotal = (price: string, quantity: number) => {
-    return Number(price) * quantity;
-  };
+  const feeKnown = feeStatus === 'ready';
 
-  // Calculate total including delivery fee
+  // Calculate total including delivery fee (only meaningful when the fee is known)
   const calculateTotal = () => {
     const subtotal = calculateSubtotal();
-    return subtotal + deliveryDetails.fee;
+    return subtotal + (feeKnown ? deliveryDetails.fee : 0);
   };
 
-  // Handle clearing the cart with confirmation
-  const handleClearCart = async () => {
+  const showSnackbar = (message: string, undo: CartItem | null = null) => {
+    setUndoItem(undo);
+    setSnackbarMessage(message);
+    setSnackbarVisible(true);
+  };
+
+  // Clearing the cart is destructive: always ask first.
+  const handleClearCart = () => {
+    Alert.alert(t('clearTitle'), t('clearMessage'), [
+      { text: t('cancel'), style: 'cancel' },
+      {
+        text: t('clearConfirm'),
+        style: 'destructive',
+        onPress: async () => {
+          try {
+            setClearingCart(true);
+            await clearCart();
+            showSnackbar(t('cartCleared'));
+          } catch (error) {
+            console.error('Error clearing cart:', error);
+            showSnackbar(t('clearFailed'));
+          } finally {
+            setClearingCart(false);
+          }
+        },
+      },
+    ]);
+  };
+
+  // Single-item delete with Undo.
+  const handleRemoveItem = (item: CartItem) => {
+    const uniqueId = item.uniqueId!;
+    setDeletingItems(prev => new Set(prev).add(uniqueId));
+    // Small delay to allow UI to update
+    setTimeout(() => {
+      removeItem(uniqueId);
+      setDeletingItems(prev => {
+        const next = new Set(prev);
+        next.delete(uniqueId);
+        return next;
+      });
+      showSnackbar(fill('removed', { name: item.name || t('product') }), item);
+    }, 50);
+  };
+
+  const handleUndoRemove = async () => {
+    const item = undoItem;
+    setSnackbarVisible(false);
+    setUndoItem(null);
+    if (!item) return;
     try {
-      setClearingCart(true);
-      await clearCart();
-      setSnackbarMessage(t('cartCleared'));
-      setSnackbarVisible(true);
+      // Same shop as before, so the distance check passes. addToCart saves it
+      // again at the current price.
+      const { previous_price, ...rest } = item;
+      void previous_price;
+      await addToCart({ ...rest, uniqueId: '' });
     } catch (error) {
-      console.error('Error clearing cart:', error);
-      setSnackbarMessage(t('clearFailed'));
-      setSnackbarVisible(true);
-    } finally {
-      setClearingCart(false);
+      console.error('Error undoing remove:', error);
+      showSnackbar(t('undoFailed'));
     }
   };
 
-  const placeOrder = async () => {
+  const isCod = defaultMethod?.type === 'cod';
+
+  /** Items grouped under their shop, in the order they appear in the cart. */
+  const sellerGroups = useMemo(() => {
+    const source = translatedItems.length > 0 ? translatedItems : items;
+    const groups: { sellerId: string; sellerName: string; items: any[]; subtotal: number }[] = [];
+    const index: Record<string, number> = {};
+    source.forEach((item: any) => {
+      const original = items.find(i => i.uniqueId === item.uniqueId) || item;
+      const key = original.seller_id || 'unknown';
+      if (index[key] === undefined) {
+        index[key] = groups.length;
+        groups.push({ sellerId: key, sellerName: item.seller_name || original.seller_name || '', items: [], subtotal: 0 });
+      }
+      const group = groups[index[key]];
+      group.items.push(item);
+      group.subtotal += Number(original.price) * original.quantity;
+    });
+    return groups;
+  }, [items, translatedItems]);
+
+  const placeOrder = async (confirmedFee: number) => {
+    // One order per tap, even if the button is pressed twice quickly.
+    if (placingRef.current) return;
+    placingRef.current = true;
+    setIsPlacing(true);
     try {
       if (!user?.id) return;
 
+      // Offline: say so plainly, and that nothing is lost.
+      const net = await NetInfo.fetch().catch(() => null);
+      if (net && net.isConnected === false) {
+        Alert.alert(t('noInternet'), t('cartSaved'), [{ text: t('ok') }]);
+        return;
+      }
+
       // Basic validation
       if (!userLocation?.latitude || !userLocation?.longitude) {
-        Alert.alert(
-          t('locationRequired'),
-          t('locationRequiredMessage'),
-          [{ text: t('ok') }]
-        );
+        Alert.alert(t('locationRequired'), t('locationRequiredMessage'), [
+          { text: t('cancel'), style: 'cancel' },
+          { text: t('setLocation'), onPress: () => router.push('/(main)/settings/edit-profile') },
+        ]);
+        return;
+      }
+
+      // Same fee calculation as the one the buyer just confirmed.
+      let feeResult;
+      try {
+        feeResult = await computeCartDeliveryFee();
+      } catch (feeError) {
+        console.error('Delivery fee lookup failed:', feeError);
+        Alert.alert(t('orderError'), userFacingError(feeError, TEXTS.sellerLocationDetail), [{ text: t('ok') }]);
+        return;
+      }
+      if (feeResult.status !== 'ready' || !feeResult.details) {
+        Alert.alert(t('sellerLocationError'), t('sellerLocationDetail'), [{ text: t('ok') }]);
+        return;
+      }
+      const totalDeliveryFee = feeResult.details.fee;
+      if (Math.abs(totalDeliveryFee - confirmedFee) > 0.5) {
+        // Never charge something other than what was confirmed.
+        setDeliveryDetails(feeResult.details);
+        setFeeStatus('ready');
+        Alert.alert(t('orderError'), t('feeChanged'), [{ text: t('ok') }]);
         return;
       }
 
@@ -1022,85 +1119,16 @@ export default function Cart() {
         longitude: Number(userLocation.longitude)
       };
 
-      // Calculate total amounts
       let totalAmount = 0;
-      let totalDeliveryFee = 0;
       const ordersBySeller: Record<string, any> = {};
-      const sellerDistances: Record<string, { distance: number; location: { latitude: number; longitude: number } }> = {};
 
-      // First pass: Get all seller locations and calculate distances
       for (const [seller_id, sellerItems] of Object.entries(itemsBySeller)) {
-        console.log('Processing order for seller:', seller_id);
-
-        // Get seller location directly
-        const { data: sellerData, error: sellerError } = await supabase
-          .from('seller_details')
-          .select('latitude, longitude')
-          .eq('user_id', seller_id)
-          .single();
-
-        if (sellerError || !sellerData?.latitude || !sellerData?.longitude) {
-          Alert.alert(
-            t('orderError'),
-            t('sellerLocationError'),
-            [{ text: t('ok') }]
-          );
-          return;
-        }
-
-        // Create coordinates with explicit number conversion
-        const sellerLocation = {
-          latitude: Number(sellerData.latitude),
-          longitude: Number(sellerData.longitude)
-        };
-
-        // Calculate distance to this seller
-        const distance = calculateDistance(
-          Number(userLocation.latitude),
-          Number(userLocation.longitude),
-          sellerLocation.latitude,
-          sellerLocation.longitude
-        );
-
-        sellerDistances[seller_id] = {
-          distance,
-          location: sellerLocation
-        };
-
         const subtotal = sellerItems.reduce((total, item) =>
           total + (Number(item.price) * item.quantity), 0);
-
         totalAmount += subtotal;
-      }
-
-      // Find the farthest seller for batch delivery fee calculation
-      const farthestSeller = Object.entries(sellerDistances).reduce((farthest, [sellerId, data]) =>
-        data.distance > farthest.distance ? { sellerId, distance: data.distance } : farthest,
-        { sellerId: '', distance: 0 }
-      );
-
-      // Calculate combined order details for delivery fee
-      const totalItemCount = items.reduce((count, item) => count + item.quantity, 0);
-
-      // Calculate delivery fee based on farthest seller and combined order value
-      const batchDeliveryDetails = calculateDeliveryFee(
-        totalAmount,
-        totalItemCount,
-        Number(userLocation.latitude),
-        Number(userLocation.longitude),
-        sellerDistances[farthestSeller.sellerId].location.latitude,
-        sellerDistances[farthestSeller.sellerId].location.longitude
-      );
-
-      totalDeliveryFee = batchDeliveryDetails.fee;
-
-      // Second pass: Create orders with proper delivery fee distribution
-      for (const [seller_id, sellerItems] of Object.entries(itemsBySeller)) {
-        const subtotal = sellerItems.reduce((total, item) =>
-          total + (Number(item.price) * item.quantity), 0);
 
         // Only the farthest seller gets the delivery fee, others get 0
-        const deliveryFeeForThisSeller = seller_id === farthestSeller.sellerId ? totalDeliveryFee : 0;
+        const deliveryFeeForThisSeller = seller_id === feeResult.farthestSellerId ? totalDeliveryFee : 0;
 
         ordersBySeller[seller_id] = {
           user_id: user.id,
@@ -1123,25 +1151,8 @@ export default function Cart() {
         };
       }
 
-      // Helper function to calculate distance
-      function calculateDistance(lat1: number, lon1: number, lat2: number, lon2: number): number {
-        const R = 6371; // Radius of the earth in km
-        const dLat = deg2rad(lat2 - lat1);
-        const dLon = deg2rad(lon2 - lon1);
-        const a =
-          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-          Math.cos(deg2rad(lat1)) * Math.cos(deg2rad(lat2)) *
-          Math.sin(dLon / 2) * Math.sin(dLon / 2);
-        const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-        return R * c; // Distance in km
-      }
-
-      function deg2rad(deg: number): number {
-        return deg * (Math.PI / 180);
-      }
-
       // Use MasterOrderService to place the complete order
-      const { MasterOrderService } = await import('../../../services/masterOrderService');
+      // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
 
       const result = await MasterOrderService.placeCompleteOrder(
         user.id,
@@ -1155,35 +1166,60 @@ export default function Cart() {
 
       if (!result.success) {
         console.error('Error placing master order:', result.error);
-        setSnackbarMessage(result.error || t('orderFailed'));
-        setSnackbarVisible(true);
+        Alert.alert(t('orderError'), userFacingError(new Error(result.error || ''), TEXTS.orderFailed), [
+          { text: t('ok') },
+        ]);
         return;
       }
 
       // Clear cart immediately after successful order placement
       await clearCart();
 
-      // Show success message and navigate
-      setSnackbarMessage(t('orderPlacedSuccessfully'));
-      setSnackbarVisible(true);
-
-      // Navigate after a short delay to show success message
-      setTimeout(() => {
-        router.replace('/(main)/orders');
-      }, 2000);
-
+      const orderNumbers = (result.orders || []).map(o => String(o.order_number)).filter(Boolean);
+      setConfirmVisible(false);
+      setSuccessInfo({
+        orderNumbers: orderNumbers.length > 0 ? orderNumbers : result.orderNumber ? [result.orderNumber] : [],
+        amount: totalAmount + totalDeliveryFee,
+      });
     } catch (error) {
       console.error('Error placing order:', error);
-      setSnackbarMessage(t('orderFailed'));
-      setSnackbarVisible(true);
+      Alert.alert(t('orderError'), userFacingError(error, TEXTS.orderFailed), [{ text: t('ok') }]);
+    } finally {
+      placingRef.current = false;
+      setIsPlacing(false);
     }
   };
 
-  const handleCheckout = () => {
+  const handleCheckout = async () => {
+    if (!feeKnown) {
+      // The order can't be placed until the delivery fee is known; say why
+      // instead of leaving a dead button.
+      if (feeStatus === 'noLocation') {
+        Alert.alert(t('locationRequired'), t('locationRequiredMessage'), [
+          { text: t('cancel'), style: 'cancel' },
+          { text: t('setLocation'), onPress: () => router.push('/(main)/settings/edit-profile') },
+        ]);
+      } else if (feeStatus === 'error') {
+        Alert.alert(t('feeFailed'), t('sellerLocationDetail'), [
+          { text: t('cancel'), style: 'cancel' },
+          { text: t('retry'), onPress: () => calculateDeliveryFeeForCart() },
+        ]);
+      } else {
+        setSnackbarMessage(t('feeCalculating'));
+        setSnackbarVisible(true);
+      }
+      return;
+    }
     if (!defaultMethod) {
       router.push(`/(main)/payment/methods?amount=${calculateTotal()}`);
     } else if (defaultMethod.type === 'cod') {
-      placeOrder();
+      // Check connectivity before showing the summary, so the problem is named.
+      const net = await NetInfo.fetch().catch(() => null);
+      if (net && net.isConnected === false) {
+        Alert.alert(t('noInternet'), t('cartSaved'), [{ text: t('ok') }]);
+        return;
+      }
+      setConfirmVisible(true);
     } else {
       // Pass delivery fee and total to checkout
       const subtotal = calculateSubtotal();
@@ -1195,7 +1231,7 @@ export default function Cart() {
           deliveryFee: deliveryFee.toString(),
           total: calculateTotal().toString(),
         }
-      });
+      } as any);
     }
   };
 
@@ -1204,809 +1240,1321 @@ export default function Cart() {
       return t('addPaymentMethod');
     }
     if (defaultMethod.type === 'cod') {
-      return t('placeOrder');
+      return t('placeOrderCod');
     }
     return t('proceedToCheckout');
   };
 
+  const vehicleLabel = (vehicleType: string) => {
+    if (vehicleType.startsWith('2')) return t('twoWheeler');
+    if (vehicleType.startsWith('3')) return t('threeWheeler');
+    if (vehicleType.startsWith('4')) return t('fourWheeler');
+    return vehicleType;
+  };
+
+  const distanceLabel = () => {
+    const raw: any = deliveryDetails.distance;
+    const value = typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string'
+        ? parseFloat(raw)
+        : typeof raw === 'object' && raw !== null
+          ? (raw.distance || raw.value || 0)
+          : 0;
+    return `${(value || 0).toFixed(1)} ${t('km')}`;
+  };
+
   if (loading) {
     return (
-      <View style={[styles.container, getSafeAreaStyles(insets)]}>
-        <ActivityIndicator size="large" />
+      <View style={[styles.container, styles.centerContent, getSafeAreaStyles(insets)]}>
+        <ActivityIndicator size="large" color={SF.awning} />
       </View>
     );
   }
+
+  const rupees = (value: number) => formatRupees(value);
+  // Templates that already contain "₹" take the number without it.
+  const plain = (value: number) => formatRupees(value).slice(1);
+
+  const shopName = user?.business_details?.shopName || '';
+  const addressLine = [user?.business_details?.address, user?.business_details?.city, user?.business_details?.postal_code]
+    .filter(Boolean)
+    .join(', ');
+
+  const header = (
+    <View style={styles.header}>
+      <Pressable
+        onPress={() => router.back()}
+        style={styles.headerButton}
+        android_ripple={{ color: SF.cream2, borderless: true }}
+        accessibilityRole="button"
+        accessibilityLabel={t('goBack')}
+      >
+        <MaterialCommunityIcons name="arrow-left" size={26} color={SF.cocoa} />
+      </Pressable>
+      <DisplayText style={styles.headerTitle} numberOfLines={1}>
+        {t('yourCart')}
+      </DisplayText>
+      {items.length > 0 && (
+        <Pressable
+          onPress={handleClearCart}
+          disabled={clearingCart}
+          style={styles.headerButton}
+          android_ripple={{ color: SF.cream2, borderless: true }}
+          accessibilityRole="button"
+          accessibilityLabel={t('clearConfirm')}
+          accessibilityState={{ disabled: clearingCart }}
+        >
+          <MaterialCommunityIcons name="trash-can-outline" size={24} color={SF.cocoa} />
+        </Pressable>
+      )}
+    </View>
+  );
+
+  const snackbarView = (
+    <Portal>
+      <Snackbar
+        visible={snackbarVisible}
+        onDismiss={() => setSnackbarVisible(false)}
+        duration={items.length === 0 ? 5000 : undoItem ? 6000 : 3000}
+        style={styles.snackbar}
+        wrapperStyle={styles.snackbarWrapper}
+        action={undoItem ? { label: t('undo'), onPress: handleUndoRemove, labelStyle: styles.snackbarAction } : undefined}
+      >
+        <Text style={styles.snackbarText}>{snackbarMessage}</Text>
+      </Snackbar>
+    </Portal>
+  );
+
+  const successModal = (
+    <Portal>
+      <Modal overlayAccessibilityLabel={translateNow('Close')}
+        visible={!!successInfo}
+        onDismiss={() => {
+          setSuccessInfo(null);
+          router.replace('/(main)/orders');
+        }}
+        style={styles.sheetWrap}
+        contentContainerStyle={[styles.sheet, { paddingBottom: SPACE.lg + insets.bottom }]}
+      >
+        <View style={styles.successIcon}>
+          <SuccessTick play={!!successInfo} />
+        </View>
+        <DisplayText style={[styles.sheetTitle, styles.centerText]}>{t('orderPlaced')}</DisplayText>
+        {successInfo && successInfo.orderNumbers.length > 0 && (
+          <Text style={[styles.sheetLine, styles.centerText]}>
+            {t('orderNumber')}: {successInfo.orderNumbers.join(', ')}
+          </Text>
+        )}
+        {successInfo && (
+          <DisplayText style={[styles.sheetAmount, styles.centerText]}>
+            {t('amount')}: {rupees(successInfo.amount)}
+          </DisplayText>
+        )}
+        {successInfo && (
+          <Text style={[styles.sheetPayCash, styles.centerText]}>
+            {fill('payCash', { amount: plain(successInfo.amount) })}
+          </Text>
+        )}
+        <PrimaryButton
+          label={t('viewMyOrders')}
+          onPress={() => {
+            setSuccessInfo(null);
+            router.replace('/(main)/orders');
+          }}
+        />
+      </Modal>
+    </Portal>
+  );
 
   if (items.length === 0) {
     return (
-      <View style={[styles.container, styles.centerContent, getSafeAreaStyles(insets)]}>
-        <Text variant="headlineMedium">{t('emptyTitle')}</Text>
-        <Text variant="bodyMedium" style={styles.emptyText}>
-          {t('emptyMessage')}
-        </Text>
-        <View style={styles.emptyCartActions}>
-          <Button
-            mode="contained"
-            onPress={() => router.push('/(main)/screens/categories')}
-            style={styles.browseButton}
-          >
-            {t('browseProducts')}
-          </Button>
-          <Button
-            mode="outlined"
-            icon="phone"
-            onPress={() => router.push('/(main)/phone-order')}
-            style={styles.callButton}
-          >
-            {t('orderByCall')}
-          </Button>
+      <View style={[styles.container, getSafeAreaStyles(insets)]}>
+        {header}
+        <PendingPaymentBanner />
+        <View style={styles.emptyBody}>
+          <View style={styles.emptyWell}>
+            <MaterialCommunityIcons name="cart-outline" size={40} color={SF.awning} />
+          </View>
+          <DisplayText style={styles.emptyTitle}>{t('emptyTitle')}</DisplayText>
+          <Text style={styles.emptyText}>{t('emptyMessage')}</Text>
+          <View style={styles.emptyCartActions}>
+            <PrimaryButton label={t('browseProducts')} onPress={() => router.push('/(main)/screens/categories')} />
+            <SecondaryButton
+              label={t('orderByCall')}
+              icon="phone-outline"
+              onPress={() => router.push('/(main)/phone-order')}
+            />
+          </View>
         </View>
+        {successModal}
+        {snackbarView}
       </View>
     );
   }
 
-  return (
-    <View style={[styles.container, getSafeAreaStyles(insets)]}>
-      <View style={styles.header}>
-        <IconButton
-          icon="arrow-left"
-          onPress={() => router.back()}
-        />
-        <View style={styles.headerTitleContainer}>
-          <Text variant="titleLarge" style={styles.headerTitleText}>{t('title')}</Text>
-          {items.length > 0 && (
-            <View style={styles.itemCountBadge}>
-              <Text style={styles.itemCountText}>{items.length}</Text>
-            </View>
-          )}
+  const subtotalValue = calculateSubtotal();
+
+  const renderFeeValue = () => {
+    if (locationLoading || feeStatus === 'calculating') {
+      return (
+        <View style={styles.feeStatusRow}>
+          <ActivityIndicator size="small" color={SF.awning} />
+          <Text style={styles.feeStatusText}>{t('feeCalculating')}</Text>
         </View>
-        {items.length > 0 && (
-          <IconButton
-            icon="trash-can-outline"
-            size={24}
-            onPress={handleClearCart}
-            disabled={clearingCart}
-            style={styles.headerRight}
-          />
+      );
+    }
+    if (feeStatus === 'ready') {
+      return deliveryDetails.fee > 0 ? (
+        <Text style={styles.billValue}>{rupees(deliveryDetails.fee)}</Text>
+      ) : (
+        <Text style={[styles.billValue, styles.saveText]}>{t('freeDelivery')}</Text>
+      );
+    }
+    return <Text style={styles.feeErrorText}>{t('feeFailed')}</Text>;
+  };
+
+  const openPaymentMethods = () =>
+    // The amount (used for "Pay with UPI app") is only passed once the
+    // delivery fee is known, so checkout never shows a wrong total.
+    router.push(feeKnown ? `/(main)/payment/methods?amount=${calculateTotal()}` : '/(main)/payment/methods');
+
+  const renderLine = (item: any, index: number, count: number) => {
+    const originalItem = items.find(i => i.uniqueId === item.uniqueId) || item;
+    const uniqueId = originalItem.uniqueId!;
+    const minQuantity = originalItem.min_quantity || 1;
+    const atMinimum = originalItem.quantity <= minQuantity;
+    const name = originalItem?.name || t('product');
+    return (
+      <View key={`${item.uniqueId}-${index}`} style={[styles.line, index < count - 1 && styles.lineDivider]}>
+        <LineThumb name={originalItem.name} unit={originalItem.unit} imageUrl={originalItem.image_url} />
+        <View style={styles.lineBody}>
+          <Text style={styles.lineName} numberOfLines={2}>
+            {name}
+          </Text>
+          {/* Line total first (what this line costs), unit price as the secondary line. */}
+          <DisplayText style={styles.lineTotal}>
+            {rupees((Number(originalItem.price) || 0) * (Number(originalItem.quantity) || 0))}
+          </DisplayText>
+          <Text style={styles.lineEach}>{fill('each', { price: plain(Number(originalItem.price)) })}</Text>
+          {originalItem.previous_price && (
+            <Text style={styles.priceChanged}>
+              {fill('priceChanged', {
+                old: plain(Number(originalItem.previous_price)),
+                new: plain(Number(originalItem.price)),
+              })}
+            </Text>
+          )}
+          <Pressable
+            onPress={() => {
+              tapHaptic();
+              handleRemoveItem(originalItem);
+            }}
+            disabled={deletingItems.has(uniqueId)}
+            // 28dp row + 10dp above and below = 48dp tall touch area (stays inside the line's padding).
+            hitSlop={{ top: 10, bottom: 10, left: 4, right: 12 }}
+            style={styles.removeLink}
+            accessibilityRole="button"
+            accessibilityLabel={`${t('remove')}: ${name}`}
+          >
+            <Text style={styles.removeLinkText}>{t('removeShort')}</Text>
+          </Pressable>
+        </View>
+
+        {deletingItems.has(uniqueId) ? (
+          <View style={styles.stepperBusy}>
+            <ActivityIndicator size="small" color={SF.awning} />
+          </View>
+        ) : (
+          <View style={styles.stepper}>
+            <Pressable
+              onPress={() => {
+                tapHaptic();
+                if (originalItem.quantity > minQuantity) {
+                  updateQuantity(uniqueId, originalItem.quantity - 1);
+                  // Update editable quantity to match
+                  setEditableQuantities(prev => ({
+                    ...prev,
+                    [uniqueId]: (originalItem.quantity - 1).toString(),
+                  }));
+                } else {
+                  // At the minimum, minus removes the item (with Undo)
+                  handleRemoveItem(originalItem);
+                }
+              }}
+              hitSlop={STEP_SLOP}
+              android_ripple={{ color: SF.cream2, borderless: true }}
+              style={styles.stepButton}
+              accessibilityRole="button"
+              accessibilityLabel={atMinimum ? t('remove') : t('decrease')}
+            >
+              {atMinimum ? (
+                <MaterialCommunityIcons name="delete-outline" size={20} color={SF.awning} />
+              ) : (
+                <Text style={styles.stepSign}>−</Text>
+              )}
+            </Pressable>
+            <ScaledTextInput
+              style={styles.quantityInput}
+              value={editableQuantities[uniqueId] ?? originalItem.quantity.toString()}
+              onChangeText={text => handleQuantityInputChange(uniqueId, text)}
+              onBlur={() => handleQuantityBlur(uniqueId, originalItem)}
+              keyboardType="number-pad"
+              selectTextOnFocus
+              textAlign="center"
+              maxLength={5}
+              accessibilityLabel={`${t('quantity')}: ${name}`}
+            />
+            <Pressable
+              onPress={() => {
+                tapHaptic();
+                updateQuantity(uniqueId, originalItem.quantity + 1);
+                // Update editable quantity to match
+                setEditableQuantities(prev => ({
+                  ...prev,
+                  [uniqueId]: (originalItem.quantity + 1).toString(),
+                }));
+              }}
+              hitSlop={STEP_SLOP}
+              android_ripple={{ color: SF.cream2, borderless: true }}
+              style={styles.stepButton}
+              accessibilityRole="button"
+              accessibilityLabel={t('increase')}
+            >
+              <Text style={styles.stepSign}>+</Text>
+            </Pressable>
+          </View>
         )}
       </View>
+    );
+  };
 
-      <View style={styles.mainContent}>
-        <Animated.ScrollView
-          style={styles.scrollView}
-          contentContainerStyle={styles.scrollContent}
-          showsVerticalScrollIndicator={false}
-          bounces={true}
-          overScrollMode="always"
-          onScroll={Animated.event(
-            [{ nativeEvent: { contentOffset: { y: scrollY } } }],
-            { 
-              useNativeDriver: true,
-              listener: (event: any) => {
-                const offsetY = event.nativeEvent.contentOffset.y;
-                setScrollPosition(offsetY);
-              }
-            }
-          )}
-          scrollEventThrottle={16}
-          onContentSizeChange={(w, h) => setContentHeight(h)}
-          onLayout={(e) => setContainerHeight(e.nativeEvent.layout.height)}
-        >
-          {/* Cart Nudges/Warnings */}
-          {visibleNudges.map((nudge) => {
-            const nudgeStyles = getNudgeStyles(nudge.type);
-            // Use default icon if nudge.icon is invalid or not provided
-            const iconToUse = nudge.icon || getDefaultIcon(nudge.type);
-            return (
-              <Card key={nudge.id} style={[styles.nudgeCard, nudgeStyles.cardStyle]}>
-                <Card.Content style={styles.nudgeContent}>
-                  <View style={styles.nudgeHeader}>
-                    <IconButton
-                      icon={iconToUse}
-                      iconColor={nudgeStyles.iconColor}
-                      size={24}
-                      style={styles.nudgeIcon}
-                    />
-                    <View style={styles.nudgeTextContainer}>
-                      <Text variant="titleSmall" style={[styles.nudgeTitle, nudgeStyles.titleStyle]}>
-                        {nudge.title}
-                      </Text>
-                      <Text variant="bodySmall" style={styles.nudgeMessage}>
-                        {nudge.message}
-                      </Text>
-                    </View>
-                    <IconButton
-                      icon="close"
-                      size={20}
-                      iconColor="#666"
-                      onPress={() => handleDismissNudge(nudge.nudge_id, nudge.storage_key)}
-                      style={styles.dismissButton}
-                    />
-                  </View>
-                </Card.Content>
-              </Card>
-            );
-          })}
+  // Only truly impossible states disable the button; a missing fee is explained on tap.
+  const placeDisabled = items.length === 0 || isPlacing;
+  const placeLooksOff = placeDisabled || locationLoading || !feeKnown;
+  const methodName = isCod ? t('cashOnDelivery') : t('onlineMethod');
+  const [payWithBefore, payWithAfter = ''] = t('payWith').split('{method}');
 
-          {(translatedItems.length > 0 ? translatedItems : items).map((item, index) => {
-            const originalItem = items.find(i => i.uniqueId === item.uniqueId) || item;
-            return (
-            <View key={`${item.uniqueId}-${index}`} style={styles.cartItemCard}>
-              <View style={styles.cartItemRow}>
-                <ProductImage
-                  imageUrl={originalItem.image_url}
-                  style={styles.cartItemImage}
-                  resizeMode="cover"
-                />
-                <View style={styles.cartItemDetails}>
-                  <View style={styles.cartItemHeader}>
-                    <Text variant="bodyLarge" numberOfLines={1} style={styles.itemName}>{originalItem?.name || 'Product'}</Text>
-                    {deletingItems.has(originalItem.uniqueId!) ? (
-                      <ActivityIndicator size="small" color="#FF5252" style={{ marginRight: 8 }} />
-                    ) : (
-                      <IconButton
-                        icon="delete-outline"
-                        size={24}
-                        iconColor="#FF5252"
-                        style={styles.deleteButton}
-                        onPress={async () => {
-                          setDeletingItems(prev => new Set(prev).add(originalItem.uniqueId!));
-                          // Small delay to allow UI to update
-                          setTimeout(() => {
-                            removeItem(originalItem.uniqueId!);
-                            setDeletingItems(prev => {
-                              const next = new Set(prev);
-                              next.delete(originalItem.uniqueId!);
-                              return next;
-                            });
-                          }, 50);
-                        }}
-                      />
-                    )}
-                  </View>
+  return (
+    <View style={[styles.container, getSafeAreaStyles(insets)]}>
+      {header}
 
-                  <View style={styles.itemMetaRow}>
-                    <Text variant="bodySmall" style={styles.itemUnit}>₹{Number(originalItem.price).toFixed(2)} / {originalItem.unit}</Text>
-                    {(item.seller_name || originalItem.seller_name) && (
-                      <Text variant="bodySmall" style={styles.sellerName} numberOfLines={1}>
-                        • {item.seller_name || originalItem.seller_name}
-                      </Text>
-                    )}
-                  </View>
+      <ScrollView
+        style={styles.scrollView}
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+      >
+        <PendingPaymentBanner />
 
-                  <View style={styles.cartItemFooter}>
-                    <Text variant="titleMedium" style={styles.itemTotal}>
-                      ₹{calculateItemTotal(originalItem.price, 
-                        editableQuantities[originalItem.uniqueId!] 
-                          ? (parseInt(editableQuantities[originalItem.uniqueId!], 10) || originalItem.quantity)
-                          : originalItem.quantity
-                      ).toFixed(2)}
-                    </Text>
-
-                    <View style={styles.quantityContainer}>
-                      <IconButton
-                        icon="minus"
-                        size={16}
-                        iconColor="#1A1A1A"
-                        style={styles.quantityButton}
-                        disabled={originalItem.quantity <= (originalItem.min_quantity || 1)}
-                        onPress={() => {
-                          const minQuantity = originalItem.min_quantity || 1;
-                          if (originalItem.quantity > minQuantity) {
-                            updateQuantity(originalItem.uniqueId!, originalItem.quantity - 1);
-                            // Update editable quantity to match
-                            setEditableQuantities(prev => ({
-                              ...prev,
-                              [originalItem.uniqueId!]: (originalItem.quantity - 1).toString()
-                            }));
-                          } else if (originalItem.quantity === minQuantity) {
-                            // If quantity equals min_quantity, remove item instead of decreasing
-                            removeItem(originalItem.uniqueId!);
-                          }
-                        }}
-                      />
-                      <TextInput
-                        style={styles.quantityInput}
-                        value={editableQuantities[originalItem.uniqueId] ?? originalItem.quantity.toString()}
-                        onChangeText={(text) => handleQuantityInputChange(originalItem.uniqueId!, text)}
-                        onBlur={() => handleQuantityBlur(originalItem.uniqueId!, originalItem)}
-                        keyboardType="number-pad"
-                        selectTextOnFocus
-                        textAlign="center"
-                      />
-                      <IconButton
-                        icon="plus"
-                        size={16}
-                        iconColor="#fff"
-                        containerColor="#1A1A1A"
-                        style={styles.quantityButtonActive}
-                        onPress={() => {
-                          updateQuantity(originalItem.uniqueId!, originalItem.quantity + 1);
-                          // Update editable quantity to match
-                          setEditableQuantities(prev => ({
-                            ...prev,
-                            [originalItem.uniqueId!]: (originalItem.quantity + 1).toString()
-                          }));
-                        }}
-                      />
-                    </View>
-                  </View>
-                </View>
-              </View>
-            </View>
-            );
-          })}
-
-
-
-          {/* Show inline summary card always (floating card fades away on scroll) */}
-          <Card style={styles.summaryCard}>
-            <Card.Content style={styles.summaryContent}>
-              <View style={styles.compactSummarySection}>
-                <View style={styles.summaryRow}>
-                  <Text style={styles.summaryLabel}>{t('subtotal')}</Text>
-                  <Text style={styles.summaryValue}>₹{calculateSubtotal().toFixed(2)}</Text>
-                </View>
-                <View style={styles.summaryRow}>
-                  <View style={styles.deliveryFeeContainer}>
-                    <Text style={styles.summaryLabel}>{t('deliveryFee')}</Text>
-                    {locationLoading ? (
-                      <ActivityIndicator size="small" />
-                    ) : (
-                      <Text style={styles.summaryValue}>₹{deliveryDetails.fee.toFixed(2)}</Text>
-                    )}
-                  </View>
-                </View>
-
-                <View style={styles.deliveryDetailsContainer}>
-                  <Chip
-                    icon="map-marker-distance"
-                    style={styles.deliveryChip}
-                    textStyle={styles.chipText}
-                    compact={true}
-                    mode="outlined"
-                  >
-                    {(() => {
-                      const distanceValue = typeof deliveryDetails.distance === 'number'
-                        ? deliveryDetails.distance
-                        : typeof deliveryDetails.distance === 'string'
-                          ? parseFloat(deliveryDetails.distance)
-                          : typeof deliveryDetails.distance === 'object' && deliveryDetails.distance !== null
-                            ? ((deliveryDetails.distance as any).distance || (deliveryDetails.distance as any).value || 0)
-                            : 0;
-                      return (distanceValue || 0).toFixed(1);
-                    })()} km
-                  </Chip>
-                  <Chip
-                    icon="truck-delivery"
-                    style={styles.deliveryChip}
-                    textStyle={styles.chipText}
-                    compact={true}
-                    mode="outlined"
-                  >
-                    {deliveryDetails.vehicleType}
-                  </Chip>
-                </View>
-              </View>
-
-              <Divider style={styles.compactDivider} />
-
-              <View style={styles.totalRow}>
-                <Text variant="titleMedium" style={styles.totalLabel}>{t('total')}</Text>
-                <Text variant="titleMedium" style={styles.totalValue}>₹{calculateTotal().toFixed(2)}</Text>
-              </View>
-
-              {defaultMethod && (
-                <View style={styles.paymentMethod}>
-                  <Text variant="bodySmall" style={styles.paymentLabel}>{t('payment')}: {defaultMethod?.title || 'Payment Method'}</Text>
-                  <Button
-                    mode="text"
-                    onPress={() => router.push('/(main)/payment/methods')}
-                    style={styles.changeButton}
-                    labelStyle={styles.changeButtonLabel}
-                    compact
-                  >
-                    {t('change')}
-                  </Button>
-                </View>
-              )}
-
-              <Button
-                mode="contained"
-                onPress={handleCheckout}
-                style={styles.checkoutButton}
-                labelStyle={styles.checkoutButtonLabel}
-                contentStyle={styles.checkoutButtonContent}
-                disabled={items.length === 0 || locationLoading}
-              >
-                {getButtonLabel()}
-              </Button>
-            </Card.Content>
-          </Card>
-
-          <View style={styles.bottomPadding} />
-        </Animated.ScrollView>
-      </View>
-
-      {/* Show floating card only when more than 4 items and scrollable */}
-      {isScrollable && items.length > 4 && (
-        <View 
-          style={styles.floatingSummaryCard} 
-          pointerEvents={scrollPosition > 50 ? "none" : "auto"}
-        >
-          <Animated.View
-            style={{
-              opacity: floatingCardOpacity,
-              transform: [{ translateY: floatingCardTranslateY }],
-            }}
-            pointerEvents={scrollPosition > 50 ? "none" : "auto"}
+        {/* Deliver to */}
+        <View style={styles.deliver}>
+          <View style={styles.pinWell}>
+            <MaterialCommunityIcons name="map-marker-outline" size={22} color={SF.awning} />
+          </View>
+          <View style={styles.deliverText}>
+            <Text style={styles.deliverLabel}>{t('deliverTo')}</Text>
+            <Text style={styles.deliverAddress}>
+              {[shopName, addressLine].filter(Boolean).join(', ') || t('noAddress')}
+            </Text>
+          </View>
+          <Pressable
+            onPress={() => router.push('/(main)/settings/edit-profile')}
+            hitSlop={{ top: 12, bottom: 12, left: 8, right: 8 }}
+            style={styles.linkButton}
+            accessibilityRole="button"
+            accessibilityLabel={`${t('change')}: ${t('deliverTo')}`}
           >
-            <Card style={styles.summaryCard}>
-            <Card.Content style={styles.summaryContent}>
-            <View style={styles.compactSummarySection}>
-              <View style={styles.summaryRow}>
-                <Text style={styles.summaryLabel}>{t('subtotal')}</Text>
-                <Text style={styles.summaryValue}>₹{calculateSubtotal().toFixed(2)}</Text>
+            <Text style={styles.link}>{t('change')}</Text>
+          </Pressable>
+        </View>
+
+        {/* Cart nudges/warnings */}
+        {visibleNudges.map(nudge => {
+          const tone = getNudgeStyles(nudge.type);
+          // Use default icon if nudge.icon is invalid or not provided
+          const iconToUse = nudge.icon || getDefaultIcon(nudge.type);
+          return (
+            <View key={nudge.id} style={[styles.nudge, { backgroundColor: tone.background }]}>
+              <MaterialCommunityIcons name={iconToUse as any} size={22} color={tone.iconColor} style={styles.nudgeIcon} />
+              <View style={styles.nudgeTextContainer}>
+                <Text style={[styles.nudgeTitle, { color: tone.titleColor }]}>{nudge.title}</Text>
+                <Text style={styles.nudgeMessage}>{nudge.message}</Text>
               </View>
-              <View style={styles.summaryRow}>
-                <View style={styles.deliveryFeeContainer}>
-                  <Text style={styles.summaryLabel}>{t('deliveryFee')}</Text>
-                  {locationLoading ? (
-                    <ActivityIndicator size="small" />
-                  ) : (
-                    <Text style={styles.summaryValue}>₹{deliveryDetails.fee.toFixed(2)}</Text>
+              <Pressable
+                onPress={() => handleDismissNudge(nudge.nudge_id, nudge.storage_key)}
+                style={styles.nudgeClose}
+                android_ripple={{ color: SF.cream2, borderless: true }}
+                accessibilityRole="button"
+                accessibilityLabel={t('dismiss')}
+              >
+                <MaterialCommunityIcons name="close" size={22} color={SF.ink} />
+              </Pressable>
+            </View>
+          );
+        })}
+
+        {/* One section per seller */}
+        {sellerGroups.map(group => {
+          const meta = sellerMeta[group.sellerId];
+          const sellerName = group.sellerName || t('unknownSeller');
+          const distanceKm =
+            meta?.latitude && meta?.longitude && userLocation?.latitude && userLocation?.longitude
+              ? calculateDistance(userLocation.latitude, userLocation.longitude, meta.latitude, meta.longitude)
+              : null;
+          return (
+            <View key={group.sellerId}>
+              <View style={styles.band} />
+              <View style={styles.sellerSection}>
+                <View style={styles.sellerHead}>
+                  <View style={styles.sellerHeadText}>
+                    <DisplayText style={styles.sellerName} numberOfLines={2}>
+                      {sellerName}
+                    </DisplayText>
+                    {distanceKm !== null && (
+                      <Text style={styles.sellerDistance}>{fill('kmAway', { km: distanceKm.toFixed(1) })}</Text>
+                    )}
+                  </View>
+                  {!!meta?.phone && (
+                    <Pressable
+                      onPress={() => callNumber(meta.phone)}
+                      hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
+                      android_ripple={{ color: SF.cream2 }}
+                      style={styles.callButton}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${t('call')} ${sellerName}`}
+                    >
+                      <MaterialCommunityIcons name="phone-outline" size={18} color={SF.cocoa} />
+                      <Text style={styles.callLabel}>{t('call')}</Text>
+                    </Pressable>
                   )}
                 </View>
-              </View>
 
-              <View style={styles.deliveryDetailsContainer}>
-                <Chip
-                  icon="map-marker-distance"
-                  style={styles.deliveryChip}
-                  textStyle={styles.chipText}
-                  compact={true}
-                  mode="outlined"
-                >
-                  {(() => {
-                    const distanceValue = typeof deliveryDetails.distance === 'number'
-                      ? deliveryDetails.distance
-                      : typeof deliveryDetails.distance === 'string'
-                        ? parseFloat(deliveryDetails.distance)
-                        : typeof deliveryDetails.distance === 'object' && deliveryDetails.distance !== null
-                          ? ((deliveryDetails.distance as any).distance || (deliveryDetails.distance as any).value || 0)
-                          : 0;
-                    return (distanceValue || 0).toFixed(1);
-                  })()} km
-                </Chip>
-                <Chip
-                  icon="truck-delivery"
-                  style={styles.deliveryChip}
-                  textStyle={styles.chipText}
-                  compact={true}
-                  mode="outlined"
-                >
-                  {deliveryDetails.vehicleType}
-                </Chip>
+                {group.items.map((item: any, index: number) => renderLine(item, index, group.items.length))}
+
+                <View style={styles.subRow}>
+                  <Text style={styles.subLabel} numberOfLines={2}>
+                    {fill('sellerTotal', { name: sellerName })}
+                  </Text>
+                  <DisplayText style={styles.subValue}>{rupees(group.subtotal)}</DisplayText>
+                </View>
               </View>
             </View>
+          );
+        })}
 
-            <Divider style={styles.compactDivider} />
-
-            <View style={styles.totalRow}>
-              <Text variant="titleMedium" style={styles.totalLabel}>{t('total')}</Text>
-              <Text variant="titleMedium" style={styles.totalValue}>₹{calculateTotal().toFixed(2)}</Text>
+        {/* Bill */}
+        <View style={styles.band} />
+        <View style={styles.bill}>
+          <View style={styles.billRow}>
+            <Text style={styles.billLabel}>{t('itemsLabel')}</Text>
+            <Text style={styles.billValue}>{rupees(subtotalValue)}</Text>
+          </View>
+          <View style={styles.billRow}>
+            <Text style={styles.billLabel}>{t('deliveryFee')}</Text>
+            {renderFeeValue()}
+          </View>
+          {feeStatus === 'ready' && (
+            <View style={styles.billMetaRow}>
+              <MaterialCommunityIcons name="truck-delivery-outline" size={18} color={SF.ink2} />
+              <Text style={styles.billMeta}>
+                {distanceLabel()} · {vehicleLabel(deliveryDetails.vehicleType)}
+              </Text>
             </View>
+          )}
+          {feeStatus === 'ready' && freeDeliveryMin !== null && deliveryDetails.fee > 0 &&
+            subtotalValue > 0 && subtotalValue < freeDeliveryMin && (
+            <View style={styles.billMetaRow}>
+              <MaterialCommunityIcons name="tag-outline" size={18} color={SF.save} />
+              <Text style={[styles.billMeta, styles.saveText]}>
+                {fill('freeDeliveryHint', { amount: plain(Math.ceil(freeDeliveryMin - subtotalValue)) })}
+              </Text>
+            </View>
+          )}
 
-            {defaultMethod && (
-              <View style={styles.paymentMethod}>
-                <Text variant="bodySmall" style={styles.paymentLabel}>{t('payment')}: {defaultMethod?.title || 'Payment Method'}</Text>
-                <Button
-                  mode="text"
-                  onPress={() => router.push('/(main)/payment/methods')}
-                  style={styles.changeButton}
-                  labelStyle={styles.changeButtonLabel}
-                  compact
-                >
-                  {t('change')}
-                </Button>
-              </View>
-            )}
+          {feeStatus === 'error' && (
+            <View style={styles.feeProblem}>
+              <Text style={styles.feeProblemText}>{t('sellerLocationDetail')}</Text>
+              <SecondaryButton label={t('retry')} onPress={() => calculateDeliveryFeeForCart()} />
+            </View>
+          )}
+          {feeStatus === 'noLocation' && !locationLoading && (
+            <View style={styles.feeProblem}>
+              <Text style={styles.feeProblemText}>{t('locationRequiredMessage')}</Text>
+              <PrimaryButton
+                label={t('setLocation')}
+                icon="crosshairs-gps"
+                onPress={() => router.push('/(main)/settings/edit-profile')}
+              />
+            </View>
+          )}
 
-            <Button
-              mode="contained"
-              onPress={handleCheckout}
-              style={styles.checkoutButton}
-              labelStyle={styles.checkoutButtonLabel}
-              contentStyle={styles.checkoutButtonContent}
-              disabled={items.length === 0 || locationLoading}
-            >
-              {getButtonLabel()}
-            </Button>
-          </Card.Content>
-          </Card>
-          </Animated.View>
+          <DashedRule />
+          <View style={styles.toPayRow}>
+            <DisplayText style={styles.toPayLabel}>{t('toPay')}</DisplayText>
+            <DisplayText style={feeKnown ? styles.toPayValue : styles.toPayPending}>
+              {feeKnown ? rupees(calculateTotal()) : fill('totalPlusDelivery', { amount: plain(subtotalValue) })}
+            </DisplayText>
+          </View>
         </View>
-      )}
-      <Portal>
-        <Snackbar
-          visible={snackbarVisible}
-          onDismiss={() => setSnackbarVisible(false)}
-          duration={2500}
-          style={styles.snackbar}
-          wrapperStyle={styles.snackbarWrapper}
+      </ScrollView>
+
+      {/* Bottom bar: how you pay, and the one action with the amount on it */}
+      <View style={styles.payBar}>
+        {defaultMethod && (
+          <View style={styles.payLine}>
+            <MaterialCommunityIcons name={isCod ? 'cash' : 'shield-check-outline'} size={20} color={SF.save} />
+            <Text style={styles.payText}>
+              {payWithBefore}
+              <Text style={styles.payMethod}>{methodName}</Text>
+              {payWithAfter}
+            </Text>
+            <Pressable
+              onPress={openPaymentMethods}
+              hitSlop={{ top: 12, bottom: 12, left: 8, right: 8 }}
+              style={styles.linkButton}
+              accessibilityRole="button"
+              accessibilityLabel={`${t('change')}: ${methodName}`}
+            >
+              <Text style={styles.link}>{t('change')}</Text>
+            </Pressable>
+          </View>
+        )}
+        <Pressable
+          onPress={handleCheckout}
+          disabled={placeDisabled}
+          android_ripple={{ color: SF.cream2 }}
+          style={[styles.placeButton, placeLooksOff && !isPlacing && styles.placeButtonDisabled]}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: placeDisabled, busy: isPlacing }}
+          accessibilityLabel={feeKnown ? `${getButtonLabel()}, ${rupees(calculateTotal())}` : getButtonLabel()}
         >
-          <Text style={{ color: 'white' }}>{snackbarMessage || 'Notification'}</Text>
-        </Snackbar>
+          <DisplayText
+            style={[styles.placeLabel, placeLooksOff && !isPlacing && styles.placeLabelDisabled]}
+            numberOfLines={2}
+          >
+            {getButtonLabel()}
+          </DisplayText>
+          {isPlacing ? (
+            <ActivityIndicator size="small" color={SF.paper} />
+          ) : feeKnown ? (
+            <DisplayText style={[styles.placeLabel, placeDisabled && styles.placeLabelDisabled]}>
+              {rupees(calculateTotal())}
+            </DisplayText>
+          ) : null}
+        </Pressable>
+      </View>
+
+      {/* COD confirmation: what, where, how much, before anything is placed */}
+      <Portal>
+        <Modal overlayAccessibilityLabel={translateNow('Close')}
+          visible={confirmVisible}
+          onDismiss={() => {
+            if (!isPlacing) setConfirmVisible(false);
+          }}
+          style={styles.sheetWrap}
+          contentContainerStyle={[styles.sheet, { paddingBottom: SPACE.lg + insets.bottom }]}
+        >
+          <ScrollView>
+            <DisplayText style={styles.sheetTitle}>{t('confirmTitle')}</DisplayText>
+
+            <Text style={styles.sheetSection}>{t('deliverTo')}</Text>
+            {shopName ? <Text style={styles.sheetStrong}>{shopName}</Text> : null}
+            <Text style={styles.sheetLine}>{addressLine || t('noAddress')}</Text>
+
+            <View style={styles.sheetRule} />
+
+            {sellerGroups.map(group => (
+              <View key={`confirm-${group.sellerId}`} style={styles.sheetRow}>
+                <Text style={styles.sheetRowLabel} numberOfLines={2}>
+                  {group.sellerName || t('unknownSeller')} ({group.items.length} {t(group.items.length === 1 ? 'item' : 'items')})
+                </Text>
+                <Text style={styles.sheetRowValue}>{rupees(group.subtotal)}</Text>
+              </View>
+            ))}
+            <View style={styles.sheetRow}>
+              <Text style={styles.sheetRowLabel}>{t('deliveryFee')}</Text>
+              <Text style={[styles.sheetRowValue, deliveryDetails.fee > 0 ? null : styles.saveText]}>
+                {deliveryDetails.fee > 0 ? rupees(deliveryDetails.fee) : t('freeDelivery')}
+              </Text>
+            </View>
+            <DashedRule />
+            <View style={styles.sheetRow}>
+              <DisplayText style={styles.sheetTotal}>{t('grandTotal')}</DisplayText>
+              <DisplayText style={styles.sheetTotal}>{rupees(calculateTotal())}</DisplayText>
+            </View>
+            <Text style={styles.sheetPayCash}>{fill('payCash', { amount: plain(calculateTotal()) })}</Text>
+
+            <PrimaryButton
+              label={t('placeOrder')}
+              trailing={rupees(calculateTotal())}
+              onPress={() => placeOrder(deliveryDetails.fee)}
+              disabled={isPlacing}
+              loading={isPlacing}
+              style={styles.sheetPrimary}
+            />
+            <SecondaryButton label={t('goBack')} onPress={() => setConfirmVisible(false)} disabled={isPlacing} />
+          </ScrollView>
+        </Modal>
       </Portal>
+
+      {successModal}
+      {snackbarView}
     </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Presentational pieces (Shopfront, DESIGN.md)
+// ---------------------------------------------------------------------------
+
+const STEP_HEIGHT = 42;
+// 48dp-wide buttons; slop adds height so each touch area is 48 x 48.
+const STEP_SLOP = { top: (MIN_TOUCH - STEP_HEIGHT) / 2, bottom: (MIN_TOUCH - STEP_HEIGHT) / 2, left: 0, right: 0 };
+const PACK_UNIT: Record<string, string> = { kg: 'kg', g: 'g', l: 'L', ml: 'ml', pcs: 'pcs' };
+
+/** 52dp cream well: the product photo when it loads, else the pack size ("10\nkg"). */
+function LineThumb({ name, unit, imageUrl }: { name?: string; unit?: string; imageUrl?: string }) {
+  const [photo, setPhoto] = useState<'loading' | 'ok' | 'failed'>('loading');
+  // Resized copy (about 2x the 52dp well) first; the original once if that fails.
+  const [useOriginal, setUseOriginal] = useState(false);
+  const hasPhoto = !!imageUrl && /^https?:\/\//.test(imageUrl) && photo !== 'failed';
+  const small = hasPhoto ? thumbUrl(imageUrl, 112) : null;
+  const photoUri = (useOriginal ? imageUrl : small) ?? imageUrl ?? '';
+  const pack = parsePackSize(name, unit);
+  return (
+    <View style={styles.thumb} accessible={false} importantForAccessibility="no-hide-descendants">
+      {(!hasPhoto || photo !== 'ok') &&
+        (pack ? (
+          <DisplayText style={styles.thumbPack}>{`${pack.value}\n${PACK_UNIT[pack.unit]}`}</DisplayText>
+        ) : (
+          <Pictogram name={pictogramFor(name)} size={30} />
+        ))}
+      {hasPhoto && (
+        <Image
+          source={{ uri: photoUri }}
+          style={[styles.thumbPhoto, photo !== 'ok' && styles.hidden]}
+          resizeMode="contain"
+          onLoad={() => setPhoto('ok')}
+          onError={() => {
+            if (!useOriginal && small && small !== imageUrl) setUseOriginal(true);
+            else setPhoto('failed');
+          }}
+        />
+      )}
+    </View>
+  );
+}
+
+/** Dashed hairline above a total (drawn by clipping a dashed box to its top edge). */
+function DashedRule() {
+  return (
+    <View style={styles.dashClip}>
+      <View style={styles.dash} />
+    </View>
+  );
+}
+
+function PrimaryButton({
+  label,
+  onPress,
+  disabled,
+  loading,
+  trailing,
+  icon,
+  style,
+}: {
+  label: string;
+  onPress: () => void;
+  disabled?: boolean;
+  loading?: boolean;
+  trailing?: string;
+  icon?: string;
+  style?: any;
+}) {
+  const off = !!disabled && !loading;
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled || loading}
+      android_ripple={{ color: SF.cream2 }}
+      style={[styles.primaryButton, trailing ? styles.buttonSplit : null, off && styles.primaryButtonDisabled, style]}
+      accessibilityRole="button"
+      accessibilityLabel={trailing ? `${label}, ${trailing}` : label}
+      accessibilityState={{ disabled: !!(disabled || loading), busy: !!loading }}
+    >
+      {icon && !trailing ? (
+        <MaterialCommunityIcons name={icon as any} size={20} color={off ? SF.ink2 : SF.paper} style={styles.buttonIcon} />
+      ) : null}
+      {loading && !trailing ? (
+        <ActivityIndicator size="small" color={SF.paper} />
+      ) : (
+        <DisplayText style={[styles.primaryLabel, off && styles.placeLabelDisabled]}>{label}</DisplayText>
+      )}
+      {trailing ? (
+        loading ? (
+          <ActivityIndicator size="small" color={SF.paper} />
+        ) : (
+          <DisplayText style={[styles.primaryLabel, off && styles.placeLabelDisabled]}>{trailing}</DisplayText>
+        )
+      ) : null}
+    </Pressable>
+  );
+}
+
+function SecondaryButton({
+  label,
+  onPress,
+  disabled,
+  icon,
+}: {
+  label: string;
+  onPress: () => void;
+  disabled?: boolean;
+  icon?: string;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      android_ripple={{ color: SF.cream2 }}
+      style={[styles.secondaryButton, disabled && styles.secondaryDisabled]}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled: !!disabled }}
+    >
+      {icon ? <MaterialCommunityIcons name={icon as any} size={20} color={SF.cocoa} style={styles.buttonIcon} /> : null}
+      <Text style={styles.secondaryLabel}>{label}</Text>
+    </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#F8F9FA', // Premium light grey
+    backgroundColor: SF.paper,
   },
+  centerContent: {
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  centerText: {
+    textAlign: 'center',
+  },
+  hidden: {
+    opacity: 0,
+  },
+  // Task header: white, 48dp back button, title 21.
   header: {
-    height: 60,
+    minHeight: 60,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 8,
-    backgroundColor: '#fff',
+    paddingLeft: 4,
+    paddingRight: 8,
+    backgroundColor: SF.paper,
     borderBottomWidth: 1,
-    borderBottomColor: 'rgba(0,0,0,0.05)',
-    elevation: 0,
+    borderBottomColor: SF.line,
   },
-  headerTitleContainer: {
-    flex: 1,
-    flexDirection: 'row',
+  headerButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  headerTitleText: {
-    fontWeight: '700',
-    fontSize: 20,
-    color: '#1A1A1A',
-  },
-  itemCountBadge: {
-    backgroundColor: '#FFF3E0',
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 12,
-    marginLeft: 8,
-    borderWidth: 1,
-    borderColor: '#FFE0B2',
-  },
-  itemCountText: {
-    color: '#FF7D00',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  headerRight: {
-    width: 48,
-    marginRight: 4,
-  },
-  mainContent: {
+  headerTitle: {
     flex: 1,
+    fontSize: 21,
+    lineHeight: 28,
+    color: SF.cocoa,
+    marginLeft: 4,
   },
   scrollView: {
     flex: 1,
   },
   scrollContent: {
-    padding: 16,
-    paddingBottom: 40,
+    paddingBottom: SPACE.xl,
   },
-  // Cart Item Styles
-  cartItemCard: {
-    backgroundColor: '#fff',
-    borderRadius: 20,
-    marginBottom: 16,
-    padding: 12,
-    elevation: 2,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.06,
-    shadowRadius: 10,
-  },
-  cartItemRow: {
+  // Deliver to
+  deliver: {
     flexDirection: 'row',
     alignItems: 'flex-start',
+    marginTop: 14,
+    marginHorizontal: SPACE.lg,
+    marginBottom: 18,
   },
-  cartItemImage: {
-    width: 80,
-    height: 80,
-    borderRadius: 16,
-    backgroundColor: '#F8F9FA',
-  },
-  cartItemDetails: {
-    flex: 1,
-    marginLeft: 16,
-    justifyContent: 'space-between',
-    minHeight: 80,
-  },
-  cartItemHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'flex-start',
-  },
-  itemName: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#1A1A1A',
-    flex: 1,
-    marginRight: 8,
-    lineHeight: 22,
-  },
-  itemMetaRow: {
-    flexDirection: 'row',
+  pinWell: {
+    width: 40,
+    height: 40,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.cream,
     alignItems: 'center',
-    marginTop: 2,
-  },
-  itemUnit: {
-    fontSize: 13,
-    color: '#888',
-  },
-  sellerName: {
-    fontSize: 13,
-    color: '#888',
-    marginLeft: 6,
-    flex: 1,
-  },
-  cartItemFooter: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginTop: 12,
-  },
-  itemTotal: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: '#FF7D00',
-  },
-  quantityContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#F5F5F5',
-    borderRadius: 30,
-    height: 36,
-    padding: 2,
-  },
-  quantityButton: {
-    margin: 0,
-    width: 32,
-    height: 32,
-  },
-  quantityButtonActive: {
-    margin: 0,
-    width: 32,
-    height: 32,
-  },
-  quantityText: {
-    marginHorizontal: 8,
-    fontWeight: '600',
-    fontSize: 15,
-    minWidth: 16,
-    textAlign: 'center',
-  },
-  quantityInput: {
-    marginHorizontal: 8,
-    fontWeight: '600',
-    fontSize: 15,
-    minWidth: 30,
-    textAlign: 'center',
-    padding: 0,
-    color: '#1A1A1A',
-  },
-  deleteButton: {
-    margin: 0,
-    width: 36,
-    height: 36,
-    marginTop: -4,
-    marginRight: -8,
-  },
-
-
-
-  // Summary Card
-  summaryCard: {
-    marginTop: 64,
-    borderRadius: 24,
-    backgroundColor: '#fff',
-    elevation: 8,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.15,
-    shadowRadius: 20,
-  },
-  floatingSummaryCard: {
-    marginTop: 0,
-    position: 'absolute',
-    bottom: 80,
-    left: 16,
-    right: 16,
-    zIndex: 100,
-  },
-  summaryContent: {
-    padding: 20,
-  },
-  compactSummarySection: {
-    marginBottom: 16,
-  },
-  summaryRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  summaryLabel: {
-    fontSize: 14,
-    color: '#666',
-  },
-  summaryValue: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#1A1A1A',
-  },
-  deliveryFeeContainer: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    flex: 1,
-    alignItems: 'center',
-  },
-  deliveryDetailsContainer: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    gap: 8,
-    marginTop: 4,
-  },
-  deliveryChip: {
-    height: 24,
-    backgroundColor: '#F5F5F5',
-  },
-  chipText: {
-    fontSize: 11,
-    color: '#666',
-    marginVertical: 0,
-  },
-  compactDivider: {
-    backgroundColor: '#F0F0F0',
-    height: 1,
-    marginBottom: 16,
-  },
-  totalRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 20,
-  },
-  totalLabel: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: '#1A1A1A',
-  },
-  totalValue: {
-    fontSize: 24,
-    fontWeight: '800',
-    color: '#FF7D00', // Primary Orange
-  },
-  paymentMethod: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: '#F9FAFB',
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 16,
-    borderWidth: 1,
-    borderColor: '#eee',
-  },
-  paymentLabel: {
-    fontSize: 13,
-    color: '#444',
-    fontWeight: '500',
-  },
-  changeButton: {
-    margin: 0,
-  },
-  changeButtonLabel: {
-    fontSize: 12,
-    color: '#FF7D00',
-    fontWeight: '600',
-  },
-  checkoutButton: {
-    borderRadius: 16,
-    backgroundColor: '#1A1A1A', // Premium Dark button
-    shadowColor: '#FF7D00',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.2,
-    shadowRadius: 8,
-    elevation: 4,
-  },
-  checkoutButtonLabel: {
-    fontSize: 16,
-    fontWeight: '700',
-    paddingVertical: 4,
-    color: '#fff',
-  },
-  checkoutButtonContent: {
-    height: 52,
-  },
-
-  // Empty State & Misc
-  centerContent: {
     justifyContent: 'center',
-    alignItems: 'center',
+    marginRight: SPACE.md,
   },
-  emptyText: {
-    marginTop: 12,
-    marginBottom: 24,
-    color: '#888',
+  deliverText: {
+    flex: 1,
+    minWidth: 0,
+  },
+  deliverLabel: {
+    ...TYPE.meta,
+    color: SF.ink2,
+  },
+  deliverAddress: {
     fontSize: 16,
+    lineHeight: 22,
+    fontWeight: '600',
+    color: SF.cocoa,
   },
-  emptyCartActions: {
-    flexDirection: 'column',
-    gap: 12,
-    width: '100%',
-    paddingHorizontal: 40,
+  linkButton: {
+    minHeight: 40,
+    justifyContent: 'center',
+    marginLeft: SPACE.sm,
   },
-  browseButton: {
-    width: '100%',
-    borderRadius: 12,
-    backgroundColor: '#FF7D00',
-    marginBottom: 0,
+  link: {
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: '600',
+    color: SF.awning,
+    textDecorationLine: 'underline',
   },
-  callButton: {
-    width: '100%',
-    borderRadius: 12,
-    borderColor: '#FF7D00',
-    borderWidth: 1,
-    marginLeft: 0,
-  },
-  nudgeCard: {
-    marginVertical: 8,
-    marginHorizontal: 12,
-    borderLeftWidth: 4,
-    elevation: 2,
-  },
-  nudgeContent: {
-    paddingVertical: 8,
-    paddingHorizontal: 4,
-  },
-  nudgeHeader: {
+  // Nudges
+  nudge: {
     flexDirection: 'row',
     alignItems: 'flex-start',
+    marginHorizontal: SPACE.lg,
+    marginBottom: SPACE.md,
+    paddingLeft: SPACE.md,
+    paddingVertical: SPACE.sm,
+    borderRadius: RADIUS.md,
   },
   nudgeIcon: {
-    margin: 0,
-    marginRight: 4,
+    marginTop: 4,
+    marginRight: SPACE.sm,
   },
   nudgeTextContainer: {
     flex: 1,
-    marginRight: 4,
+    paddingTop: 2,
   },
   nudgeTitle: {
-    fontWeight: '600',
-    marginBottom: 4,
+    ...TYPE.label,
   },
   nudgeMessage: {
-    color: '#666',
-    lineHeight: 18,
+    ...TYPE.meta,
+    color: SF.ink,
+    marginTop: 2,
   },
-  dismissButton: {
-    margin: 0,
-    padding: 0,
+  nudgeClose: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  bottomPadding: {
-    height: 160,
+  // 6dp wash band between sections
+  band: {
+    height: 6,
+    backgroundColor: SF.wash,
+  },
+  // Seller section
+  sellerSection: {
+    paddingHorizontal: SPACE.lg,
+    paddingTop: 14,
+    paddingBottom: 14,
+  },
+  sellerHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 2,
+  },
+  sellerHeadText: {
+    flex: 1,
+    minWidth: 0,
+    marginRight: 10,
+  },
+  sellerName: {
+    fontSize: 18,
+    lineHeight: 22,
+    color: SF.cocoa,
+  },
+  sellerDistance: {
+    fontSize: 14,
+    lineHeight: 19,
+    color: SF.ink2,
+  },
+  callButton: {
+    minHeight: 40,
+    paddingHorizontal: SPACE.md,
+    borderRadius: RADIUS.md,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    backgroundColor: SF.paper,
+    flexDirection: 'row',
+    alignItems: 'center',
+    overflow: 'hidden',
+  },
+  callLabel: {
+    fontSize: 14.5,
+    lineHeight: 19,
+    fontWeight: '600',
+    color: SF.cocoa,
+    marginLeft: 6,
+  },
+  // Cart line
+  line: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: SPACE.md,
+  },
+  lineDivider: {
+    borderBottomWidth: 1,
+    borderBottomColor: SF.line,
+  },
+  thumb: {
+    width: 52,
+    height: 52,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+    marginRight: 10,
+  },
+  thumbPack: {
+    fontSize: 15,
+    lineHeight: 16,
+    color: SF.awning,
+    textAlign: 'center',
+  },
+  thumbPhoto: {
+    position: 'absolute',
+    top: 2,
+    left: 2,
+    right: 2,
+    bottom: 2,
+  },
+  lineBody: {
+    flex: 1,
+    minWidth: 0,
+    marginRight: 10,
+  },
+  lineName: {
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: '600',
+    color: SF.cocoa,
+  },
+  lineTotal: {
+    ...TYPE.priceSm,
+    color: SF.cocoa,
+    marginTop: 2,
+  },
+  lineEach: {
+    fontSize: 14,
+    lineHeight: 19,
+    color: SF.ink2,
+  },
+  priceChanged: {
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: '600',
+    color: SF.awning,
+    marginTop: 2,
+  },
+  removeLink: {
+    alignSelf: 'flex-start',
+    minHeight: 28,
+    justifyContent: 'center',
+  },
+  removeLinkText: {
+    fontSize: 14,
+    lineHeight: 19,
+    color: SF.ink2,
+    textDecorationLine: 'underline',
+  },
+  stepper: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: STEP_HEIGHT,
+    borderWidth: 1.5,
+    borderColor: SF.awning,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.paper,
+  },
+  stepperBusy: {
+    width: MIN_TOUCH * 2 + 34,
+    height: STEP_HEIGHT,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepButton: {
+    width: MIN_TOUCH,
+    height: STEP_HEIGHT - 3,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepSign: {
+    fontSize: 22,
+    lineHeight: 26,
+    fontWeight: '700',
+    color: SF.awning,
+  },
+  quantityInput: {
+    minWidth: 34,
+    paddingHorizontal: 2,
+    paddingVertical: 0,
+    fontSize: 17,
+    fontWeight: '700',
+    color: SF.cocoa,
+    textAlign: 'center',
+  },
+  subRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingTop: 10,
+  },
+  subLabel: {
+    flex: 1,
+    fontSize: 15,
+    lineHeight: 20,
+    color: SF.ink,
+    marginRight: SPACE.sm,
+  },
+  subValue: {
+    fontSize: 17,
+    lineHeight: 22,
+    color: SF.cocoa,
+  },
+  // Bill
+  bill: {
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.md,
+  },
+  billRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 5,
+  },
+  billLabel: {
+    fontSize: 15.5,
+    lineHeight: 21,
+    color: SF.ink,
+  },
+  billValue: {
+    fontSize: 15.5,
+    lineHeight: 21,
+    color: SF.ink,
+  },
+  saveText: {
+    color: SF.save,
+    fontWeight: '600',
+  },
+  billMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingBottom: 4,
+  },
+  billMeta: {
+    ...TYPE.meta,
+    color: SF.ink2,
+    marginLeft: 6,
+  },
+  feeStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexShrink: 1,
+  },
+  feeStatusText: {
+    ...TYPE.meta,
+    color: SF.ink2,
+    marginLeft: 6,
+    flexShrink: 1,
+  },
+  feeErrorText: {
+    ...TYPE.label,
+    color: SF.danger,
+    flexShrink: 1,
+    textAlign: 'right',
+    marginLeft: SPACE.sm,
+  },
+  feeProblem: {
+    marginTop: SPACE.sm,
+    marginBottom: SPACE.xs,
+  },
+  feeProblemText: {
+    ...TYPE.body,
+    color: SF.ink,
+    marginBottom: 10,
+  },
+  dashClip: {
+    height: 1.5,
+    overflow: 'hidden',
+    marginTop: 6,
+    marginBottom: 2,
+  },
+  dash: {
+    height: 4,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    borderStyle: 'dashed',
+    borderRadius: 1,
+  },
+  toPayRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'baseline',
+    paddingTop: 10,
+  },
+  toPayLabel: {
+    fontSize: 22,
+    lineHeight: 28,
+    color: SF.cocoa,
+    marginRight: SPACE.sm,
+  },
+  toPayValue: {
+    fontSize: 22,
+    lineHeight: 28,
+    color: SF.cocoa,
+  },
+  toPayPending: {
+    flexShrink: 1,
+    fontSize: 18,
+    lineHeight: 24,
+    color: SF.cocoa,
+    textAlign: 'right',
+  },
+  // Bottom bar
+  payBar: {
+    backgroundColor: SF.paper,
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.md,
+    paddingBottom: SPACE.lg,
+    borderTopWidth: 1,
+    borderTopColor: SF.line,
+    elevation: 12,
+    shadowColor: SF.cocoa,
+    shadowOffset: { width: 0, height: -6 },
+    shadowOpacity: 0.1,
+    shadowRadius: 18,
+  },
+  payLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 6,
+  },
+  payText: {
+    flex: 1,
+    fontSize: 14.5,
+    lineHeight: 20,
+    color: SF.ink,
+    marginLeft: SPACE.sm,
+  },
+  payMethod: {
+    fontWeight: '700',
+    color: SF.cocoa,
+  },
+  placeButton: {
+    minHeight: 58,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.awning,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 18,
+    paddingVertical: SPACE.sm,
+    overflow: 'hidden',
+  },
+  placeButtonDisabled: {
+    backgroundColor: SF.line,
+  },
+  placeLabel: {
+    flexShrink: 1,
+    fontSize: 19,
+    lineHeight: 24,
+    color: SF.paper,
+  },
+  placeLabelDisabled: {
+    color: SF.ink2,
+  },
+  // Buttons per brief
+  primaryButton: {
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.awning,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 18,
+    paddingVertical: SPACE.sm,
+    overflow: 'hidden',
+  },
+  buttonSplit: {
+    justifyContent: 'space-between',
+  },
+  primaryButtonDisabled: {
+    backgroundColor: SF.line,
+  },
+  primaryLabel: {
+    ...TYPE.button,
+    color: SF.paper,
+    textAlign: 'center',
+  },
+  buttonIcon: {
+    marginRight: SPACE.sm,
+  },
+  secondaryButton: {
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.paper,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 18,
+    paddingVertical: SPACE.sm,
+    marginTop: 10,
+    overflow: 'hidden',
+  },
+  secondaryDisabled: {
+    opacity: 0.6,
+  },
+  secondaryLabel: {
+    ...TYPE.label,
+    fontSize: 16,
+    color: SF.cocoa,
+    textAlign: 'center',
+  },
+  // Empty
+  emptyBody: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: SPACE.xl,
+    paddingBottom: 120,
+  },
+  emptyWell: {
+    width: 80,
+    height: 80,
+    borderRadius: 40,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: SPACE.lg,
+  },
+  emptyTitle: {
+    fontSize: 22,
+    lineHeight: 28,
+    color: SF.cocoa,
+    textAlign: 'center',
+  },
+  emptyText: {
+    ...TYPE.body,
+    color: SF.ink2,
+    textAlign: 'center',
+    marginTop: SPACE.sm,
+    marginBottom: SPACE.xl,
+  },
+  emptyCartActions: {
+    alignSelf: 'stretch',
+  },
+  // Sheets: white, top radius 20
+  sheetWrap: {
+    justifyContent: 'flex-end',
+    marginBottom: 0,
+  },
+  sheet: {
+    backgroundColor: SF.paper,
+    borderTopLeftRadius: RADIUS.xl,
+    borderTopRightRadius: RADIUS.xl,
+    paddingHorizontal: 20,
+    paddingTop: 20,
+    maxHeight: '90%',
+  },
+  successIcon: {
+    alignItems: 'center',
+    marginBottom: SPACE.md,
+  },
+  sheetTitle: {
+    fontSize: 22,
+    lineHeight: 28,
+    color: SF.cocoa,
+    marginBottom: SPACE.md,
+  },
+  sheetSection: {
+    ...TYPE.meta,
+    color: SF.ink2,
+  },
+  sheetStrong: {
+    ...TYPE.bodyStrong,
+    color: SF.cocoa,
+  },
+  sheetLine: {
+    ...TYPE.body,
+    color: SF.ink,
+    marginBottom: SPACE.xs,
+  },
+  sheetRule: {
+    height: 1,
+    backgroundColor: SF.line,
+    marginVertical: SPACE.md,
+  },
+  sheetRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 5,
+  },
+  sheetRowLabel: {
+    flex: 1,
+    fontSize: 15.5,
+    lineHeight: 21,
+    color: SF.ink,
+    marginRight: SPACE.sm,
+  },
+  sheetRowValue: {
+    fontSize: 15.5,
+    lineHeight: 21,
+    color: SF.ink,
+  },
+  sheetTotal: {
+    fontSize: 22,
+    lineHeight: 28,
+    color: SF.cocoa,
+  },
+  sheetAmount: {
+    fontSize: 22,
+    lineHeight: 28,
+    color: SF.cocoa,
+    marginTop: SPACE.xs,
+  },
+  sheetPayCash: {
+    ...TYPE.label,
+    color: SF.save,
+    marginTop: SPACE.xs,
+    marginBottom: SPACE.lg,
+  },
+  sheetPrimary: {
+    minHeight: 58,
+  },
+  // Snackbar
+  snackbarWrapper: {
+    bottom: 130,
+    zIndex: 9999,
   },
   snackbar: {
-    backgroundColor: '#323232',
-    marginHorizontal: 16,
-    marginBottom: 16,
-    borderRadius: 8,
+    backgroundColor: SF.cocoa,
+    marginHorizontal: SPACE.lg,
+    borderRadius: RADIUS.md,
   },
-  snackbarWrapper: {
-    bottom: 0,
-    zIndex: 9999,
+  snackbarText: {
+    ...TYPE.body,
+    color: SF.onCocoa,
+  },
+  snackbarAction: {
+    color: SF.saffron,
+    fontWeight: '700',
+    fontSize: 16,
   },
 });

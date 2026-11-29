@@ -61,7 +61,7 @@ export default function DeliveryDetails() {
   const user = useAuthStore(state => state.user);
   const { currentLanguage } = useLanguage();
   const [delivery, setDelivery] = useState<DeliveryDetails | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true); // Start true so the empty state doesn't flash before the first load finishes.
   const [updating, setUpdating] = useState(false);
 
   const [translations, setTranslations] = useState({
@@ -103,6 +103,7 @@ export default function DeliveryDetails() {
     // CRITICAL: Don't fetch until we have a valid user ID and delivery ID
     if (!user?.id || !id) {
       console.log('DeliveryDetails: Waiting for user ID or delivery ID...');
+      if (!id) setLoading(false); // No delivery id will ever arrive: show "Delivery not found", not an endless spinner.
       return;
     }
     console.log('DeliveryDetails: Fetching details for delivery:', id);

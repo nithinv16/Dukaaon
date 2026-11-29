@@ -1,14 +1,17 @@
-import React, { useState, useEffect, forwardRef, useImperativeHandle } from 'react';
-import { View, StyleSheet, Pressable, Image, FlatList, ActivityIndicator, ScrollView, Alert } from 'react-native';
-import { Text, Card, Searchbar, FAB } from 'react-native-paper';
+import React, { useState, useEffect, useCallback, useRef, forwardRef, useImperativeHandle } from 'react';
+import { View, StyleSheet, Pressable, Image, ActivityIndicator, ScrollView, Text, useWindowDimensions } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
+import { categoryImageSource, ALL_CATEGORIES_IMAGE } from '../../utils/categoryImage';
+import { DisplayText } from '../shopfront/DisplayText';
+import { PackTile } from '../shopfront/PackTile';
+import { pictogramFor } from '../shopfront/Pictogram';
+import { useFontScale } from '../../utils/fontScale';
+import { useHomeCart } from './useHomeCart';
+import { MIN_TOUCH, RADIUS, SF, SPACE } from '../../constants/shopfront';
 
 // Supabase is used for location-based filtering and product queries
 import { supabase } from '../../services/supabase/supabase';
-import {
-  getCategoryImage,
-  getSubcategoryImage
-} from '../../constants/categoryImages';
 // DynamicCategoryService provides access to normalized categories and subcategories tables
 import { dynamicCategoryService } from '../../services/dynamic/dynamicCategoryService';
 import { useLocationStore } from '../../store/location';
@@ -17,6 +20,7 @@ import { useLanguage } from '../../contexts/LanguageContext';
 import { useTranslateDynamic } from '../../utils/translationUtils';
 import { useCategoryTranslation } from '../../hooks/useCategoryTranslation';
 import { translationService } from '../../services/translationService';
+import { ScaledTextInput } from '../common/ScaledTextInput';
 
 /**
  * Category interface matching DynamicCategoryService types
@@ -25,6 +29,14 @@ import { translationService } from '../../services/translationService';
  * Each category has a unique ID (UUID) which eliminates duplicates that occurred
  * when using string-based category names from the products table.
  */
+// Used when the user's location is known but no seller falls inside the
+// distance radius. Filtering seller_id on this id matches nothing, so the
+// product list comes back empty instead of unfiltered.
+// Matches SEARCH_DEBOUNCE_MS in hooks/useScalableProducts.ts so search feels
+// consistent across the app. Long enough to collapse a burst of typing into one
+// request, short enough to still feel immediate.
+const SEARCH_DEBOUNCE_MS = 300;
+
 interface Category {
   id: string;              // Unique UUID - prevents duplicates
   name: string;            // Canonical category name
@@ -74,6 +86,14 @@ interface Product {
   subcategory_id?: string;   // Foreign key to subcategories table (NEW - preferred)
   brand?: string;
   image_url?: string;
+  // Returned by search_products_ranked; used by the pack tiles in search results.
+  price?: number | string | null;
+  mrp?: number | null;
+  unit?: string | null;
+  min_quantity?: number | null;
+  seller_id?: string | null;
+  stock_available?: number | null;
+  stock_quantity?: number | null;
 }
 
 interface Brand {
@@ -100,6 +120,18 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
   const { currentLanguage } = useLanguage();
   const { translateArrayFields } = useTranslateDynamic();
   const { translateCategoryOrSubcategory } = useCategoryTranslation();
+  const cart = useHomeCart();
+  const { width: windowWidth } = useWindowDimensions();
+  const tileWidth = windowWidth - SPACE.lg * 2;
+  // At Large / Extra Large text, four columns cut names like "Vegetables"
+  // mid-word, so use three wider columns and allow a third line.
+  const fontScale = useFontScale();
+  const largeText = fontScale > 1;
+  const gridTileStyle = largeText ? [styles.gridTile, styles.gridTileWide] : styles.gridTile;
+  const nameLines = largeText ? 3 : 2;
+  // English names by id: category images are matched on the English name, and
+  // the names held in state are translated.
+  const englishNamesRef = useRef<Record<string, string>>({});
 
   // Define original texts for translation
   const originalTexts = {
@@ -120,7 +152,7 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
     retry: 'Retry',
     noCategoriesAvailable: 'No categories available',
     checkConnectionAndRetry: 'Please check your connection and try again',
-    locationUnavailable: 'Location unavailable - showing all categories',
+    locationUnavailable: 'Location not detected. Please retry.',
     error: 'Error'
   };
 
@@ -129,7 +161,6 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
 
   const [categories, setCategories] = useState<Category[]>([]);
   const [subCategories, setSubCategories] = useState<SubCategory[]>([]);
-  const [products, setProducts] = useState<Product[]>([]);
   const [brands, setBrands] = useState<Brand[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
@@ -138,6 +169,18 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
   const [filteredProducts, setFilteredProducts] = useState<Product[]>([]);
   const [filteredBrands, setFilteredBrands] = useState<Brand[]>([]);
   const [isSearchVisible, setIsSearchVisible] = useState(false);
+
+  /**
+   * Nearby seller scope, cached from fetchProducts so search can reuse it.
+   *
+   * `null` means "not determined" (no location, or the lookup failed) and must
+   * NOT be treated as "nobody nearby" - search passes null through to the RPC,
+   * which then applies no distance filter. An empty `ids` array with
+   * ok: true genuinely means nothing is in range and search must return zero
+   * products. Caching this avoids re-running the two find_nearby_* RPCs on
+   * every search.
+   */
+  const [nearbySellerScope, setNearbySellerScope] = useState<{ ok: boolean; ids: string[] } | null>(null);
 
   const toggleSearch = () => {
     setIsSearchVisible(!isSearchVisible);
@@ -185,121 +228,151 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
   }, [currentLanguage]);
 
 
-  // Fetch user location from profiles table
-  useEffect(() => {
-    const fetchUserLocation = async () => {
-      if (!user?.id) return;
-      
-      try {
-        const { data, error } = await supabase
-          .from('profiles')
-          .select('latitude, longitude')
-          .eq('id', user.id)
-          .single();
+  // Read the retailer's registered shop location from the profile. This is the
+  // location captured during KYC and is authoritative for distance filtering;
+  // device GPS is deliberately not used as a fallback.
+  const fetchUserLocation = useCallback(async () => {
+    if (!user?.id) return;
 
-        if (!error && data && data.latitude && data.longitude) {
-          setUserLocation({
-            latitude: Number(data.latitude),
-            longitude: Number(data.longitude)
-          });
-        } else {
-          console.log('[CategoryGrid] No location found in profiles table');
-          setUserLocation(null);
-        }
-      } catch (error) {
-        console.error('[CategoryGrid] Error fetching user location from profiles:', error);
+    try {
+      const { data, error } = await supabase
+        .from('profiles')
+        .select('latitude, longitude')
+        .eq('id', user.id)
+        .single();
+
+      if (!error && data && data.latitude && data.longitude) {
+        setUserLocation({
+          latitude: Number(data.latitude),
+          longitude: Number(data.longitude)
+        });
+        setIsLocationUnavailable(false);
+      } else {
+        console.log('[CategoryGrid] No registered location on profile');
         setUserLocation(null);
       }
-    };
-
-    fetchUserLocation();
+    } catch (error) {
+      console.error('[CategoryGrid] Error fetching registered location:', error);
+      setUserLocation(null);
+    }
   }, [user?.id]);
+
+  useEffect(() => {
+    fetchUserLocation();
+  }, [fetchUserLocation]);
 
   useEffect(() => {
     fetchCategoriesFromDatabase();
     fetchSubCategories();
-    fetchProducts();
+    resolveNearbySellerScope();
     fetchBrands();
 
     // Language persistence is now handled by LanguageContext
     // No need for manual language resets
   }, [currentLanguage, userLocation, distanceFilter]);
 
-  // Filter data based on search query using DynamicCategoryService
+  // Filter data based on search query using DynamicCategoryService.
+  //
+  // This effect used to run on every keystroke with no debounce, issuing two
+  // sequential Supabase queries plus two translation calls each time. Typing
+  // "biscuit" fired 14 queries and 7 translation round-trips, with no
+  // cancellation, so slow responses could overwrite newer ones. It now
+  // debounces, parallelises the two lookups, discards stale responses, and
+  // renders results before translating them.
   useEffect(() => {
-    const performSearch = async () => {
-      if (!searchQuery.trim()) {
-        setFilteredCategories(categories);
-        setFilteredSubCategories(subCategories);
-        setFilteredProducts([]);
-        setFilteredBrands([]);
-        return;
-      }
+    // Clearing the box restores the default lists immediately. There is no
+    // network work here, so debouncing it would only add lag.
+    if (!searchQuery.trim()) {
+      setFilteredCategories(categories);
+      setFilteredSubCategories(subCategories);
+      setFilteredProducts([]);
+      setFilteredBrands([]);
+      return;
+    }
 
+    // Guards against out-of-order responses: without it a slow request for
+    // "bis" can land after a fast one for "biscuit" and clobber the newer
+    // results. Checked after every await.
+    let cancelled = false;
+
+    const timeoutId = setTimeout(async () => {
       const query = searchQuery.toLowerCase();
 
       try {
-        // Use DynamicCategoryService for category search (Requirements 4.1)
-        const searchedCategories = await dynamicCategoryService.searchCategories(query);
+        // Issued in parallel. These were previously awaited one after the
+        // other, doubling the round-trip latency of every search.
+        const [searchedCategories, searchedSubcategories] = await Promise.all([
+          dynamicCategoryService.searchCategories(query),
+          dynamicCategoryService.searchSubcategories(query),
+        ]);
 
-        // Use DynamicCategoryService for subcategory search (Requirements 4.2)
-        const searchedSubcategories = await dynamicCategoryService.searchSubcategories(query);
+        if (cancelled) return;
 
-        // Get category IDs from search results for product filtering
-        const matchingCategoryIds = new Set(searchedCategories.map(cat => cat.id));
-        const matchingSubcategoryIds = new Set(searchedSubcategories.map(sub => sub.id));
+        [...searchedCategories, ...searchedSubcategories].forEach((c: any) => {
+          if (c?.id && c?.name && !englishNamesRef.current[c.id]) englishNamesRef.current[c.id] = c.name;
+        });
 
         /**
-         * Filter products using category_id instead of string matching (Requirements 4.4)
-         * 
-         * CATEGORY_ID APPROACH:
-         * - Compare product.category_id with category IDs from search results
-         * - This ensures products are grouped by their actual category relationship
-         * - Eliminates issues with string matching (case sensitivity, typos, etc.)
-         * 
-         * OLD STRING-BASED APPROACH (replaced):
-         * - product.category.toLowerCase().includes(query)
-         * - Prone to duplicates and inconsistencies
+         * Product search runs in the DATABASE, not over the prefetched array.
+         *
+         * It used to filter the `products` state, which holds an arbitrary 100
+         * of 790 rows fetched with no ORDER BY. Anything outside that window was
+         * unfindable - searching "rice" returned no rice products at all, so the
+         * user only saw matching category names. The old filter also never
+         * looked at `description`, and leaned on brand / category_id /
+         * subcategory_id, which are populated on a small minority of rows.
+         *
+         * search_products_ranked matches against products.search_vector (name,
+         * brand, category, subcategory AND description) with a trigram ILIKE
+         * fallback for partial terms, ordered by relevance, across all 790 rows.
          */
-        const filteredProds = products.filter(product => {
-          const nameMatch = product.name && product.name.toLowerCase().includes(query);
-          const brandMatch = product.brand && product.brand.toLowerCase().includes(query);
-          // Also check if query matches the first word of product name (extracted brand)
-          const extractedBrandMatch = product.name &&
-            product.name.toLowerCase().startsWith(query.toLowerCase() + ' ');
-
-          // Check if the product belongs to a category that matches the search using category_id
-          const belongsToMatchingCategory = matchingCategoryIds.has((product as any).category_id);
-
-          // Check if the product belongs to a subcategory that matches the search using subcategory_id
-          const belongsToMatchingSubcategory = matchingSubcategoryIds.has((product as any).subcategory_id);
-
-          return nameMatch || brandMatch || extractedBrandMatch ||
-            belongsToMatchingCategory || belongsToMatchingSubcategory;
+        const { data: rpcProducts, error: rpcError } = await supabase.rpc('search_products_ranked', {
+          p_query: query,
+          // null = no distance scope known, so do not filter. An empty array
+          // means location is known and nothing is in range, which must return
+          // zero products rather than everything.
+          p_seller_ids: nearbySellerScope?.ok ? nearbySellerScope.ids : null,
+          p_limit: 50,
         });
+
+        if (cancelled) return;
+
+        if (rpcError) {
+          // Surface it, then fall through to the catch-free path below with an
+          // empty product list rather than failing the whole search: category
+          // and brand results are still useful on their own.
+          console.error('CategoryGrid: search_products_ranked failed:', rpcError);
+        }
+
+        const filteredProds = (rpcProducts || []) as Product[];
 
         // Filter brands
         const filteredBrandsList = brands.filter(brand =>
           brand.name && brand.name.toLowerCase().includes(query)
         );
 
-        // Translate search results
-        const translatedCategories = await translateArrayFields(
-          searchedCategories,
-          ['name'],
-          currentLanguage
-        );
-        const translatedSubcategories = await translateArrayFields(
-          searchedSubcategories,
-          ['name'],
-          currentLanguage
-        );
+        // Render what we already have before translating. Translation is a
+        // further network hop, and awaiting it kept results invisible even
+        // though the data had arrived.
+        setFilteredCategories(searchedCategories);
+        setFilteredSubCategories(searchedSubcategories);
+        setFilteredProducts(filteredProds);
+        setFilteredBrands(filteredBrandsList);
+
+        // Nothing to translate for the default language.
+        if (!currentLanguage || currentLanguage === 'en') return;
+
+        const [translatedCategories, translatedSubcategories] = await Promise.all([
+          translateArrayFields(searchedCategories, ['name'], currentLanguage),
+          translateArrayFields(searchedSubcategories, ['name'], currentLanguage),
+        ]);
+
+        if (cancelled) return;
 
         setFilteredCategories(translatedCategories);
         setFilteredSubCategories(translatedSubcategories);
-        setFilteredProducts(filteredProds);
-        setFilteredBrands(filteredBrandsList);
       } catch (error) {
+        if (cancelled) return;
         console.error('Error performing search:', error);
         // Fallback to local filtering if service fails
         const filteredCats = categories.filter(category =>
@@ -313,14 +386,26 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
         setFilteredProducts([]);
         setFilteredBrands([]);
       }
+    }, SEARCH_DEBOUNCE_MS);
+
+    // Runs on every re-render of this effect, so a keystroke both cancels the
+    // pending timer and invalidates any request already in flight.
+    return () => {
+      cancelled = true;
+      clearTimeout(timeoutId);
     };
+    // `products` is no longer read here - product results come from the RPC -
+    // but `nearbySellerScope` is, so the search re-runs once the distance scope
+    // is known rather than staying unscoped.
+  }, [searchQuery, categories, subCategories, brands, nearbySellerScope, currentLanguage, translateArrayFields]);
 
-    performSearch();
-  }, [searchQuery, categories, subCategories, products, brands, currentLanguage, translateArrayFields]);
-
-  // Helper function to get nearby seller IDs
-  const getNearbySellerIds = async (): Promise<string[]> => {
-    if (!userLocation) return [];
+  // Helper function to get nearby seller IDs.
+  // Returns `ok: false` when the lookup could not be performed at all, so
+  // callers can tell "no sellers within range" (ids: [], ok: true) apart from
+  // "we don't know" (ok: false). Conflating the two is what previously caused
+  // products from 100+ km away to be shown.
+  const getNearbySellerIds = async (): Promise<{ ok: boolean; ids: string[] }> => {
+    if (!userLocation) return { ok: false, ids: [] };
 
     try {
       const [wholesalersResult, manufacturersResult] = await Promise.all([
@@ -336,20 +421,28 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
         })
       ]);
 
+      if (wholesalersResult.error || manufacturersResult.error) {
+        console.warn(
+          'CategoryGrid: Nearby seller lookup failed:',
+          wholesalersResult.error || manufacturersResult.error
+        );
+        return { ok: false, ids: [] };
+      }
+
       const nearbySellerIds: string[] = [];
 
-      if (!wholesalersResult.error && wholesalersResult.data) {
+      if (wholesalersResult.data) {
         nearbySellerIds.push(...wholesalersResult.data.map((seller: any) => seller.user_id));
       }
 
-      if (!manufacturersResult.error && manufacturersResult.data) {
+      if (manufacturersResult.data) {
         nearbySellerIds.push(...manufacturersResult.data.map((seller: any) => seller.user_id));
       }
 
-      return nearbySellerIds;
+      return { ok: true, ids: nearbySellerIds };
     } catch (error) {
       console.error('Error fetching nearby sellers:', error);
-      return [];
+      return { ok: false, ids: [] };
     }
   };
 
@@ -373,6 +466,7 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
     try {
       // Use DynamicCategoryService to fetch all categories from normalized table
       const allCategories = await dynamicCategoryService.getCategories();
+      (allCategories || []).forEach(c => { englishNamesRef.current[c.id] = c.name; });
 
       if (!allCategories || allCategories.length === 0) {
         console.log('CategoryGrid: No categories returned from service');
@@ -390,11 +484,23 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
       // If user location is available, filter categories by nearby sellers
       if (userLocation) {
         setIsLocationUnavailable(false);
-        const nearbySellerIds = await getNearbySellerIds();
+        const nearbyLookup = await getNearbySellerIds();
+        const nearbySellerIds = nearbyLookup.ids;
 
-        if (nearbySellerIds.length === 0) {
-          // No nearby sellers, show all categories
-          console.log('CategoryGrid: No nearby sellers found, showing all categories');
+        if (nearbyLookup.ok && nearbySellerIds.length === 0) {
+          // Location is known and nothing is within the radius: there are no
+          // locally available categories. Showing all categories here is what
+          // let users browse into sellers 100+ km away.
+          console.log('CategoryGrid: No sellers within distance filter, showing no categories');
+          setCategories([]);
+          setLoading(false);
+          return;
+        }
+
+        if (!nearbyLookup.ok) {
+          // Lookup failed (not "nothing nearby") - keep the previous lenient
+          // behaviour rather than showing an empty screen on a transient error.
+          console.warn('CategoryGrid: Nearby lookup unavailable, showing all categories');
           const translatedCategories = await translateArrayFields(
             allCategories,
             ['name'],
@@ -466,11 +572,8 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       console.error('CategoryGrid: Error fetching categories:', errorMessage, error);
+      // The full-screen error state below (with Retry) explains this; no extra Alert.
       setError(translations.errorLoadingCategories);
-      Alert.alert(
-        translations.error,
-        translations.errorLoadingCategories + '. ' + translations.checkConnectionAndRetry
-      );
       setCategories([]);
     } finally {
       setLoading(false);
@@ -502,6 +605,7 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
       const allSubcategories: SubCategory[] = [];
       for (const category of categoriesData) {
         const subs = await dynamicCategoryService.getSubcategories(category.id);
+        subs.forEach(sub => { englishNamesRef.current[sub.id] = sub.name; });
         allSubcategories.push(...subs);
       }
 
@@ -547,72 +651,23 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
     }
   };
 
-  const fetchProducts = async () => {
-    try {
-      let query = supabase
-        .from('products')
-        .select('id, name, category, subcategory, category_id, subcategory_id, brand, image_url, seller_id')
-        .limit(100); // Limit to avoid too many results
-
-      // If user location is available, filter by distance
-      if (userLocation) {
-        // Get nearby wholesalers and manufacturers within distance range
-        const [wholesalersResult, manufacturersResult] = await Promise.all([
-          supabase.rpc('find_nearby_wholesalers', {
-            user_lat: userLocation.latitude,
-            user_lng: userLocation.longitude,
-            radius_km: distanceFilter
-          }),
-          supabase.rpc('find_nearby_manufacturers', {
-            user_lat: userLocation.latitude,
-            user_lng: userLocation.longitude,
-            radius_km: distanceFilter
-          })
-        ]);
-
-        const nearbySellerIds: string[] = [];
-
-        // Add wholesaler IDs
-        if (!wholesalersResult.error && wholesalersResult.data) {
-          nearbySellerIds.push(...wholesalersResult.data.map((seller: any) => seller.user_id));
-        }
-
-        // Add manufacturer IDs
-        if (!manufacturersResult.error && manufacturersResult.data) {
-          nearbySellerIds.push(...manufacturersResult.data.map((seller: any) => seller.user_id));
-        }
-
-        if (nearbySellerIds.length > 0) {
-          query = query.in('seller_id', nearbySellerIds);
-        } else {
-          // If no nearby sellers found, continue without distance filter
-          // This allows users to see products even if no sellers are within the selected radius
-          console.log('CategoryGrid: No nearby sellers found within distance filter. Showing all products.');
-          // Continue with the query without distance filtering
-        }
-      }
-
-      const { data: productsData, error } = await query;
-
-      if (error) {
-        throw new Error(`Failed to fetch products: ${error.message}`);
-      }
-
-      if (productsData) {
-        // Use optimized batch translation for products
-        const translatedProducts = await translateArrayFields(
-          productsData,
-          ['name', 'category', 'subcategory', 'brand'],
-          currentLanguage
-        );
-        setProducts(translatedProducts);
-      }
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      console.error('CategoryGrid: Error fetching products:', errorMessage, error);
-      // Don't show alert for products - they're used for search only
-      setProducts([]);
-    }
+  /**
+   * Resolve which sellers fall inside the retailer's distance radius, and cache
+   * it for the search effect.
+   *
+   * This replaces the old fetchProducts(). That function pulled 100 products -
+   * including image_url, which on some rows holds a base64 data URI up to
+   * 216 KB - and then ran batch translation across 4 fields x 100 rows on every
+   * home screen load. All of it existed solely to back the in-memory search
+   * filter ("they're used for search only", per the original comment). Search
+   * now queries the database through search_products_ranked, so the prefetch and
+   * its translation pass are gone; only the distance scope is still needed.
+   *
+   * Delegates to getNearbySellerIds() so there is one implementation of the
+   * "ok vs nothing-in-range" distinction rather than two that can drift.
+   */
+  const resolveNearbySellerScope = async () => {
+    setNearbySellerScope(await getNearbySellerIds());
   };
 
   const fetchBrands = async () => {
@@ -665,13 +720,9 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
 
         console.log('CategoryGrid: Extracted brands:', uniqueBrands.length);
 
-        // Use optimized batch translation for brands
-        const translatedBrands = await translateArrayFields(
-          uniqueBrands,
-          ['name'],
-          currentLanguage
-        );
-        setBrands(translatedBrands);
+        // Brand names are proper nouns: never machine-translated. (Translating
+        // ~200 brands on every Home load also used up the per-user translation quota.)
+        setBrands(uniqueBrands);
       }
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
@@ -736,7 +787,7 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
   };
 
   const handleProductPress = (productId: string) => {
-    router.push(`/(main)/products/${productId}`);
+    router.push(`/(main)/screens/product/${productId}`);
   };
 
   const handleBrandPress = (brandName: string) => {
@@ -745,133 +796,111 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
       brand: brandName,
       type: 'brand' // Add type to distinguish brand filtering
     });
-    router.push(`/screens/category/${brandName}?${brandParams.toString()}`);
+    router.push(`/(main)/screens/category/${encodeURIComponent(brandName)}?${brandParams.toString()}`);
   };
 
   /**
-   * Get image source for a category or subcategory
-   * 
-   * IMAGE FALLBACK LOGIC:
-   * 1. First, try to use image_url from database (remote image)
-   * 2. If no image_url, fallback to local images based on slug
-   * 3. For subcategories, try subcategory-specific image, then default
-   * 
-   * This approach ensures:
-   * - Dynamic images from database are used when available
-   * - Graceful fallback to local assets prevents broken images
-   * - Consistent image display across the app
+   * Image for a category or subcategory tile: categoryImageSource (DB image_url
+   * first, else the closest bundled or bucket photo, else "more"), matched on the
+   * English name because the names in state are translated.
    */
-  const getImageSource = (item: Category | SubCategory, isCategory: boolean) => {
-    // Check if item has image_url from database (preferred)
-    if (item.image_url) {
-      return { uri: item.image_url };
-    }
-
-    // Fallback to local images based on slug
-    if (isCategory) {
-      return getCategoryImage(item.slug);
-    } else {
-      return getSubcategoryImage(item.slug) || getCategoryImage('default');
-    }
-  };
+  const getImageSource = (item: Category | SubCategory) =>
+    categoryImageSource(item, englishNamesRef.current[item.id]);
 
   /**
-   * Render a category or subcategory item in the grid
-   * 
-   * This function handles both categories and subcategories uniformly:
-   * - Categories: fetched and translated in fetchCategoriesFromDatabase
-   * - Subcategories: fetched and translated in fetchSubCategories
-   * 
-   * Both use translateArrayFields to translate the 'name' field before storing in state,
-   * so we can use item.name directly without additional translation.
-   * 
-   * Requirements: 1.3, 1.4, 2.3, 2.4
+   * A category or subcategory tile: the same cream well as Home's grid.
+   * Names are translated before they are stored in state, so item.name is shown
+   * as is. Requirements: 1.3, 1.4, 2.3, 2.4
    */
-  const renderItem = ({ item }: { item: Category | SubCategory }) => {
+  const renderItem = (item: Category | SubCategory) => {
     // Determine if this is a main category by checking for category_id field
     const isMainCategory = !('category_id' in item);
-    const imageSource = getImageSource(item, isMainCategory);
-
     return (
       <Pressable
-        style={styles.item}
+        key={item.id}
+        style={gridTileStyle}
+        android_ripple={{ color: SF.cream2 }}
         onPress={() =>
           isMainCategory
             ? handleCategoryPress(item as Category)
             : handleSubCategoryPress(item as SubCategory)
         }
+        accessibilityRole="button"
+        accessibilityLabel={item.name}
       >
-        <View style={styles.premiumCard}>
-          <View style={styles.imageContainer}>
-            <Image
-              source={imageSource}
-              style={styles.premiumImage}
-              resizeMode="cover"
-              defaultSource={require('../../assets/images/products/dummy_product_image.jpg')}
-            />
-          </View>
-          <View style={styles.cardContent}>
-            <Text style={styles.premiumName} numberOfLines={2}>
-              {item.name || 'Category'}
-            </Text>
-          </View>
+        <View style={styles.well}>
+          <Image source={getImageSource(item)} style={styles.wellImage} resizeMode="contain" accessible={false} />
         </View>
+        <Text style={styles.gridName} numberOfLines={nameLines}>
+          {item.name}
+        </Text>
       </Pressable>
     );
   };
 
-  const renderProduct = ({ item }: { item: Product }) => {
+  const renderGrid = (items: (Category | SubCategory)[]) => (
+    <View style={styles.grid}>{items.map(renderItem)}</View>
+  );
+
+  // Product search results: pack tiles wired to the cart like Home.
+  const renderProduct = (item: Product) => {
+    const min = Math.max(1, Number(item.min_quantity) || 1);
+    const stock = item.stock_available ?? item.stock_quantity ?? null;
+    const unavailable = stock !== null && stock !== undefined && Number(stock) < min;
+    const price = Number(item.price || 0);
     return (
-      <Pressable
-        style={styles.item}
+      <PackTile
+        key={item.id}
+        width={tileWidth}
+        style={styles.tile}
+        name={item.name}
+        price={price}
+        mrp={typeof item.mrp === 'number' ? item.mrp : null}
+        unit={item.unit}
+        minQuantity={min}
+        imageUrl={item.image_url}
+        pictogram={pictogramFor(`${item.category || ''} ${item.subcategory || ''} ${item.name || ''}`)}
+        quantity={cart.quantityOf(item.id)}
+        unavailable={unavailable}
         onPress={() => handleProductPress(item.id)}
-      >
-        <View style={styles.premiumCard}>
-          <View style={styles.imageContainer}>
-            <Image
-              source={item.image_url ? { uri: item.image_url } : require('../../assets/images/products/dummy_product_image.jpg')}
-              style={styles.premiumImage}
-              resizeMode="cover"
-              defaultSource={require('../../assets/images/products/dummy_product_image.jpg')}
-            />
-          </View>
-          <View style={styles.cardContent}>
-            <Text style={styles.premiumName} numberOfLines={1}>{item.name || 'Product'}</Text>
-            <Text style={styles.categoryText} numberOfLines={1}>
-              {translateCategoryOrSubcategory(item.category, true) || 'Category'}
-            </Text>
-            {item.brand && (
-              <View style={styles.brandBadge}>
-                <Text style={styles.brandBadgeText} numberOfLines={1}>{item.brand}</Text>
-              </View>
-            )}
-          </View>
-        </View>
-      </Pressable>
+        onAdd={() =>
+          cart.add({
+            id: item.id,
+            name: item.name,
+            price,
+            image_url: item.image_url,
+            unit: item.unit,
+            seller_id: item.seller_id,
+            category: item.category,
+            subcategory: item.subcategory,
+            min_quantity: min,
+          })
+        }
+        onIncrement={() => cart.step(item.id, 1)}
+        onDecrement={() => cart.step(item.id, -1)}
+      />
     );
   };
 
-  const renderBrand = ({ item }: { item: Brand }) => {
+  const renderBrand = (item: Brand) => {
     return (
       <Pressable
-        style={styles.item}
+        key={item.id}
+        style={gridTileStyle}
+        android_ripple={{ color: SF.cream2 }}
         onPress={() => handleBrandPress(item.name)}
+        accessibilityRole="button"
+        accessibilityLabel={item.name}
       >
-        <View style={styles.premiumCard}>
-          <View style={[styles.imageContainer, { backgroundColor: '#FFF' }]}>
-            <View style={styles.brandIcon}>
-              <Text style={styles.brandInitial}>{item.name ? item.name.charAt(0).toUpperCase() : 'B'}</Text>
-            </View>
-          </View>
-          <View style={styles.cardContent}>
-            <Text style={styles.premiumName} numberOfLines={1}>{item.name || 'Brand'}</Text>
-            {item.category && (
-              <Text style={styles.categoryText} numberOfLines={1}>
-                {translateCategoryOrSubcategory(item.category, true)}
-              </Text>
-            )}
-          </View>
+        <View style={styles.well}>
+          <DisplayText style={styles.brandInitial}>{item.name ? item.name.charAt(0).toUpperCase() : 'B'}</DisplayText>
         </View>
+        <Text style={styles.gridName} numberOfLines={nameLines}>{item.name}</Text>
+        {item.category && (
+          <Text style={styles.categoryText} numberOfLines={1}>
+            {translateCategoryOrSubcategory(item.category, true)}
+          </Text>
+        )}
       </Pressable>
     );
   };
@@ -881,15 +910,15 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
     setError(null);
     fetchCategoriesFromDatabase();
     fetchSubCategories();
-    fetchProducts();
+    resolveNearbySellerScope();
     fetchBrands();
   };
 
   if (loading) {
     return (
       <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color="#FF7D00" />
-        <Text>{translations.loadingCategories}</Text>
+        <ActivityIndicator size="large" color={SF.awning} />
+        <Text style={styles.loadingText}>{translations.loadingCategories}</Text>
       </View>
     );
   }
@@ -898,10 +927,11 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
   if (error && categories.length === 0) {
     return (
       <View style={styles.emptyStateContainer}>
-        <Text style={styles.emptyStateTitle}>{translations.errorLoadingCategories}</Text>
+        <MaterialCommunityIcons name="wifi-off" size={36} color={SF.ink2} />
+        <DisplayText style={styles.emptyStateTitle}>{translations.errorLoadingCategories}</DisplayText>
         <Text style={styles.emptyStateSubtext}>{translations.checkConnectionAndRetry}</Text>
-        <Pressable style={styles.retryButton} onPress={handleRetry}>
-          <Text style={styles.retryButtonText}>{translations.retry}</Text>
+        <Pressable style={styles.retryButton} android_ripple={{ color: 'rgba(255,255,255,0.25)' }} onPress={handleRetry} accessibilityRole="button">
+          <DisplayText style={styles.retryButtonText}>{translations.retry}</DisplayText>
         </Pressable>
       </View>
     );
@@ -911,51 +941,72 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
   if (!loading && categories.length === 0) {
     return (
       <View style={styles.emptyStateContainer}>
-        <Text style={styles.emptyStateTitle}>{translations.noCategoriesAvailable}</Text>
+        <View style={styles.emptyWell}>
+          <Image source={ALL_CATEGORIES_IMAGE} style={styles.wellImage} resizeMode="contain" accessible={false} />
+        </View>
+        <DisplayText style={styles.emptyStateTitle}>{translations.noCategoriesAvailable}</DisplayText>
         <Text style={styles.emptyStateSubtext}>{translations.checkConnectionAndRetry}</Text>
-        <Pressable style={styles.retryButton} onPress={handleRetry}>
-          <Text style={styles.retryButtonText}>{translations.retry}</Text>
+        <Pressable style={styles.retryButton} android_ripple={{ color: 'rgba(255,255,255,0.25)' }} onPress={handleRetry} accessibilityRole="button">
+          <DisplayText style={styles.retryButtonText}>{translations.retry}</DisplayText>
         </Pressable>
       </View>
     );
   }
-
-
 
   return (
     <View style={styles.container}>
       {/* Header with Categories title and Search toggle */}
       {!props.hideHeader && (
         <View style={styles.headerContainer}>
-          <Text style={styles.headerTitle}>{translations.categories}</Text>
-          <FAB
-            icon={isSearchVisible ? "close" : "magnify"}
-            style={styles.headerFab}
+          <DisplayText style={styles.headerTitle}>{translations.categories}</DisplayText>
+          <Pressable
+            style={styles.headerSearchButton}
+            android_ripple={{ color: SF.cream2 }}
             onPress={toggleSearch}
-            size="small"
-          />
+            accessibilityRole="button"
+            accessibilityLabel={translations.searchPlaceholder}
+          >
+            <MaterialCommunityIcons name={isSearchVisible ? 'close' : 'magnify'} size={24} color={SF.cocoa} />
+          </Pressable>
         </View>
       )}
 
       {/* Conditional Search Bar */}
       {isSearchVisible && (
         <View style={styles.searchContainer}>
-          <Searchbar
-            placeholder={translations.searchPlaceholder}
-            onChangeText={setSearchQuery}
-            value={searchQuery}
-            style={styles.searchBar}
-            inputStyle={styles.searchInput}
-            autoFocus={true}
-          />
+          <View style={styles.searchField}>
+            <MaterialCommunityIcons name="magnify" size={22} color={SF.ink2} style={styles.searchIcon} />
+            <ScaledTextInput
+              placeholder={translations.searchPlaceholder}
+              placeholderTextColor={SF.ink2}
+              onChangeText={setSearchQuery}
+              value={searchQuery}
+              style={styles.searchInput}
+              autoFocus={true}
+              returnKeyType="search"
+              accessibilityLabel={translations.searchPlaceholder}
+            />
+          </View>
         </View>
       )}
 
-      {/* Location unavailable indicator (Requirements 1.5) */}
+      {/* Location unavailable indicator (Requirements 1.5).
+          Categories are still listed, but the products behind each one are
+          distance gated downstream, so nothing far away is reachable from here. */}
       {isLocationUnavailable && (
-        <View style={styles.locationWarningContainer}>
-          <Text style={styles.locationWarningText}>{translations.locationUnavailable}</Text>
-        </View>
+        <Pressable
+          style={styles.locationWarningContainer}
+          android_ripple={{ color: SF.cream2 }}
+          onPress={fetchUserLocation}
+          accessibilityRole="button"
+          accessibilityLabel={`${translations.locationUnavailable} ${translations.retry}`}
+        >
+          <MaterialCommunityIcons name="map-marker-alert-outline" size={20} color={SF.awning} style={styles.locationWarningIcon} />
+          <Text style={styles.locationWarningText}>
+            {translations.locationUnavailable}{'  '}
+            <Text style={styles.locationWarningRetry}>{translations.retry}</Text>
+          </Text>
+        </Pressable>
       )}
 
       <ScrollView
@@ -964,75 +1015,47 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
         showsVerticalScrollIndicator={true}
         onScroll={props.onScroll}
         scrollEventThrottle={props.scrollEventThrottle}
+        keyboardShouldPersistTaps="handled"
       >
         {searchQuery.trim() ? (
-          // Search Results
+          // Search Results.
+          //
+          // Products come FIRST. Categories used to lead, which meant a search
+          // for "rice" showed the "Rice" subcategory tile above (or instead of)
+          // the actual rice products - reading as though the search had failed
+          // to find any items. Someone typing a product name wants products;
+          // categories are a navigational fallback, so they now sit below.
           <>
-            {/* Categories Results */}
-            {filteredCategories.length > 0 && (
-              <View style={styles.searchSection}>
-                <Text style={styles.sectionTitle}>{translations.categories}</Text>
-                <FlatList
-                  data={filteredCategories}
-                  renderItem={renderItem}
-                  keyExtractor={item => item.id}
-                  numColumns={2}
-                  contentContainerStyle={styles.searchGrid}
-                  showsVerticalScrollIndicator={false}
-                  scrollEnabled={false}
-                  nestedScrollEnabled={true}
-                />
-              </View>
-            )}
-
-            {/* Subcategories Results */}
-            {filteredSubCategories.length > 0 && (
-              <View style={styles.searchSection}>
-                <Text style={styles.sectionTitle}>{translations.allCategories}</Text>
-                <FlatList
-                  data={filteredSubCategories}
-                  renderItem={renderItem}
-                  keyExtractor={item => item.id}
-                  numColumns={2}
-                  contentContainerStyle={styles.searchGrid}
-                  showsVerticalScrollIndicator={false}
-                  scrollEnabled={false}
-                  nestedScrollEnabled={true}
-                />
-              </View>
-            )}
-
             {/* Products Results */}
             {filteredProducts.length > 0 && (
               <View style={styles.searchSection}>
-                <Text style={styles.sectionTitle}>{translations.products}</Text>
-                <FlatList
-                  data={filteredProducts}
-                  renderItem={renderProduct}
-                  keyExtractor={item => item.id}
-                  numColumns={2}
-                  contentContainerStyle={styles.searchGrid}
-                  showsVerticalScrollIndicator={false}
-                  scrollEnabled={false}
-                  nestedScrollEnabled={true}
-                />
+                <DisplayText style={styles.sectionTitle}>{translations.products}</DisplayText>
+                <View style={styles.tileList}>{filteredProducts.map(renderProduct)}</View>
               </View>
             )}
 
             {/* Brands Results */}
             {filteredBrands.length > 0 && (
               <View style={styles.searchSection}>
-                <Text style={styles.sectionTitle}>{translations.brands}</Text>
-                <FlatList
-                  data={filteredBrands}
-                  renderItem={renderBrand}
-                  keyExtractor={item => item.id}
-                  numColumns={2}
-                  contentContainerStyle={styles.searchGrid}
-                  showsVerticalScrollIndicator={false}
-                  scrollEnabled={false}
-                  nestedScrollEnabled={true}
-                />
+                <DisplayText style={styles.sectionTitle}>{translations.brands}</DisplayText>
+                <View style={styles.grid}>{filteredBrands.map(renderBrand)}</View>
+              </View>
+            )}
+
+            {/* Categories Results - below products, as a way to browse wider
+                when the exact item was not found. */}
+            {filteredCategories.length > 0 && (
+              <View style={styles.searchSection}>
+                <DisplayText style={styles.sectionTitle}>{translations.categories}</DisplayText>
+                {renderGrid(filteredCategories)}
+              </View>
+            )}
+
+            {/* Subcategories Results */}
+            {filteredSubCategories.length > 0 && (
+              <View style={styles.searchSection}>
+                <DisplayText style={styles.sectionTitle}>{translations.allCategories}</DisplayText>
+                {renderGrid(filteredSubCategories)}
               </View>
             )}
 
@@ -1051,35 +1074,13 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
           // Default View
           <>
             {/* Categories Section */}
-            <View style={styles.categoriesSection}>
-              <FlatList
-                key="categories-3-cols"
-                data={categories}
-                renderItem={renderItem}
-                keyExtractor={item => item.id}
-                numColumns={3}
-                contentContainerStyle={styles.categoriesGrid}
-                showsVerticalScrollIndicator={false}
-                scrollEnabled={false}
-                nestedScrollEnabled={true}
-              />
-            </View>
+            <View style={styles.categoriesSection}>{renderGrid(categories)}</View>
 
             {/* Available Items Section */}
             {subCategories.length > 0 && (
               <View style={styles.subCategoriesSection}>
-                <Text style={styles.sectionTitle}>{translations.availableItems}</Text>
-                <FlatList
-                  key="subcategories-3-cols"
-                  data={subCategories}
-                  renderItem={renderItem}
-                  keyExtractor={item => item.id}
-                  numColumns={3}
-                  contentContainerStyle={styles.subCategoriesGrid}
-                  showsVerticalScrollIndicator={false}
-                  scrollEnabled={false}
-                  nestedScrollEnabled={true}
-                />
+                <DisplayText style={styles.sectionTitle}>{translations.availableItems}</DisplayText>
+                {renderGrid(subCategories)}
               </View>
             )}
           </>
@@ -1092,243 +1093,241 @@ export const CategoryGrid = forwardRef<CategoryGridHandle, CategoryGridProps>((p
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: 'transparent',
-    paddingTop: 0,
+    backgroundColor: SF.paper,
   },
   headerContainer: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    backgroundColor: '#fff',
+    paddingLeft: SPACE.lg,
+    paddingRight: SPACE.sm,
+    minHeight: 56,
+    backgroundColor: SF.paper,
     borderBottomWidth: 1,
-    borderBottomColor: '#f0f0f0',
-    height: 50,
+    borderBottomColor: SF.line,
   },
   headerTitle: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    color: '#333',
+    fontSize: 21,
+    lineHeight: 26,
+    color: SF.cocoa,
   },
-  headerFab: {
-    backgroundColor: '#FF7D00',
-    margin: 0,
+  headerSearchButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
   },
   searchContainer: {
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    backgroundColor: '#fff',
-    borderBottomWidth: 1,
-    borderBottomColor: '#f0f0f0',
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.sm,
+    paddingBottom: SPACE.sm,
+    backgroundColor: SF.paper,
   },
-
-  searchBar: {
-    elevation: 0,
-    backgroundColor: '#f5f5f5',
-    borderRadius: 8,
-    height: 48,
+  searchField: {
+    minHeight: MIN_TOUCH,
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: RADIUS.md,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    backgroundColor: SF.paper,
+    paddingHorizontal: SPACE.md,
+  },
+  searchIcon: {
+    marginRight: SPACE.sm,
   },
   searchInput: {
-    fontSize: 14,
-    textAlign: 'left',
-    paddingHorizontal: 8,
-    color: '#333',
-    textAlignVertical: 'center',
-    includeFontPadding: false,
-    paddingVertical: 0,
-    lineHeight: 20,
-    minHeight: 48,
-  },
-  voiceSearchButton: {
     flex: 1,
-    marginRight: 5,
+    minHeight: 44,
+    fontSize: 16,
+    paddingVertical: 6,
+    paddingHorizontal: 0,
+    color: SF.cocoa,
   },
-
   scrollContainer: {
     flex: 1,
   },
   scrollContent: {
-    paddingTop: 8,
-    paddingBottom: 80, // Reduced padding - nav hides when scrolling so less space needed
+    paddingTop: SPACE.sm,
+    // Clears the floating nav and the cart bar.
+    paddingBottom: 190,
     flexGrow: 1,
   },
   categoriesSection: {
-    paddingHorizontal: 8,
-    paddingTop: 12,
-  },
-  categoriesGrid: {
-    paddingBottom: 16,
+    paddingTop: SPACE.sm,
   },
   subCategoriesSection: {
-    paddingHorizontal: 8,
-    paddingTop: 8,
-  },
-  subCategoriesGrid: {
-    paddingBottom: 16,
+    paddingTop: SPACE.xl,
   },
   sectionTitle: {
     fontSize: 20,
-    fontWeight: '700',
-    marginBottom: 16,
-    marginLeft: 12,
-    color: '#1a1a1a',
-    letterSpacing: -0.5,
+    lineHeight: 26,
+    color: SF.cocoa,
+    marginBottom: SPACE.sm,
+    paddingHorizontal: SPACE.lg,
   },
   searchSection: {
-    paddingHorizontal: 8,
-    paddingTop: 8,
+    paddingTop: SPACE.lg,
   },
-  searchGrid: {
-    paddingBottom: 16,
+  // 4 columns of cream wells, as on Home.
+  grid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    paddingHorizontal: SPACE.md,
+    rowGap: 6,
   },
-  item: {
-    flex: 1 / 3,
-    padding: 6,
+  gridTileWide: {
+    width: '33.333%',
   },
-  subItem: {
-    flex: 1 / 3,
-    padding: 6,
-  },
-
-  premiumCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 12,
-    elevation: 4,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 4,
-    height: 130,
-    margin: 2, // Space for shadow
-  },
-  imageContainer: {
-    height: 85,
-    width: '100%',
-    backgroundColor: '#F9FAFB', // Very light cool gray
-    justifyContent: 'center',
+  gridTile: {
+    width: '25%',
     alignItems: 'center',
-    borderTopLeftRadius: 12,
-    borderTopRightRadius: 12,
+    paddingHorizontal: 4,
+    paddingTop: 2,
+    paddingBottom: 6,
+    borderRadius: RADIUS.lg,
     overflow: 'hidden',
   },
-  premiumImage: {
-    width: '100%',
-    height: '100%',
-  },
-  cardContent: {
-    paddingHorizontal: 6,
-    paddingVertical: 8,
+  well: {
+    alignSelf: 'stretch',
+    height: 66,
+    borderRadius: RADIUS.xl,
+    backgroundColor: SF.cream,
     alignItems: 'center',
-    justifyContent: 'flex-start',
-    flex: 1,
+    justifyContent: 'center',
   },
-  premiumName: {
+  wellImage: {
+    width: '86%',
+    height: '86%',
+    borderRadius: RADIUS.md,
+  },
+  gridName: {
+    marginTop: 6,
+    fontSize: 13.5,
+    lineHeight: 17,
+    color: SF.cocoa,
     textAlign: 'center',
-    fontSize: 11,
     fontWeight: '600',
-    color: '#333',
-    lineHeight: 14,
   },
   categoryText: {
-    fontSize: 10,
-    color: '#888',
+    fontSize: 13,
+    lineHeight: 17,
+    color: SF.ink2,
     textAlign: 'center',
     marginTop: 2,
   },
-  brandBadge: {
-    marginTop: 4,
-    backgroundColor: '#FFF3E0',
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4,
-  },
-  brandBadgeText: {
-    fontSize: 9,
-    color: '#FF7D00',
-    fontWeight: '700',
-    textAlign: 'center',
-  },
-  brandIcon: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    backgroundColor: '#FFF3E0', // Lighter orange
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: 8,
-    borderWidth: 1,
-    borderColor: '#FFE0B2',
-  },
   brandInitial: {
-    fontSize: 24,
-    fontWeight: 'bold',
-    color: '#FF7D00', // Brand orange
+    fontSize: 28,
+    lineHeight: 34,
+    color: SF.awning,
+  },
+  tileList: {
+    paddingHorizontal: SPACE.lg,
+  },
+  tile: {
+    marginBottom: SPACE.md,
   },
   noResultsContainer: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
     paddingVertical: 40,
+    paddingHorizontal: SPACE.xl,
   },
   noResultsText: {
     fontSize: 16,
-    color: '#666',
+    lineHeight: 22,
+    fontWeight: '600',
+    color: SF.cocoa,
     textAlign: 'center',
-    marginBottom: 8,
+    marginBottom: SPACE.sm,
   },
   noResultsSubtext: {
-    fontSize: 14,
-    color: '#999',
+    fontSize: 15,
+    lineHeight: 21,
+    color: SF.ink2,
     textAlign: 'center',
   },
   loadingContainer: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    paddingBottom: 100, // Add bottom padding for loading state too
+    paddingBottom: 190,
+  },
+  loadingText: {
+    fontSize: 16,
+    color: SF.ink,
+    marginTop: SPACE.sm,
   },
   emptyStateContainer: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: 32,
-    paddingBottom: 100,
+    paddingBottom: 190,
+  },
+  emptyWell: {
+    width: 72,
+    height: 72,
+    borderRadius: RADIUS.xl,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   emptyStateTitle: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    color: '#333',
+    fontSize: 20,
+    lineHeight: 26,
+    color: SF.cocoa,
     textAlign: 'center',
-    marginBottom: 8,
+    marginTop: SPACE.md,
+    marginBottom: SPACE.sm,
   },
   emptyStateSubtext: {
-    fontSize: 14,
-    color: '#666',
+    fontSize: 15,
+    lineHeight: 21,
+    color: SF.ink2,
     textAlign: 'center',
-    marginBottom: 24,
+    marginBottom: SPACE.xl,
   },
   retryButton: {
-    backgroundColor: '#FF7D00',
+    backgroundColor: SF.awning,
     paddingHorizontal: 32,
-    paddingVertical: 12,
-    borderRadius: 8,
+    minHeight: 52,
+    minWidth: 160,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderRadius: RADIUS.lg,
+    overflow: 'hidden',
   },
   retryButtonText: {
-    color: '#fff',
-    fontSize: 16,
-    fontWeight: 'bold',
+    color: SF.paper,
+    fontSize: 17,
+    lineHeight: 22,
   },
   locationWarningContainer: {
-    backgroundColor: '#FFF3E0',
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: '#FFE0B2',
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: SF.cream,
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.sm,
+    minHeight: MIN_TOUCH,
+  },
+  locationWarningIcon: {
+    marginRight: SPACE.sm,
   },
   locationWarningText: {
-    fontSize: 12,
-    color: '#E65100',
-    textAlign: 'center',
+    flex: 1,
+    fontSize: 14,
+    lineHeight: 19,
+    color: SF.ink,
+  },
+  locationWarningRetry: {
+    fontSize: 14,
+    color: SF.awning,
+    fontWeight: '700',
+    textDecorationLine: 'underline',
   },
 });

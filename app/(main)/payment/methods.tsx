@@ -1,7 +1,8 @@
 import React, { useEffect } from 'react';
-import { View, StyleSheet, ScrollView, Linking, Image, Alert, Platform, TouchableOpacity } from 'react-native';
-import { Text, Card, Button, Portal, Modal, Divider } from 'react-native-paper';
-import { Ionicons } from '@expo/vector-icons';
+import { View, StyleSheet, ScrollView, Linking, Image, Alert, Platform, Pressable, Text } from 'react-native';
+import { Portal, Modal } from 'react-native-paper';
+import { translateNow } from '../../../utils/userFacingError';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { SystemStatusBar } from '../../../components/SystemStatusBar';
 import { usePaymentStore } from '../../../store/payment';
@@ -10,8 +11,53 @@ import { PaymentMethod } from '../../../types/payment';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useCartStore } from '../../../store/cart';
 import { useAuthStore } from '../../../store/auth';
-import { useLanguage } from '../../../contexts/LanguageContext';
-import { translationService } from '../../../services/translationService';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
+import { SF, RADIUS, SPACE, TYPE, MIN_TOUCH } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import { tapHaptic } from '../../../utils/haptics';
+
+const TEXTS = {
+  paymentMethods: 'Payment methods',
+  cashOnDelivery: 'Cash on delivery',
+  payWhenReceive: 'Pay when you receive your order',
+  payOnline: 'Pay online',
+  payOnlineSub: 'UPI, card or net banking. Safe payment by Razorpay.',
+  payWithUpiApps: 'Pay with UPI apps',
+  upiAppsSub: 'Pick your UPI app. You will see the order total before you pay.',
+  viaRazorpay: 'Via Razorpay',
+  savedCardsUpi: 'Saved cards and UPI',
+  noSavedMethods: 'No saved payment methods',
+  defaultPaymentMethod: 'Default payment method',
+  deletePaymentMethod: 'Delete payment method',
+  deleteConfirmation: 'Are you sure you want to delete this payment method?',
+  cancel: 'Cancel',
+  delete: 'Delete',
+  back: 'Go back',
+  add: 'Add payment method',
+  netBanking: 'Net Banking',
+  paymentError: 'Payment Error',
+  amountNotSpecified: 'Please go back to your cart and try again.',
+  configurationError: 'Configuration Error',
+  upiConfigNotAvailable: 'UPI payment configuration is not available. Please try again later.',
+  googlePayError: 'Google Pay Error',
+  unableToOpenGooglePay: 'Unable to open Google Pay. The app may not be installed correctly.',
+  installGooglePay: 'Install Google Pay',
+  googlePayNotInstalled: 'Google Pay Not Installed',
+  googlePayRequired: 'Google Pay is required to complete this payment. Would you like to install it?',
+  installFromAppStore: 'Install from App Store',
+  couldNotOpenGooglePay: 'Could not open Google Pay. Would you like to install the app or try another payment method?',
+  tryAnotherMethod: 'Try Another Method',
+  appNotFound: 'App Not Found',
+  appNotInstalled: 'is not installed or could not be opened. Please install it first.',
+  ok: 'OK',
+  installApp: 'Install App',
+  appNotInstalledDevice: 'is not installed on your device. Would you like to download it?',
+  install: 'Install',
+  couldNotOpenApp: 'Could not open [app.name]. Please make sure the app is installed correctly.',
+  error: 'Error',
+  failedToOpenPaymentApp: 'Failed to open payment app. Please try again.',
+  failedToSelect: 'Could not choose this payment method. Please try again.',
+};
 
 interface UpiApp {
   name: string;
@@ -25,135 +71,18 @@ export default function PaymentMethods() {
   const router = useRouter();
   const params = useLocalSearchParams<{ amount?: string }>();
   const amount = params.amount ? parseFloat(params.amount) : 0;
-  const { paymentMethods, loading, fetchPaymentMethods, removePaymentMethod, setDefaultMethod } = usePaymentStore();
+  const { paymentMethods, loading, fetchPaymentMethods, removePaymentMethod, setDefaultMethod, defaultMethod } = usePaymentStore();
   const { upiConfig, fetchUpiConfig, loading: configLoading } = usePaymentConfigStore();
   const [deleteModalVisible, setDeleteModalVisible] = React.useState(false);
   const [selectedMethod, setSelectedMethod] = React.useState<PaymentMethod | null>(null);
-  const [codEnabled, setCodEnabled] = React.useState(true); // COD is always available
+  // The radios show the buyer's actual choice, nothing else.
+  const codSelected = defaultMethod?.type === 'cod';
+  const razorpaySelected = defaultMethod?.type === 'razorpay';
   const user = useAuthStore(state => state.user);
 
-  // Translation setup
-  const { currentLanguage } = useLanguage();
-
-  const originalTexts = {
-    paymentMethods: 'Payment Methods',
-    cashOnDelivery: 'Cash on Delivery',
-    payWhenReceive: 'Pay when you receive your order',
-    payWithUpiApps: 'Pay with UPI Apps',
-    savedCardsUpi: 'Saved Cards & UPI',
-    defaultPaymentMethod: 'Default payment method',
-    deletePaymentMethod: 'Delete Payment Method',
-    deleteConfirmation: 'Are you sure you want to delete this payment method?',
-    cancel: 'Cancel',
-    delete: 'Delete',
-    paymentError: 'Payment Error',
-    amountNotSpecified: 'Amount is not specified for the transaction',
-    configurationError: 'Configuration Error',
-    upiConfigNotAvailable: 'UPI payment configuration is not available. Please try again later.',
-    googlePayError: 'Google Pay Error',
-    unableToOpenGooglePay: 'Unable to open Google Pay. The app may not be installed correctly.',
-    installGooglePay: 'Install Google Pay',
-    googlePayNotInstalled: 'Google Pay Not Installed',
-    googlePayRequired: 'Google Pay is required to complete this payment. Would you like to install it?',
-    installFromAppStore: 'Install from App Store',
-    couldNotOpenGooglePay: 'Could not open Google Pay. Would you like to install the app or try another payment method?',
-    tryAnotherMethod: 'Try Another Method',
-    appNotFound: 'App Not Found',
-    appNotInstalled: 'is not installed or could not be opened. Please install it first.',
-    ok: 'OK',
-    installApp: 'Install App',
-    appNotInstalledDevice: 'is not installed on your device. Would you like to download it?',
-    install: 'Install',
-    couldNotOpenApp: 'Could not open [app.name]. Please make sure the app is installed correctly.',
-    error: 'Error',
-    failedToOpenPaymentApp: 'Failed to open payment app. Please try again.'
-  };
-
-  const [translations, setTranslations] = React.useState(originalTexts);
-
-  const t = (key: keyof typeof originalTexts) => {
-    return translations[key] || originalTexts[key];
-  };
-
-  useEffect(() => {
-    const loadTranslations = async () => {
-      if (currentLanguage !== 'en') {
-        try {
-          const translatedTexts = await Promise.all([
-            translationService.translateText(originalTexts.paymentMethods, currentLanguage),
-            translationService.translateText(originalTexts.cashOnDelivery, currentLanguage),
-            translationService.translateText(originalTexts.payWhenReceive, currentLanguage),
-            translationService.translateText(originalTexts.payWithUpiApps, currentLanguage),
-            translationService.translateText(originalTexts.savedCardsUpi, currentLanguage),
-            translationService.translateText(originalTexts.defaultPaymentMethod, currentLanguage),
-            translationService.translateText(originalTexts.deletePaymentMethod, currentLanguage),
-            translationService.translateText(originalTexts.deleteConfirmation, currentLanguage),
-            translationService.translateText(originalTexts.cancel, currentLanguage),
-            translationService.translateText(originalTexts.delete, currentLanguage),
-            translationService.translateText(originalTexts.paymentError, currentLanguage),
-            translationService.translateText(originalTexts.amountNotSpecified, currentLanguage),
-            translationService.translateText(originalTexts.configurationError, currentLanguage),
-            translationService.translateText(originalTexts.upiConfigNotAvailable, currentLanguage),
-            translationService.translateText(originalTexts.googlePayError, currentLanguage),
-            translationService.translateText(originalTexts.unableToOpenGooglePay, currentLanguage),
-            translationService.translateText(originalTexts.installGooglePay, currentLanguage),
-            translationService.translateText(originalTexts.googlePayNotInstalled, currentLanguage),
-            translationService.translateText(originalTexts.googlePayRequired, currentLanguage),
-            translationService.translateText(originalTexts.installFromAppStore, currentLanguage),
-            translationService.translateText(originalTexts.couldNotOpenGooglePay, currentLanguage),
-            translationService.translateText(originalTexts.tryAnotherMethod, currentLanguage),
-            translationService.translateText(originalTexts.appNotFound, currentLanguage),
-            translationService.translateText(originalTexts.appNotInstalled, currentLanguage),
-            translationService.translateText(originalTexts.ok, currentLanguage),
-            translationService.translateText(originalTexts.installApp, currentLanguage),
-            translationService.translateText(originalTexts.appNotInstalledDevice, currentLanguage),
-            translationService.translateText(originalTexts.install, currentLanguage),
-            translationService.translateText(originalTexts.couldNotOpenApp, currentLanguage),
-            translationService.translateText(originalTexts.error, currentLanguage),
-            translationService.translateText(originalTexts.failedToOpenPaymentApp, currentLanguage)
-          ]);
-
-          setTranslations({
-            paymentMethods: translatedTexts[0].translatedText || originalTexts.paymentMethods,
-            cashOnDelivery: translatedTexts[1].translatedText || originalTexts.cashOnDelivery,
-            payWhenReceive: translatedTexts[2].translatedText || originalTexts.payWhenReceive,
-            payWithUpiApps: translatedTexts[3].translatedText || originalTexts.payWithUpiApps,
-            savedCardsUpi: translatedTexts[4].translatedText || originalTexts.savedCardsUpi,
-            defaultPaymentMethod: translatedTexts[5].translatedText || originalTexts.defaultPaymentMethod,
-            deletePaymentMethod: translatedTexts[6].translatedText || originalTexts.deletePaymentMethod,
-            deleteConfirmation: translatedTexts[7].translatedText || originalTexts.deleteConfirmation,
-            cancel: translatedTexts[8].translatedText || originalTexts.cancel,
-            delete: translatedTexts[9].translatedText || originalTexts.delete,
-            paymentError: translatedTexts[10].translatedText || originalTexts.paymentError,
-            amountNotSpecified: translatedTexts[11].translatedText || originalTexts.amountNotSpecified,
-            configurationError: translatedTexts[12].translatedText || originalTexts.configurationError,
-            upiConfigNotAvailable: translatedTexts[13].translatedText || originalTexts.upiConfigNotAvailable,
-            googlePayError: translatedTexts[14].translatedText || originalTexts.googlePayError,
-            unableToOpenGooglePay: translatedTexts[15].translatedText || originalTexts.unableToOpenGooglePay,
-            installGooglePay: translatedTexts[16].translatedText || originalTexts.installGooglePay,
-            googlePayNotInstalled: translatedTexts[17].translatedText || originalTexts.googlePayNotInstalled,
-            googlePayRequired: translatedTexts[18].translatedText || originalTexts.googlePayRequired,
-            installFromAppStore: translatedTexts[19].translatedText || originalTexts.installFromAppStore,
-            couldNotOpenGooglePay: translatedTexts[20].translatedText || originalTexts.couldNotOpenGooglePay,
-            tryAnotherMethod: translatedTexts[21].translatedText || originalTexts.tryAnotherMethod,
-            appNotFound: translatedTexts[22].translatedText || originalTexts.appNotFound,
-            appNotInstalled: translatedTexts[23].translatedText || originalTexts.appNotInstalled,
-            ok: translatedTexts[24].translatedText || originalTexts.ok,
-            installApp: translatedTexts[25].translatedText || originalTexts.installApp,
-            appNotInstalledDevice: translatedTexts[26].translatedText || originalTexts.appNotInstalledDevice,
-            install: translatedTexts[27].translatedText || originalTexts.install,
-            couldNotOpenApp: translatedTexts[28].translatedText || originalTexts.couldNotOpenApp,
-            error: translatedTexts[29].translatedText || originalTexts.error,
-            failedToOpenPaymentApp: translatedTexts[30].translatedText || originalTexts.failedToOpenPaymentApp
-          });
-        } catch (error) {
-          console.error('Translation error:', error);
-        }
-      }
-    };
-
-    loadTranslations();
-  }, [currentLanguage]);
+  // Translation setup (bundled translations in constants/translations/purchase.ts)
+  const { t: tx } = useInstantTranslation(TEXTS);
+  const t = (key: keyof typeof TEXTS) => tx[key] || TEXTS[key];
 
   // List of UPI apps to support
   const upiApps: UpiApp[] = [
@@ -215,6 +144,7 @@ export default function PaymentMethods() {
       router.back();
     } catch (error) {
       console.error('Error selecting payment method:', error);
+      Alert.alert(t('error'), t('failedToSelect'));
     }
   };
 
@@ -237,7 +167,7 @@ export default function PaymentMethods() {
       router.back();
     } catch (error) {
       console.error('Error selecting Razorpay:', error);
-      Alert.alert('Error', 'Failed to select Razorpay payment method');
+      Alert.alert(t('error'), t('failedToSelect'));
     }
   };
 
@@ -280,20 +210,21 @@ export default function PaymentMethods() {
       const total = amount;
       const deliveryFee = Math.max(0, total - subtotal);
 
-      // Navigate directly to checkout with autoPay flag to open Razorpay immediately with UPI pre-selected
-      router.push({
+      // Land on the checkout summary ("Pay ₹X with <app>"). Nothing is created
+      // until the buyer taps Pay there: no auto-pay from a list tap.
+      router.replace({
         pathname: '/(main)/checkout',
         params: {
           subtotal: subtotal.toString(),
           deliveryFee: deliveryFee.toString(),
           total: total.toString(),
-          autoPay: 'true', // Flag to auto-open Razorpay
           preferredMethod: 'upi', // Pre-select UPI method
+          upiAppName: app.name,
         }
-      });
+      } as any);
     } catch (error) {
       console.error('Error selecting UPI app through Razorpay:', error);
-      Alert.alert('Error', 'Failed to select payment method');
+      Alert.alert(t('error'), t('failedToSelect'));
     }
   };
 
@@ -561,11 +492,11 @@ export default function PaymentMethods() {
       case 'card':
         return `**** **** **** ${method.details.card_last4}`;
       case 'netbanking':
-        return `${method.details.bank_name} Net Banking`;
+        return `${method.details.bank_name} ${t('netBanking')}`;
       case 'cod':
         return t('cashOnDelivery');
       case 'razorpay':
-        return 'Razorpay - Secure Payment Gateway';
+        return t('payOnline');
       default:
         return method.title;
     }
@@ -573,140 +504,125 @@ export default function PaymentMethods() {
 
   return (
     <SafeAreaView style={styles.safeContainer}>
-      <SystemStatusBar style="dark" backgroundColor="#F8F9FA" />
+      <SystemStatusBar style="dark" backgroundColor={SF.paper} />
 
       <View style={styles.container}>
         <View style={styles.header}>
-          <TouchableOpacity onPress={() => router.back()} style={styles.headerButton}>
-            <Ionicons name="arrow-back" size={24} color="#1A1A1A" />
-          </TouchableOpacity>
-          <Text style={styles.headerTitle}>{t('paymentMethods')}</Text>
-          <TouchableOpacity onPress={() => router.push('/(main)/payment/add')} style={styles.headerButton}>
-            <Ionicons name="add" size={24} color="#FF7D00" />
-          </TouchableOpacity>
+          <Pressable
+            onPress={() => router.back()}
+            style={styles.headerButton}
+            android_ripple={{ color: SF.cream2, borderless: true }}
+            accessibilityRole="button"
+            accessibilityLabel={t('back')}
+          >
+            <MaterialCommunityIcons name="arrow-left" size={26} color={SF.cocoa} />
+          </Pressable>
+          <DisplayText style={styles.headerTitle} numberOfLines={1}>
+            {t('paymentMethods')}
+          </DisplayText>
+          <Pressable
+            onPress={() => router.push('/(main)/payment/add')}
+            style={styles.headerButton}
+            android_ripple={{ color: SF.cream2, borderless: true }}
+            accessibilityRole="button"
+            accessibilityLabel={t('add')}
+          >
+            <MaterialCommunityIcons name="plus" size={28} color={SF.awning} />
+          </Pressable>
         </View>
 
         <ScrollView style={styles.content} contentContainerStyle={styles.scrollContent}>
-          {/* Cash on Delivery Option */}
-          <View style={styles.sectionContainer}>
-            <Text style={styles.sectionTitle}>{t('cashOnDelivery')}</Text>
-            <TouchableOpacity
-              style={[styles.methodCard, codEnabled && styles.selectedCard]}
+          {/* Cash on Delivery and online payment (Razorpay) */}
+          <View style={styles.section}>
+            <MethodRow
+              icon="cash"
+              title={t('cashOnDelivery')}
+              description={t('payWhenReceive')}
+              selected={codSelected}
               onPress={() => handleMethodSelect('cod')}
-              activeOpacity={0.7}
-            >
-              <View style={styles.iconContainer}>
-                <Ionicons name="cash-outline" size={24} color="#FF7D00" />
-              </View>
-              <View style={styles.methodInfo}>
-                <Text style={styles.methodTitle}>{t('cashOnDelivery')}</Text>
-                <Text style={styles.methodDescription}>{t('payWhenReceive')}</Text>
-              </View>
-              <View style={styles.radioButton}>
-                {codEnabled && <View style={styles.radioButtonSelected} />}
-              </View>
-            </TouchableOpacity>
-          </View>
-
-          {/* Razorpay Payment Gateway */}
-          <View style={styles.sectionContainer}>
-            <Text style={styles.sectionTitle}>Secure Payment Gateway</Text>
-            <TouchableOpacity
-              style={styles.methodCard}
+            />
+            <View style={styles.rowDivider} />
+            <MethodRow
+              icon="shield-check-outline"
+              title={t('payOnline')}
+              description={t('payOnlineSub')}
+              selected={razorpaySelected}
               onPress={() => handleRazorpaySelect()}
-              activeOpacity={0.7}
-            >
-              <View style={styles.iconContainer}>
-                <Ionicons name="shield-checkmark-outline" size={24} color="#3395FF" />
-              </View>
-              <View style={styles.methodInfo}>
-                <Text style={styles.methodTitle}>Razorpay</Text>
-                <Text style={styles.methodDescription}>Pay securely with UPI, Cards, Net Banking & more</Text>
-              </View>
-              <Ionicons name="chevron-forward" size={20} color="#999" />
-            </TouchableOpacity>
+            />
           </View>
 
-          {/* UPI Apps Section - Routes through Razorpay */}
+          {/* UPI apps: route through Razorpay */}
           {amount > 0 && (
-            <View style={styles.sectionContainer}>
-              <Text style={styles.sectionTitle}>{t('payWithUpiApps')}</Text>
-              <Text style={styles.sectionSubtitle}>
-                Select your preferred UPI app. Payment will be processed securely through Razorpay.
-              </Text>
-              <View style={styles.upiGrid}>
-                {upiApps.map((app) => (
-                  <TouchableOpacity
-                    key={app.id}
-                    style={styles.upiCard}
-                    onPress={() => handleUpiAppSelect(app)}
-                    activeOpacity={0.7}
-                  >
-                    <View style={styles.upiIconWrapper}>
-                      <Image
-                        source={{ uri: app.icon }}
-                        style={styles.upiAppIcon}
-                        resizeMode="contain"
-                      />
-                    </View>
-                    <Text style={styles.upiAppName}>{app.name}</Text>
-                    <Text style={styles.upiAppSubtext}>Via Razorpay</Text>
-                  </TouchableOpacity>
+            <>
+              <View style={styles.band} />
+              <View style={styles.section}>
+                <DisplayText style={styles.sectionTitle}>{t('payWithUpiApps')}</DisplayText>
+                <Text style={styles.sectionSubtitle}>{t('upiAppsSub')}</Text>
+                {upiApps.map((app, index) => (
+                  <View key={app.id}>
+                    {index > 0 && <View style={styles.rowDivider} />}
+                    <Pressable
+                      style={styles.row}
+                      onPress={() => handleUpiAppSelect(app)}
+                      android_ripple={{ color: SF.cream2 }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${app.name}, ${t('viaRazorpay')}`}
+                    >
+                      <View style={styles.upiIconWrapper}>
+                        <Image source={{ uri: app.icon }} style={styles.upiAppIcon} resizeMode="contain" />
+                      </View>
+                      <View style={styles.rowText}>
+                        <Text style={styles.rowTitle}>{app.name}</Text>
+                        <Text style={styles.rowDescription}>{t('viaRazorpay')}</Text>
+                      </View>
+                      <MaterialCommunityIcons name="chevron-right" size={26} color={SF.ink2} />
+                    </Pressable>
+                  </View>
                 ))}
               </View>
-            </View>
+            </>
           )}
 
-          <View style={styles.sectionContainer}>
-            <Text style={styles.sectionTitle}>{t('savedCardsUpi')}</Text>
+          <View style={styles.band} />
+          <View style={styles.section}>
+            <DisplayText style={styles.sectionTitle}>{t('savedCardsUpi')}</DisplayText>
             {paymentMethods.length > 0 ? (
-              paymentMethods.map((method) => (
-                <TouchableOpacity
-                  key={method.id}
-                  style={[styles.methodCard, method.is_default && styles.selectedCard]}
-                  onPress={() => handleMethodSelect(method)}
-                  activeOpacity={0.7}
-                >
-                  <View style={styles.iconContainer}>
-                    <Ionicons
-                      name={
-                        method.type === 'upi' ? 'qr-code-outline' :
-                          method.type === 'card' ? 'card-outline' : 'business-outline'
+              paymentMethods.map((method, index) => {
+                const isSelected = defaultMethod?.id === method.id;
+                return (
+                  <View key={method.id}>
+                    {index > 0 && <View style={styles.rowDivider} />}
+                    <MethodRow
+                      icon={method.type === 'upi' ? 'qrcode' : method.type === 'card' ? 'credit-card-outline' : 'bank-outline'}
+                      title={renderPaymentMethodTitle(method)}
+                      description={isSelected ? t('defaultPaymentMethod') : undefined}
+                      selected={isSelected}
+                      onPress={() => handleMethodSelect(method)}
+                      trailing={
+                        <Pressable
+                          style={styles.deleteButton}
+                          android_ripple={{ color: SF.cream2, borderless: true }}
+                          accessibilityRole="button"
+                          accessibilityLabel={t('deletePaymentMethod')}
+                          onPress={e => {
+                            e.stopPropagation();
+                            setSelectedMethod(method);
+                            setDeleteModalVisible(true);
+                          }}
+                        >
+                          <MaterialCommunityIcons name="trash-can-outline" size={22} color={SF.danger} />
+                        </Pressable>
                       }
-                      size={24}
-                      color={method.is_default ? '#FF7D00' : '#666'}
                     />
                   </View>
-                  <View style={styles.methodInfo}>
-                    <Text style={[styles.methodTitle, method.is_default && styles.selectedText]}>
-                      {renderPaymentMethodTitle(method)}
-                    </Text>
-                    {method.is_default && (
-                      <Text style={styles.defaultBadge}>{t('defaultPaymentMethod')}</Text>
-                    )}
-                  </View>
-
-                  <View style={styles.actionRow}>
-                    <TouchableOpacity
-                      style={styles.deleteButton}
-                      onPress={(e) => {
-                        e.stopPropagation();
-                        setSelectedMethod(method);
-                        setDeleteModalVisible(true);
-                      }}
-                    >
-                      <Ionicons name="trash-outline" size={20} color="#FF5252" />
-                    </TouchableOpacity>
-                    <View style={styles.radioButton}>
-                      {method.is_default && <View style={styles.radioButtonSelected} />}
-                    </View>
-                  </View>
-                </TouchableOpacity>
-              ))
+                );
+              })
             ) : (
               <View style={styles.emptyState}>
-                <Ionicons name="wallet-outline" size={48} color="#DDD" />
-                <Text style={styles.emptyText}>No saved payment methods</Text>
+                <View style={styles.emptyWell}>
+                  <MaterialCommunityIcons name="wallet-outline" size={32} color={SF.awning} />
+                </View>
+                <Text style={styles.emptyText}>{t('noSavedMethods')}</Text>
               </View>
             )}
           </View>
@@ -714,289 +630,295 @@ export default function PaymentMethods() {
       </View>
 
       <Portal>
-        <Modal
+        <Modal overlayAccessibilityLabel={translateNow('Close')}
           visible={deleteModalVisible}
           onDismiss={() => setDeleteModalVisible(false)}
+          style={styles.sheetWrap}
           contentContainerStyle={styles.modalContent}
         >
           <View style={styles.modalHeader}>
-            <View style={styles.modalIconContainer}>
-              <Ionicons name="warning-outline" size={32} color="#FF5252" />
-            </View>
-            <Text style={styles.modalTitle}>{t('deletePaymentMethod')}</Text>
+            <MaterialCommunityIcons name="alert-outline" size={28} color={SF.danger} />
+            <DisplayText style={styles.modalTitle}>{t('deletePaymentMethod')}</DisplayText>
           </View>
 
-          <Text style={styles.modalText}>
-            {t('deleteConfirmation')}
-          </Text>
+          <Text style={styles.modalText}>{t('deleteConfirmation')}</Text>
 
-          <View style={styles.modalActions}>
-            <Button
-              mode="outlined"
-              onPress={() => setDeleteModalVisible(false)}
-              style={styles.modalCancelButton}
-              labelStyle={styles.modalCancelLabel}
-            >
-              {t('cancel')}
-            </Button>
-            <Button
-              mode="contained"
-              onPress={handleDelete}
-              style={styles.modalDeleteButton}
-              labelStyle={styles.modalDeleteLabel}
-            >
-              {t('delete')}
-            </Button>
-          </View>
+          <Pressable
+            onPress={handleDelete}
+            android_ripple={{ color: SF.cream2 }}
+            style={styles.primaryButton}
+            accessibilityRole="button"
+            accessibilityLabel={t('delete')}
+          >
+            <DisplayText style={styles.primaryLabel}>{t('delete')}</DisplayText>
+          </Pressable>
+          <Pressable
+            onPress={() => setDeleteModalVisible(false)}
+            android_ripple={{ color: SF.cream2 }}
+            style={styles.secondaryButton}
+            accessibilityRole="button"
+            accessibilityLabel={t('cancel')}
+          >
+            <Text style={styles.secondaryLabel}>{t('cancel')}</Text>
+          </Pressable>
         </Modal>
       </Portal>
     </SafeAreaView>
   );
 }
 
+/** A 56dp payment-method row: icon well, title and line, awning radio. */
+function MethodRow({
+  icon,
+  title,
+  description,
+  selected,
+  onPress,
+  trailing,
+}: {
+  icon: string;
+  title: string;
+  description?: string;
+  selected: boolean;
+  onPress: () => void;
+  trailing?: React.ReactNode;
+}) {
+  return (
+    <Pressable
+      style={styles.row}
+      onPress={() => {
+        tapHaptic();
+        onPress();
+      }}
+      android_ripple={{ color: SF.cream2 }}
+      accessibilityRole="radio"
+      accessibilityState={{ selected, checked: selected }}
+      accessibilityLabel={description ? `${title}, ${description}` : title}
+    >
+      <View style={[styles.iconWell, selected && styles.iconWellOn]}>
+        <MaterialCommunityIcons name={icon as any} size={24} color={SF.awning} />
+      </View>
+      <View style={styles.rowText}>
+        <Text style={styles.rowTitle}>{title}</Text>
+        {!!description && <Text style={styles.rowDescription}>{description}</Text>}
+      </View>
+      {trailing}
+      <View style={[styles.radio, selected && styles.radioOn]}>{selected && <View style={styles.radioDot} />}</View>
+    </Pressable>
+  );
+}
+
 const styles = StyleSheet.create({
   safeContainer: {
     flex: 1,
-    backgroundColor: '#F8F9FA',
+    backgroundColor: SF.paper,
   },
   container: {
     flex: 1,
   },
+  // Task header: white, 48dp back button, title 21.
   header: {
+    minHeight: 60,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 20,
-    paddingVertical: 16,
-    backgroundColor: '#fff',
+    paddingHorizontal: 4,
+    backgroundColor: SF.paper,
     borderBottomWidth: 1,
-    borderBottomColor: '#F0F0F0',
+    borderBottomColor: SF.line,
   },
   headerButton: {
-    padding: 8,
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    borderRadius: MIN_TOUCH / 2,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   headerTitle: {
-    fontSize: 20,
-    fontWeight: '700',
-    color: '#1A1A1A',
-    letterSpacing: -0.5,
+    flex: 1,
+    fontSize: 21,
+    lineHeight: 28,
+    color: SF.cocoa,
+    marginLeft: 4,
   },
   content: {
     flex: 1,
   },
   scrollContent: {
-    padding: 20,
     paddingBottom: 40,
   },
-  sectionContainer: {
-    marginBottom: 24,
+  section: {
+    paddingHorizontal: SPACE.lg,
+    paddingVertical: SPACE.sm,
+  },
+  band: {
+    height: 6,
+    backgroundColor: SF.wash,
   },
   sectionTitle: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: '#1A1A1A',
-    marginBottom: 12,
-    marginLeft: 4,
+    fontSize: 18,
+    lineHeight: 24,
+    color: SF.cocoa,
+    marginTop: SPACE.sm,
   },
-  methodCard: {
+  sectionSubtitle: {
+    ...TYPE.meta,
+    color: SF.ink2,
+    marginTop: 2,
+    marginBottom: SPACE.xs,
+  },
+  row: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#fff',
-    padding: 16,
-    borderRadius: 16,
-    marginBottom: 12,
-    borderWidth: 1,
-    borderColor: '#EFEFEF',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.05,
-    shadowRadius: 8,
-    elevation: 2,
+    minHeight: 56,
+    paddingVertical: 10,
   },
-  selectedCard: {
-    borderColor: '#FF7D00',
-    backgroundColor: '#FFF8F0',
+  rowDivider: {
+    height: 1,
+    backgroundColor: SF.line,
   },
-  iconContainer: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    backgroundColor: '#FAFAFA',
+  iconWell: {
+    width: 40,
+    height: 40,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.wash,
     justifyContent: 'center',
     alignItems: 'center',
-    marginRight: 16,
+    marginRight: SPACE.md,
   },
-  methodInfo: {
+  iconWellOn: {
+    backgroundColor: SF.cream,
+  },
+  rowText: {
     flex: 1,
+    minWidth: 0,
   },
-  methodTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#333',
-    marginBottom: 2,
+  rowTitle: {
+    ...TYPE.bodyStrong,
+    color: SF.cocoa,
   },
-  selectedText: {
-    color: '#FF7D00',
-  },
-  methodDescription: {
-    fontSize: 13,
-    color: '#888',
-  },
-  defaultBadge: {
-    fontSize: 12,
-    color: '#FF7D00',
-    fontWeight: '500',
+  rowDescription: {
+    ...TYPE.meta,
+    color: SF.ink2,
     marginTop: 2,
   },
-  radioButton: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
+  radio: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
     borderWidth: 2,
-    borderColor: '#E0E0E0',
+    borderColor: SF.ink2,
     justifyContent: 'center',
     alignItems: 'center',
-    marginLeft: 12,
+    marginLeft: SPACE.md,
   },
-  radioButtonSelected: {
+  radioOn: {
+    borderColor: SF.awning,
+  },
+  radioDot: {
     width: 12,
     height: 12,
     borderRadius: 6,
-    backgroundColor: '#FF7D00',
-  },
-  actionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
+    backgroundColor: SF.awning,
   },
   deleteButton: {
-    padding: 8,
-    marginRight: 4,
-  },
-
-  // UPI Apps Grid
-  upiGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  upiCard: {
-    width: '48%',
-    backgroundColor: '#fff',
-    borderRadius: 16,
-    padding: 16,
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
     alignItems: 'center',
-    borderWidth: 1,
-    borderColor: '#EFEFEF',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.05,
-    shadowRadius: 8,
-    elevation: 2,
+    justifyContent: 'center',
   },
   upiIconWrapper: {
-    width: 48,
-    height: 48,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  upiAppIcon: {
     width: 40,
     height: 40,
+    borderRadius: RADIUS.md,
+    backgroundColor: SF.paper,
+    borderWidth: 1,
+    borderColor: SF.line,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginRight: SPACE.md,
+    overflow: 'hidden',
   },
-  upiAppName: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#333',
-    textAlign: 'center',
-    marginBottom: 4,
+  upiAppIcon: {
+    width: 28,
+    height: 28,
   },
-  upiAppSubtext: {
-    fontSize: 11,
-    color: '#999',
-    textAlign: 'center',
-    fontStyle: 'italic',
-  },
-  sectionSubtitle: {
-    fontSize: 13,
-    color: '#666',
-    marginBottom: 12,
-    lineHeight: 18,
-  },
-
-  // Empty State
   emptyState: {
     alignItems: 'center',
+    paddingVertical: SPACE.xl,
+  },
+  emptyWell: {
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
     justifyContent: 'center',
-    padding: 32,
-    backgroundColor: '#fff',
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#EFEFEF',
-    borderStyle: 'dashed',
   },
   emptyText: {
-    marginTop: 12,
-    color: '#999',
-    fontSize: 14,
+    ...TYPE.body,
+    color: SF.ink2,
+    marginTop: SPACE.md,
+    textAlign: 'center',
   },
-
-  // Modal Styles
+  // Delete sheet
+  sheetWrap: {
+    justifyContent: 'flex-end',
+    marginBottom: 0,
+  },
   modalContent: {
-    backgroundColor: 'white',
-    padding: 24,
-    margin: 24,
-    borderRadius: 24,
-    elevation: 5,
+    backgroundColor: SF.paper,
+    borderTopLeftRadius: RADIUS.xl,
+    borderTopRightRadius: RADIUS.xl,
+    paddingHorizontal: 20,
+    paddingTop: 20,
+    paddingBottom: 32,
   },
   modalHeader: {
+    flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 16,
-  },
-  modalIconContainer: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    backgroundColor: '#FFEBEE',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: 16,
+    marginBottom: SPACE.md,
   },
   modalTitle: {
-    fontSize: 20,
-    fontWeight: '700',
-    color: '#1A1A1A',
-    textAlign: 'center',
+    flex: 1,
+    fontSize: 22,
+    lineHeight: 28,
+    color: SF.cocoa,
+    marginLeft: SPACE.sm,
   },
   modalText: {
+    ...TYPE.body,
+    color: SF.ink,
+    marginBottom: SPACE.xl,
+  },
+  primaryButton: {
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.awning,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 18,
+    overflow: 'hidden',
+  },
+  primaryLabel: {
+    ...TYPE.button,
+    color: SF.paper,
     textAlign: 'center',
-    marginBottom: 32,
-    color: '#666',
-    fontSize: 15,
-    lineHeight: 22,
   },
-  modalActions: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    gap: 12,
+  secondaryButton: {
+    minHeight: 52,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.paper,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 18,
+    marginTop: 10,
+    overflow: 'hidden',
   },
-  modalCancelButton: {
-    flex: 1,
-    borderColor: '#DDD',
-    borderRadius: 12,
-  },
-  modalCancelLabel: {
-    color: '#666',
-    fontWeight: '600',
-  },
-  modalDeleteButton: {
-    flex: 1,
-    backgroundColor: '#FF5252',
-    borderRadius: 12,
-  },
-  modalDeleteLabel: {
-    fontWeight: '600',
-    letterSpacing: 0.5,
+  secondaryLabel: {
+    ...TYPE.label,
+    fontSize: 16,
+    color: SF.cocoa,
   },
 });

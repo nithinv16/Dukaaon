@@ -1,11 +1,18 @@
 import React from 'react';
-import { View, StyleSheet, ScrollView } from 'react-native';
-import { Text, IconButton, List } from 'react-native-paper';
+import { View, Text, StyleSheet, ScrollView } from 'react-native';
 import { useRouter } from 'expo-router';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SF, SPACE, TYPE } from '../../../constants/shopfront';
+import { DisplayText } from '../../../components/shopfront/DisplayText';
+import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
+import { NAV_CLEARANCE, TaskHeader } from '../../../components/settings/AccountUI';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+
+// Legal text stays in English; the screen title is translated.
+const TEXTS = { title: 'Open Source Licenses', goBack: 'Go back' };
 
 export default function Licenses() {
   const router = useRouter();
+  const { t } = useInstantTranslation(TEXTS);
 
   // List of open source libraries used in the app
   const licenses = [
@@ -60,16 +67,8 @@ export default function Licenses() {
   ];
 
   return (
-    <SafeAreaView style={styles.safeArea}>
-      <View style={styles.header}>
-        <IconButton 
-          icon="arrow-left" 
-          size={24}
-          onPress={() => router.back()}
-        />
-        <Text style={styles.headerTitle}>Open Source Licenses</Text>
-        <View style={{width: 40}} />
-      </View>
+    <View style={styles.safeArea}>
+      <TaskHeader title={t.title} onBack={() => router.back()} backLabel={t.goBack} />
       
       <ScrollView style={styles.container}>
         <Text style={styles.paragraph}>
@@ -77,13 +76,15 @@ export default function Licenses() {
         </Text>
         
         {licenses.map((lib, index) => (
-          <List.Item
-            key={index}
-            title={`${lib.name} (${lib.version})`}
-            description={`License: ${lib.license}`}
-            left={props => <List.Icon {...props} icon="code-tags" />}
-            style={styles.listItem}
-          />
+          <View key={index} style={styles.listItem}>
+            <View style={styles.listWell}>
+              <MaterialCommunityIcons name="code-tags" size={22} color={SF.awning} />
+            </View>
+            <View style={styles.listText}>
+              <Text style={styles.listTitle}>{`${lib.name} (${lib.version})`}</Text>
+              <Text style={styles.listMeta}>{`License: ${lib.license}`}</Text>
+            </View>
+          </View>
         ))}
         
         <Text style={styles.paragraph}>
@@ -92,46 +93,87 @@ export default function Licenses() {
         
         <View style={styles.bottomPadding} />
       </ScrollView>
-    </SafeAreaView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: '#fff',
+    backgroundColor: SF.paper,
   },
   container: {
     flex: 1,
-    backgroundColor: '#fff',
-    padding: 16,
+    backgroundColor: SF.paper,
+    paddingHorizontal: SPACE.lg,
+    paddingTop: SPACE.lg,
   },
-  header: {
-    height: 56,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    borderBottomWidth: 1,
-    borderBottomColor: '#e0e0e0',
-    paddingHorizontal: 8,
+  lastUpdated: {
+    ...TYPE.meta,
+    color: SF.ink2,
+    marginBottom: SPACE.lg,
   },
-  headerTitle: {
+  sectionTitle: {
     fontSize: 18,
-    fontWeight: '600',
-    textAlign: 'center',
-    flex: 1,
+    lineHeight: 24,
+    marginTop: SPACE.xl,
+    marginBottom: SPACE.sm,
+    color: SF.cocoa,
+  },
+  subSectionTitle: {
+    ...TYPE.bodyStrong,
+    marginTop: SPACE.md,
+    marginBottom: 6,
+    color: SF.cocoa,
   },
   paragraph: {
-    fontSize: 15,
+    ...TYPE.body,
     lineHeight: 24,
-    color: '#444',
-    marginVertical: 16,
+    color: SF.ink,
+    marginBottom: SPACE.md,
+  },
+  bulletPoint: {
+    ...TYPE.body,
+    lineHeight: 24,
+    color: SF.ink,
+    marginBottom: 6,
+    marginLeft: SPACE.md,
+  },
+  contactInfo: {
+    ...TYPE.body,
+    lineHeight: 24,
+    color: SF.awning,
+    marginLeft: SPACE.md,
   },
   listItem: {
-    borderBottomWidth: 1,
-    borderBottomColor: '#f0f0f0',
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 56,
+    paddingVertical: SPACE.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: SF.line,
+    gap: SPACE.md,
+  },
+  listWell: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: SF.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  listText: {
+    flex: 1,
+  },
+  listTitle: {
+    ...TYPE.body,
+    color: SF.cocoa,
+  },
+  listMeta: {
+    ...TYPE.meta,
+    color: SF.ink2,
   },
   bottomPadding: {
-    height: 60,
+    height: NAV_CLEARANCE,
   },
-}); 
+});

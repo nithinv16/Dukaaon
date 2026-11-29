@@ -17,17 +17,19 @@ uri = "pg-functions://postgres/public/custom_access_token_hook"
 enabled = false
 uri = "https://xcpznnkpjgyrpbvpnvit.supabase.co/functions/v1/sms-hook"
 
-[functions.check-profile]
-enabled = true
-verify_jwt = true
-import_map = "./functions/check-profile/deno.json"
-# Uncomment to specify a custom file path to the entrypoint.
-# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
-entrypoint = "./functions/check-profile/index.ts"
-# Specifies static files to be bundled with the function. Supports glob patterns.
-# For example, if you want to serve static HTML pages in your function:
-# static_files = [ "./functions/check-profile/*.html" ]
-
+# Supabase Auth send_sms hook. verify_jwt = false because Auth calls it
+# server-to-server with a Standard Webhooks signature, not a JWT.
+#
+# The signature is now REQUIRED and fatal, and the function only accepts the Auth
+# hook payload shape. Before enabling the hook (above), set:
+#
+#   supabase secrets set SEND_SMS_HOOK_SECRETS='v1,whsec_...'   # from the dashboard
+#   supabase secrets set AUTHKEY=<authkey credential>
+#
+# Without SEND_SMS_HOOK_SECRETS the function returns 503 and sends nothing, rather
+# than accepting unsigned requests from anyone. If a misconfiguration ever takes
+# login down, SMS_HOOK_ALLOW_UNVERIFIED=true restores the old permissive behaviour
+# as a temporary measure — it reopens the endpoint, so remove it immediately after.
 [functions.sms-hook]
 enabled = true
 verify_jwt = false
@@ -46,6 +48,24 @@ verify_jwt = true
 import_map = "./functions/verify-razorpay-payment/deno.json"
 entrypoint = "./functions/verify-razorpay-payment/index.ts"
 
+# WhatsApp inbound webhook.
+#
+# verify_jwt = false because Authkey does not present a Supabase JWT. That makes
+# this the one publicly reachable function holding the service-role key, so it
+# authenticates callers itself. It fails closed: with no secret configured it
+# returns 503 and touches nothing.
+#
+# Required before enabling:
+#   supabase secrets set WHATSAPP_WEBHOOK_SECRET=<random string>
+#
+# Then configure the same value in the Authkey webhook, either as the
+# `x-webhook-secret` header or as `?token=<value>` on the webhook URL.
+#
+# Recommended, once Authkey signing is available:
+#   supabase secrets set WHATSAPP_WEBHOOK_SIGNING_SECRET=<shared signing key>
+# The shared secret proves who sent a request; only the HMAC plus timestamp proves
+# it is not a replay of one. Until then, replay protection rests on the provider
+# message-id dedupe in 20260901000001_harden_whatsapp_privileges.sql.
 [functions.whatsapp-webhook]
 enabled = true
 verify_jwt = false  # Webhook from Authkey doesn't have JWT
@@ -91,3 +111,18 @@ enabled = true
 verify_jwt = true
 import_map = "./functions/notify-order-whatsapp/deno.json"
 entrypoint = "./functions/notify-order-whatsapp/index.ts"
+
+# Login OTP via MSG91 widget (replaces signInWithOtp + sms-hook).
+# verify_jwt = false: both are called before the user has a session.
+# Secrets: MSG91_AUTH_KEY, MSG91_WIDGET_ID.
+[functions.otp-send]
+enabled = true
+verify_jwt = false
+import_map = "./functions/otp-send/deno.json"
+entrypoint = "./functions/otp-send/index.ts"
+
+[functions.otp-verify]
+enabled = true
+verify_jwt = false
+import_map = "./functions/otp-verify/deno.json"
+entrypoint = "./functions/otp-verify/index.ts"

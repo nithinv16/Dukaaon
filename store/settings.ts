@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NotificationPermissionService } from '../services/permissions/NotificationPermissionService';
+import { setFontScaleSetting, type FontSizeSetting } from '../utils/fontScale';
 
 export interface SettingsState {
   // Notifications
@@ -10,9 +11,15 @@ export interface SettingsState {
   promotionsEnabled: boolean;
 
   // Appearance
+  /**
+   * Retained for persisted-state compatibility only. Screens hardcode light
+   * colours, so dark mode is not offered and ThemeProvider ignores this.
+   */
   darkMode: boolean;
+  /** Retained for persisted-state compatibility. No custom fonts are bundled. */
   fontFamily: 'default' | 'roboto' | 'open-sans' | 'lato';
-  fontSize: 'small' | 'medium' | 'large';
+  /** App-wide text size, applied live by utils/fontScale. */
+  fontSize: FontSizeSetting;
 
   // App settings
   language: 'en' | 'hi' | 'ml' | 'ta' | 'te' | 'kn' | 'mr' | 'bn';
@@ -23,7 +30,7 @@ export interface SettingsState {
   setPromotions: (enabled: boolean) => void;
   setDarkMode: (enabled: boolean) => void;
   setFontFamily: (font: 'default' | 'roboto' | 'open-sans' | 'lato') => void;
-  setFontSize: (size: 'small' | 'medium' | 'large') => void;
+  setFontSize: (size: FontSizeSetting) => void;
   setLanguage: (lang: 'en' | 'hi' | 'ml' | 'ta' | 'te' | 'kn' | 'mr' | 'bn') => void;
   checkNotificationPermissions: () => Promise<void>;
   clearCache: () => Promise<void>;
@@ -73,9 +80,13 @@ export const useSettingsStore = create<SettingsState>()(
 
       setOrderUpdates: (enabled) => set({ orderUpdatesEnabled: enabled }),
       setPromotions: (enabled) => set({ promotionsEnabled: enabled }),
-      setDarkMode: (enabled) => set({ darkMode: enabled }),
+      // Dark mode is not supported (see darkMode above); always store false.
+      setDarkMode: (_enabled) => set({ darkMode: false }),
       setFontFamily: (font) => set({ fontFamily: font }),
-      setFontSize: (size) => set({ fontSize: size }),
+      setFontSize: (size) => {
+        setFontScaleSetting(size);
+        set({ fontSize: size });
+      },
       setLanguage: (lang) => set({ language: lang }),
 
       clearCache: async () => {
@@ -109,19 +120,26 @@ export const useSettingsStore = create<SettingsState>()(
         }
       },
 
-      restoreDefaults: () => set({
-        notificationsEnabled: true,
-        orderUpdatesEnabled: true,
-        promotionsEnabled: true,
-        darkMode: false,
-        fontFamily: 'default',
-        fontSize: 'medium',
-        language: 'en'
-      })
+      // Keeps the chosen language: resetting a Hindi/Tamil user to English would
+      // leave them unable to read the screen they need to switch it back.
+      restoreDefaults: () => {
+        setFontScaleSetting('medium');
+        set({
+          notificationsEnabled: true,
+          orderUpdatesEnabled: true,
+          promotionsEnabled: true,
+          darkMode: false,
+          fontFamily: 'default',
+          fontSize: 'medium',
+        });
+      }
     }),
     {
       name: 'dukaaon-settings',
-      storage: createJSONStorage(() => AsyncStorage)
+      storage: createJSONStorage(() => AsyncStorage),
+      onRehydrateStorage: () => (state) => {
+        setFontScaleSetting(state?.fontSize ?? 'medium');
+      },
     }
   )
 );

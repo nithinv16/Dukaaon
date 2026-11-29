@@ -1,6 +1,7 @@
-import React from 'react';
-import { View, StyleSheet } from 'react-native';
-import { TextInput, HelperText } from 'react-native-paper';
+import React, { useState } from 'react';
+import { View, StyleSheet, Text, TextInput } from 'react-native';
+import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
 
 interface EmailInputProps {
   value: string;
@@ -8,25 +9,68 @@ interface EmailInputProps {
   error?: string;
 }
 
+// Bundled in constants/translations/auth.ts.
+const TEXTS = {
+  emailAddress: 'Email Address',
+};
+
 export function EmailInput({ value, onChange, error }: EmailInputProps) {
+  const { t } = useInstantTranslation(TEXTS);
+  const [focused, setFocused] = useState(false);
+
   return (
     <View style={styles.container}>
+      <Text style={styles.label}>{t.emailAddress}</Text>
       <TextInput
-        mode="outlined"
-        label="Email Address"
         value={value}
         onChangeText={onChange}
         keyboardType="email-address"
         autoCapitalize="none"
-        error={!!error}
+        style={[styles.input, focused && styles.inputFocused, !!error && styles.inputError]}
+        selectionColor={SF.awning}
+        cursorColor={SF.awning}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        accessibilityLabel={t.emailAddress}
       />
-      {error && <HelperText type="error">{error}</HelperText>}
+      {error ? <Text style={styles.helper} accessibilityLiveRegion="polite">{error}</Text> : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
-    marginBottom: 16,
+    marginBottom: SPACE.lg,
   },
-}); 
+  label: {
+    ...TYPE.label,
+    color: SF.cocoa,
+    marginBottom: 6,
+  },
+  input: {
+    minHeight: 56,
+    borderRadius: RADIUS.md,
+    borderWidth: 1.5,
+    borderColor: SF.line,
+    backgroundColor: SF.paper,
+    paddingHorizontal: SPACE.md,
+    paddingVertical: SPACE.sm,
+    fontSize: 17,
+    lineHeight: 22,
+    color: SF.cocoa,
+  },
+  inputFocused: {
+    borderWidth: 2,
+    borderColor: SF.awning,
+  },
+  inputError: {
+    borderWidth: 2,
+    borderColor: SF.danger,
+  },
+  helper: {
+    fontSize: 14,
+    lineHeight: 19,
+    color: SF.danger,
+    marginTop: 6,
+  },
+});

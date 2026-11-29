@@ -227,7 +227,7 @@ export default function AnalyticsDashboard() {
       // Fetch orders data with status for breakdown
       const { data: ordersData, error: ordersError } = await supabase
         .from('orders')
-        .select('status, created_at, total_amount, retailer_id')
+        .select('status, created_at, total_amount, retailer_id, user_id')
         .eq('seller_id', user?.id)
         .gte('created_at', getStartDate());
 
@@ -244,18 +244,20 @@ export default function AnalyticsDashboard() {
       // Fetch all orders for customer analysis (not time-limited for accurate top customers)
       const { data: allOrdersData, error: allOrdersError } = await supabase
         .from('orders')
-        .select('retailer_id, created_at, total_amount, status')
+        .select('retailer_id, user_id, created_at, total_amount, status')
         .eq('seller_id', user?.id);
 
       if (allOrdersError) throw allOrdersError;
 
       // Fetch retailer profiles for top customers names
-      const retailerIds = [...new Set((allOrdersData || []).map(o => o.retailer_id).filter(Boolean))];
+      // The buyer is orders.user_id (the app never sets retailer_id on new orders).
+      const retailerIds = [...new Set((allOrdersData || []).map(o => o.user_id || o.retailer_id).filter(Boolean))];
       let retailerProfiles: any[] = [];
       if (retailerIds.length > 0) {
         const { data: profiles } = await supabase
           .from('profiles')
-          .select('id, business_name, full_name')
+          // profiles has no business_name/full_name columns; names live in business_details.
+          .select('id, business_details')
           .in('id', retailerIds.slice(0, 50)); // Limit to 50 for performance
         retailerProfiles = profiles || [];
       }
@@ -499,7 +501,7 @@ export default function AnalyticsDashboard() {
       }>();
 
       data.forEach(order => {
-        const customerId = order.retailer_id;
+        const customerId = order.user_id || order.retailer_id;
         if (!customerId) return;
 
         if (!customerMap.has(customerId)) {
@@ -541,7 +543,7 @@ export default function AnalyticsDashboard() {
           const profile = retailerProfiles.find(p => p.id === id);
           return {
             id,
-            name: profile?.business_name || profile?.full_name || 'Unknown Customer',
+            name: profile?.business_details?.shopName || profile?.business_details?.ownerName || 'Unknown Customer',
             totalOrders: stats.orderCount,
             totalSpent: Math.round(stats.totalSpent),
           };
