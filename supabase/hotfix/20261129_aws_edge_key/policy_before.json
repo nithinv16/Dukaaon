@@ -1,0 +1,34 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Action": [
+                "bedrock:InvokeModelWithResponseStream",
+                "bedrock:InvokeModel"
+            ],
+            "Effect": "Allow",
+            "Resource": [
+                "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-haiku-20241022-v1:0",
+                "arn:aws:bedrock:us-east-1:314146312458:inference-profile/*anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "arn:aws:bedrock:us-east-1:314146312458:inference-profile/*anthropic.claude-3-5-haiku-20241022-v1:0"
+            ],
+            "Sid": "InvokeNamedBedrockModels"
+        },
+        {
+            "Action": "textract:DetectDocumentText",
+            "Effect": "Allow",
+            "Resource": "*",
+            "Sid": "DetectDocumentTextOnly"
+        },
+        {
+            "Action": [
+                "translate:TranslateText",
+                "comprehend:DetectDominantLanguage"
+            ],
+            "Effect": "Allow",
+            "Resource": "*",
+            "Sid": "TranslateAndDetectLanguage"
+        }
+    ]
+}

@@ -1,0 +1,57 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Action": [
+        "bedrock:InvokeModelWithResponseStream",
+        "bedrock:InvokeModel"
+      ],
+      "Effect": "Allow",
+      "Resource": [
+        "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-haiku-20241022-v1:0",
+        "arn:aws:bedrock:us-east-2::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "arn:aws:bedrock:us-east-2::foundation-model/anthropic.claude-3-5-haiku-20241022-v1:0",
+        "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-3-5-haiku-20241022-v1:0",
+        "arn:aws:bedrock:us-east-1:314146312458:inference-profile/*anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "arn:aws:bedrock:us-east-1:314146312458:inference-profile/*anthropic.claude-3-5-haiku-20241022-v1:0"
+      ],
+      "Sid": "InvokeNamedBedrockModels"
+    },
+    {
+      "Action": "textract:DetectDocumentText",
+      "Effect": "Allow",
+      "Resource": "*",
+      "Sid": "DetectDocumentTextOnly"
+    },
+    {
+      "Action": [
+        "translate:TranslateText",
+        "comprehend:DetectDominantLanguage"
+      ],
+      "Effect": "Allow",
+      "Resource": "*",
+      "Sid": "TranslateAndDetectLanguage"
+    },
+    {
+      "Sid": "TranscribeWhatsAppVoiceNotes",
+      "Effect": "Allow",
+      "Action": [
+        "transcribe:StartTranscriptionJob",
+        "transcribe:GetTranscriptionJob"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "WhatsAppVoiceNoteFiles",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:DeleteObject"
+      ],
+      "Resource": "arn:aws:s3:::dukaaon-whatsapp-voice-314146312458/whatsapp-voice/*"
+    }
+  ]
+}
