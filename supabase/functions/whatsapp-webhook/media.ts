@@ -96,6 +96,11 @@ const TRANSCRIBE_LANG: Record<Lang, string> = {
   en: "en-IN", hi: "hi-IN", ml: "ml-IN", ta: "ta-IN", te: "te-IN", kn: "kn-IN", mr: "mr-IN", bn: "bn-IN",
 };
 
+/** App language first, then the languages most shops speak; at most 5. */
+export function voiceLanguageOptions(lang: Lang): string[] {
+  return [...new Set([TRANSCRIBE_LANG[lang], "ml-IN", "en-IN", "hi-IN", "ta-IN"])].slice(0, 5);
+}
+
 function audioFormat(type: string, bytes: Uint8Array): string | null {
   if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67) return "ogg"; // "OggS"
   if (type.includes("ogg") || type.includes("opus")) return "ogg";
@@ -115,41 +120,70 @@ export async function transcribe(urls: string[], lang: Lang): Promise<string | n
   const format = audioFormat(file.type, file.bytes);
   if (!format) return null;
 
+  // One retry: a job has failed once with S3 "Forbidden" while reading an
+  // audio file this function had just uploaded (2026-11-29, cause not found;
+  // the same key and code worked before and after).
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const result = await transcribeOnce(bucket, file, format, lang, attempt);
+    if (result.text !== null || !result.retry) return result.text;
+  }
+  return null;
+}
+
+async function transcribeOnce(
+  bucket: string,
+  file: { bytes: Uint8Array; type: string },
+  format: string,
+  lang: Lang,
+  attempt: number,
+): Promise<{ text: string | null; retry: boolean }> {
   const job = `wa-${crypto.randomUUID()}`;
   const key = `whatsapp-voice/${job}.${format === "mp4" ? "m4a" : format}`;
+  const started = Date.now();
   try {
     await s3Object("PUT", bucket, key, file.bytes, file.type || "application/octet-stream");
-    const region = Deno.env.get("AWS_REGION") ?? "us-east-1";
     await awsJsonRequest("transcribe", "Transcribe.StartTranscriptionJob", {
       TranscriptionJobName: job,
       Media: { MediaFileUri: `s3://${bucket}/${key}` },
       MediaFormat: format,
-      // Shops often mix their language with English product names.
+      // The app language is only a hint: an English-set account may still speak
+      // Malayalam, and shops mix in English product names. Transcribe picks
+      // from these (most shops are in Kerala).
       IdentifyLanguage: true,
-      LanguageOptions: [...new Set([TRANSCRIBE_LANG[lang], "en-IN", "hi-IN"])],
+      LanguageOptions: voiceLanguageOptions(lang),
       OutputBucketName: bucket,
       OutputKey: `whatsapp-voice/${job}.json`,
     });
-    const deadline = Date.now() + 75_000;
+    const deadline = started + (attempt === 1 ? 60_000 : 45_000);
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 3000));
-      const status = await awsJsonRequest<{ TranscriptionJob?: { TranscriptionJobStatus?: string } }>(
-        "transcribe", "Transcribe.GetTranscriptionJob", { TranscriptionJobName: job },
-      );
+      await new Promise((r) => setTimeout(r, 2500));
+      const status = await awsJsonRequest<{
+        TranscriptionJob?: { TranscriptionJobStatus?: string; FailureReason?: string; LanguageCode?: string };
+      }>("transcribe", "Transcribe.GetTranscriptionJob", { TranscriptionJobName: job });
       const s = status.TranscriptionJob?.TranscriptionJobStatus;
-      if (s === "FAILED") return null;
+      if (s === "FAILED") {
+        console.warn("[whatsapp-webhook] transcription job failed", {
+          attempt, seconds: Math.round((Date.now() - started) / 1000),
+          reason: String(status.TranscriptionJob?.FailureReason ?? "").slice(0, 160),
+        });
+        return { text: null, retry: true };
+      }
       if (s === "COMPLETED") {
         const res = await s3Object("GET", bucket, `whatsapp-voice/${job}.json`);
         const json = await res.json() as { results?: { transcripts?: { transcript?: string }[] } };
         const text = json.results?.transcripts?.map((t) => t.transcript ?? "").join(" ").trim() ?? "";
-        console.log("[whatsapp-webhook] voice note transcribed", { region, chars: text.length });
-        return text || null;
+        console.log("[whatsapp-webhook] voice note transcribed", {
+          attempt, chars: text.length, language: status.TranscriptionJob?.LanguageCode,
+          seconds: Math.round((Date.now() - started) / 1000),
+        });
+        return { text: text || null, retry: false };
       }
     }
-    return null;
+    console.warn("[whatsapp-webhook] transcription timed out", { attempt });
+    return { text: null, retry: false };
   } catch (error) {
-    console.error("[whatsapp-webhook] transcription failed", String(error).slice(0, 300));
-    return null;
+    console.error("[whatsapp-webhook] transcription failed", { attempt, error: String(error).slice(0, 300) });
+    return { text: null, retry: attempt === 1 };
   } finally {
     // The audio and transcript are the shop's voice: keep them no longer than needed.
     await Promise.allSettled([

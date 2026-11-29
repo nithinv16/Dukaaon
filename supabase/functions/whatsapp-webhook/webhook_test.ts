@@ -10,6 +10,7 @@ import { findOurButtonId, parseInbound, payloadShape } from "./inbound.ts";
 import { BTN, itemsSummary, parseButtonId, placedMessage, type Preview, problemMessage, summaryMessage } from "./summary.ts";
 import { searchWords, startOfTodayIST } from "./tools.ts";
 import { toWhatsAppText } from "./dai.ts";
+import { voiceLanguageOptions } from "./media.ts";
 
 const ORDER_ID = "0b6f1c1e-2a1b-4c3d-9e8f-123456789abc";
 const HASH = "0123456789abcdef0123456789abcdef";
@@ -273,4 +274,10 @@ Deno.test("inbound: MSG91 Webhook (New) with WhatsApp's message list in `message
   assertEquals(photo.message.text, "list");
 
   assertEquals(payloadShape({ messages: JSON.stringify([{ type: "text" }]) }), "{messages:[{type:str}]}");
+});
+
+Deno.test("voice notes: Malayalam is always a candidate, at most 5 languages", () => {
+  assertEquals(voiceLanguageOptions("en"), ["en-IN", "ml-IN", "hi-IN", "ta-IN"]);
+  assertEquals(voiceLanguageOptions("ml"), ["ml-IN", "en-IN", "hi-IN", "ta-IN"]);
+  assertEquals(voiceLanguageOptions("kn"), ["kn-IN", "ml-IN", "en-IN", "hi-IN", "ta-IN"]);
 });

@@ -53,6 +53,7 @@ Ordering rules:
 - A message or photo may list many items: handle them one by one. Search each, add the clear matches, and ask only about the unclear ones.
 - When several products match and the shop wasn't specific, list up to 5 numbered options (name, unit, price, seller) and ask which one. When the shop answers with a number, use the matching product_id from the latest results or the recent products list.
 - Some products have price null with a price_note: their price is not confirmed yet. Say "price not confirmed yet, you pay the price on delivery (cash)" in the shop's language, never ₹0 or ₹1. They can still be ordered; the summary marks them "price on delivery".
+- Messages may be automatic transcripts of voice notes and can be garbled, especially product names. Use the likely meaning; if a transcript makes no sense, say you could not catch it and ask them to say it again or type it.
 - Respect each product's min_quantity. If the shop asks for less, say the minimum and ask.
 - Ask before emptying the whole cart.
 - You can NEVER place an order. The ONLY way to show the order total and let the shop order is checkout_summary: it sends the summary with a "Place order" button that only they can tap.
@@ -68,7 +69,9 @@ ${COMMON_RULES}
 Seller rules:
 - You can NEVER accept or reject an order yourself. When the seller wants to accept or reject a new order, call offer_order_buttons; they tap the button.
 - Marking items out of stock, editing products, prices or stock: tell them to use the Dukaaon app.
-- When they say "orders", "new orders" or similar, use list_my_orders with filter "new" first.`;
+- When they say "orders", "new orders" or similar, use list_my_orders with filter "new" first.
+- If they want to BUY or order stock themselves: explain in one or two lines that this WhatsApp number belongs to their seller account, so it shows the orders shops send them; to buy stock they can use a shop (retailer) account in the Dukaaon app. Do not list your seller menu again in that reply.
+- Messages may be automatic transcripts of voice notes and can be garbled. If a transcript makes no sense, say you could not catch it and ask them to say it again or type it.`;
 
 function dynamicContext(ctx: ToolContext, lang: Lang, state: ConversationState): string {
   const now = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" });

@@ -446,7 +446,7 @@ async function processMessage(admin: SupabaseClient, msg: InboundMessage, stored
         } else if (msg.kind === 'audio') {
             const transcript = await transcribe(msg.media?.urls ?? (msg.media?.url ? [msg.media.url] : []), lang);
             if (!transcript) {
-                replies.push({ text: tr(lang, 'cantOpenMedia') });
+                replies.push({ text: tr(lang, 'voiceFailed') });
                 await sendAll(profile.id);
                 await finish(admin, phone, state, storedId, replies, 'audio_unreadable');
                 return;
