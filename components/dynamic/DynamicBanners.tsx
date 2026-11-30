@@ -43,6 +43,15 @@ interface TranslatedBanner extends Banner {
   translatedSubtitle?: string;
 }
 
+// Owner's request (Nov 2026): taller than the first 140dp version, and the
+// WHOLE image visible. The real banner art is square or portrait (1024x1024,
+// 1536x1724), so a wide, cropped strip cut off faces and text. Images are now
+// shown uncropped (contain) over a blurred copy of themselves, in a box that is
+// 230dp by default. home_sections.config.height changes it from the database.
+const DEFAULT_BANNER_HEIGHT = 230;
+const MIN_BANNER_HEIGHT = 96;
+const MAX_BANNER_HEIGHT = 360;
+
 interface DynamicBannersProps {
   config?: {
     auto_scroll?: boolean;
@@ -64,14 +73,15 @@ export function DynamicBanners({ config, userType }: DynamicBannersProps) {
 
   const defaultConfig = {
     interval: 4000,
-    height: 140, // short banner so the category grid and sellers stay in view
+    height: DEFAULT_BANNER_HEIGHT,
     show_indicators: true,
     auto_scroll: true,
     ...config,
   };
-  // Product owner's choice: the top banner is a moving carousel. It still waits
-  // at least 4s per slide (time to read), pauses while touched, off screen or
-  // in the background, and stays still under the phone's Reduce Motion setting.
+  // Product owner's choice: the top banner changes by itself. It waits at least
+  // 4s per slide (time to read) and pauses while touched, off screen or in the
+  // background. Under the phone's Reduce Motion / Remove animations setting it
+  // still changes, but jumps to the next banner without sliding.
   const reducedMotion = useReducedMotion();
   const slideMs = Math.max(4000, Number(defaultConfig.interval) || 4000);
   const scrollRef = useRef<ScrollView>(null);
@@ -89,8 +99,10 @@ export function DynamicBanners({ config, userType }: DynamicBannersProps) {
     const sub = AppState.addEventListener('change', (state) => setAppActive(state === 'active'));
     return () => sub.remove();
   }, []);
-  // Calm, short banners (DESIGN.md): never taller than 140dp, whatever the DB config says.
-  defaultConfig.height = Math.min(140, Math.max(96, Number(defaultConfig.height) || 140));
+  defaultConfig.height = Math.min(
+    MAX_BANNER_HEIGHT,
+    Math.max(MIN_BANNER_HEIGHT, Number(defaultConfig.height) || DEFAULT_BANNER_HEIGHT)
+  );
   const bannerWidth = width - 2 * SPACE.lg; // same 16dp page edge as every Home section
 
   useEffect(() => {
@@ -273,17 +285,17 @@ export function DynamicBanners({ config, userType }: DynamicBannersProps) {
     : banners.map(b => ({ ...b, translatedTitle: b.title, translatedSubtitle: b.subtitle }));
 
   const bannerCount = displayBanners.length;
-  const autoplay = !!defaultConfig.auto_scroll && bannerCount > 1 && !reducedMotion && focused && appActive && !touching;
+  const autoplay = !!defaultConfig.auto_scroll && bannerCount > 1 && focused && appActive && !touching;
   useEffect(() => {
     if (!autoplay) return;
     const timer = setInterval(() => {
       const next = (indexRef.current + 1) % bannerCount;
       indexRef.current = next;
       setCurrentIndex(next);
-      scrollRef.current?.scrollTo({ x: next * bannerWidth, animated: true });
+      scrollRef.current?.scrollTo({ x: next * bannerWidth, animated: !reducedMotion });
     }, slideMs);
     return () => clearInterval(timer);
-  }, [autoplay, bannerCount, bannerWidth, slideMs]);
+  }, [autoplay, bannerCount, bannerWidth, slideMs, reducedMotion]);
   // Nothing while loading, and nothing when there are no banners or the request
   // failed: banners are optional, so they never hold a spinner on Home.
   if (displayBanners.length === 0) {
@@ -319,10 +331,20 @@ export function DynamicBanners({ config, userType }: DynamicBannersProps) {
               accessibilityRole={banner.action_type && banner.action_type !== 'none' ? 'button' : 'image'}
               accessibilityLabel={banner.translatedTitle || banner.title}
             >
+              {/* Blurred copy fills the sides, the sharp image is shown whole on top. */}
+              <Image
+                source={{ uri: banner.image_url }}
+                style={[StyleSheet.absoluteFill, styles.bannerImage]}
+                resizeMode="cover"
+                blurRadius={24}
+                accessibilityElementsHidden
+                importantForAccessibility="no"
+              />
+              <View style={[StyleSheet.absoluteFill, styles.bannerFill]} />
               <Image
                 source={{ uri: banner.image_url }}
                 style={[styles.bannerImage, { height: defaultConfig.height }]}
-                resizeMode="cover"
+                resizeMode="contain"
               />
               {(banner.translatedTitle || banner.translatedSubtitle) && (
                 <View style={styles.textOverlay}>
@@ -374,6 +396,10 @@ const styles = StyleSheet.create({
   },
   bannerImage: {
     width: '100%',
+  },
+  // Softens the blurred copy so the sharp image stands out.
+  bannerFill: {
+    backgroundColor: 'rgba(255, 248, 240, 0.35)',
   },
   textOverlay: {
     position: 'absolute',

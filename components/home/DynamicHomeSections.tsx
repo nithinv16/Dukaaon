@@ -42,6 +42,7 @@ interface HomeSection {
     interval?: number;
     show_product_count?: boolean;
     show_indicators?: boolean;
+    height?: number;
   };
 }
 
@@ -347,6 +348,7 @@ export function DynamicHomeSections({ userId: propUserId }: DynamicHomeSectionsP
             config={{
               auto_scroll: config.auto_scroll !== false,
               interval: config.interval || 4000,
+              height: config.height,
               show_indicators: config.show_indicators !== false,
             }}
           />
