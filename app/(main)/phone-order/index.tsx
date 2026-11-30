@@ -136,7 +136,7 @@ export default function PhoneOrder() {
     return translations[key] || PHONE_ORDER_TEXTS[key];
   };
   const insets = useEdgeToEdge({ statusBarStyle: 'dark' });
-  const { aiMode } = useLocalSearchParams<{ aiMode?: string }>();
+  const { aiMode, skipIntro } = useLocalSearchParams<{ aiMode?: string; skipIntro?: string }>();
 
   // Add validation to prevent ReferenceError
   if (!router || typeof router !== 'object') {
@@ -285,6 +285,12 @@ export default function PhoneOrder() {
   // forever on the JS thread and made budget phones stutter. See DESIGN.md.)
   // Handle aiMode URL parameter - start magical intro animation
   useEffect(() => {
+    if (aiMode === 'true' && !isAIMode && skipIntro === 'true') {
+      // One-tap Dai from the bottom bar: open the chat at once. The intro plays a
+      // video that is not preloaded on a tap, which kept people waiting ~10 s.
+      setIsAIMode(true);
+      return;
+    }
     if (aiMode === 'true' && !isAIMode) {
       console.log('[PhoneOrder] AI mode enabled - starting magical transition');
       console.log('[PhoneOrder] Current video URL state:', videoUrl);

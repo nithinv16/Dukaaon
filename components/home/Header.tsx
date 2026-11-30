@@ -29,6 +29,7 @@ const HEADER_TEXTS = {
   loading: 'Loading...',
   shopName: 'Shop Name',
   cart: 'Cart',
+  callToOrder: 'Call to Order',
   refreshLocation: 'Tap to refresh your location',
   locationNotFound: 'Location not found. Tap to try again',
 };
@@ -220,6 +221,17 @@ export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSea
           accessibilityRole="image"
           accessibilityLabel="dukaaOn"
         />
+
+        {/* Call to Order moved here from the bottom bar (owner decision): opens the call / WhatsApp screen. */}
+        <Pressable
+          style={styles.roundButton}
+          android_ripple={{ color: SF.cream2 }}
+          onPress={() => router.push('/(main)/phone-order?aiMode=false')}
+          accessibilityRole="button"
+          accessibilityLabel={translations.callToOrder}
+        >
+          <MaterialCommunityIcons name="phone-outline" size={26} color={SF.cocoa} />
+        </Pressable>
 
         <View style={styles.cartWrap}>
           <Pressable

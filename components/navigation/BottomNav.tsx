@@ -5,9 +5,6 @@ import { Surface } from 'react-native-paper';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useInstantTranslation } from '../../hooks/useInstantTranslation';
 import * as Haptics from 'expo-haptics';
-import { Video, AVPlaybackStatus } from 'expo-av';
-import { supabase } from '../../services/supabase/supabase';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { ActiveOrderTracker } from './ActiveOrderTracker';
 import { useCartStore } from '../../store/cart';
 import { useAuthStore } from '../../store/auth';
@@ -15,19 +12,6 @@ import { BlurView } from 'expo-blur';
 import { SF } from '../../constants/shopfront';
 import { CartBar, CART_BAR_HEIGHT } from '../shopfront/CartBar';
 import { useBottomNav } from '../../contexts/BottomNavContext';
-import { useReducedMotion } from '../../hooks/useReducedMotion';
-
-// No hardcoded fallback video URL.
-//
-// This module previously carried a Supabase Storage *signed* URL whose token was
-// valid until 2030-12-05. A signed URL is a bearer credential: anyone who pulled
-// it out of the APK could read that private bucket object for five years. The
-// transition video is cosmetic, so the correct degradation when the lookup fails
-// is no video rather than a committed credential.
-//
-// `videoUrl` is therefore nullable and starts null, matching what the
-// phone-order screen already does. The preload <Video> only mounts once a URL
-// has actually been resolved from the `ai_transition_video` table.
 
 // Safe router hook with validation
 const useSafeRouter = () => {
@@ -205,9 +189,10 @@ const ORIGINAL_TEXTS = {
   stockSharing: 'Stock Sharing',
   loans: 'Loans',
   profile: 'Profile',
-  callToOrder: 'Call to Order',
-  aiMode: 'AI Mode',
+  chatWithDai: 'Chat with Dai',
 };
+// The assistant's name is never translated (names rule); it is the same in every language.
+const DAI_NAME = 'Dai';
 
 type NavTranslations = typeof ORIGINAL_TEXTS;
 type SafeRouter = ReturnType<typeof useSafeRouter>;
@@ -286,213 +271,46 @@ function NavItem({
 }
 
 /**
- * Centre "Call to Order" button.
- * - Tap: opens the phone-order screen (main action).
- * - Press and hold for 1 second: opens AI mode (kept from the earlier design).
- * The icon and label are static; the previous 3-second icon/label flip was removed.
- * Module scope so its hooks/timers are not recreated on every BottomNav render.
+ * Centre Dai button (owner decision, Nov 2026): one tap opens Dai. The phone call
+ * moved to the Home header, next to the cart. Dai's intro and video are played by
+ * the phone-order screen itself (it fetches the transition video if it is not cached).
+ * Module scope so it is not recreated on every BottomNav render.
  */
-function PhoneOrderButton({
+function DaiButton({
   isActive,
-  videoUrl,
   router,
   bottomOffset,
   label,
 }: {
   label: string;
   isActive: boolean;
-  videoUrl: string | null;
   router: SafeRouter;
   bottomOffset: number;
 }) {
-  const [isLongPressing, setIsLongPressing] = useState(false);
-  const [isPreloadingVideo, setIsPreloadingVideo] = useState(false);
-  const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const progressAnim = useRef(new Animated.Value(0)).current;
-  const pulseAnim = useRef(new Animated.Value(1)).current;
-  const preloadVideoRef = useRef<Video>(null);
-  const hasLongPressed = useRef(false); // long press completed
-  const reduceMotion = useReducedMotion();
-  const wasQuickTap = useRef(false); // tap already navigated; stop the timer path
-
-  useEffect(() => () => {
-    if (longPressTimer.current) clearTimeout(longPressTimer.current);
-  }, []);
-
-  // Pulse only while the user is holding the button (feedback for their own action).
-  // Under Reduce Motion the button stays still; the colour change and haptics remain.
-  useEffect(() => {
-    if (isLongPressing && !reduceMotion) {
-      const loop = Animated.loop(
-        Animated.sequence([
-          Animated.timing(pulseAnim, { toValue: 1.15, duration: 300, useNativeDriver: true }),
-          Animated.timing(pulseAnim, { toValue: 1, duration: 300, useNativeDriver: true }),
-        ])
-      );
-      loop.start();
-      return () => loop.stop();
-    }
-    pulseAnim.setValue(1);
-    return undefined;
-  }, [isLongPressing, reduceMotion, pulseAnim]);
-
-  const triggerAITransition = () => {
-    if (wasQuickTap.current) {
-      wasQuickTap.current = false;
-      return;
-    }
-    router.push('/(main)/phone-order?aiMode=true');
-    setTimeout(() => setIsPreloadingVideo(false), 500);
-  };
-
-  const handlePhonePress = () => {
-    if (hasLongPressed.current) {
-      hasLongPressed.current = false;
-      wasQuickTap.current = false;
-      return;
-    }
-    wasQuickTap.current = true;
-    if (longPressTimer.current) {
-      clearTimeout(longPressTimer.current);
-      longPressTimer.current = null;
-    }
-    setIsLongPressing(false);
-    setIsPreloadingVideo(false);
-    progressAnim.setValue(0);
+  const openDai = () => {
     try {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     } catch (e) {
       // Haptics not available
     }
-    router.push('/(main)/phone-order?aiMode=false');
+    router.push('/(main)/phone-order?aiMode=true&skipIntro=true');
   };
-
-  const handleLongPressStart = async () => {
-    hasLongPressed.current = false;
-    wasQuickTap.current = false;
-    setIsLongPressing(true);
-    setIsPreloadingVideo(true);
-    progressAnim.setValue(0);
-
-    try {
-      // Only cache a URL that actually came from the database.
-      if (videoUrl) {
-        await AsyncStorage.setItem('ai_transition_video_url', videoUrl);
-        await AsyncStorage.setItem('ai_transition_video_preloaded', 'false');
-      }
-    } catch (err) {
-      console.log('[BottomNav] Failed to store video URL:', err);
-    }
-
-    Animated.timing(progressAnim, {
-      toValue: 1,
-      duration: 1000,
-      useNativeDriver: false,
-      easing: Easing.linear,
-    }).start();
-
-    try {
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    } catch (e) { }
-
-    longPressTimer.current = setTimeout(async () => {
-      try {
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      } catch (e) { }
-      hasLongPressed.current = true;
-      setIsLongPressing(false);
-
-      const preloaded = await AsyncStorage.getItem('ai_transition_video_preloaded');
-      if (preloaded !== 'true' && preloadVideoRef.current) {
-        let attempts = 0;
-        const checkPreload = setInterval(async () => {
-          attempts++;
-          const status = await AsyncStorage.getItem('ai_transition_video_preloaded');
-          if (status === 'true' || attempts >= 10) {
-            clearInterval(checkPreload);
-            triggerAITransition();
-          }
-        }, 50);
-      } else {
-        triggerAITransition();
-      }
-    }, 1000);
-  };
-
-  const handleLongPressEnd = () => {
-    setIsLongPressing(false);
-    setIsPreloadingVideo(false);
-    progressAnim.setValue(0);
-    if (longPressTimer.current) {
-      clearTimeout(longPressTimer.current);
-      longPressTimer.current = null;
-    }
-  };
-
-  const progressRotate = progressAnim.interpolate({
-    inputRange: [0, 1],
-    outputRange: ['0deg', '360deg'],
-  });
 
   return (
-    <>
-      <View style={[styles.callButtonContainer, { bottom: bottomOffset }]} pointerEvents="box-none">
-        <Pressable
-          onPress={handlePhonePress}
-          onPressIn={handleLongPressStart}
-          onPressOut={handleLongPressEnd}
-          accessibilityRole="button"
-          accessibilityLabel={label}
-          hitSlop={6}
-        >
-          <Surface style={[styles.callButtonSurface, isActive && styles.callButtonSurfaceActive]}>
-            {isLongPressing && (
-              <Animated.View style={[styles.progressRing, { transform: [{ rotate: progressRotate }] }]}>
-                <View style={styles.progressArc} />
-              </Animated.View>
-            )}
-            <Animated.View
-              style={[
-                styles.callButtonInner,
-                { backgroundColor: isLongPressing ? SF.save : SF.saffron },
-                { transform: [{ scale: pulseAnim }] },
-              ]}
-            >
-              <MaterialCommunityIcons name={isLongPressing ? 'robot' : 'phone'} size={30} color={isLongPressing ? SF.paper : SF.cocoa} />
-            </Animated.View>
-          </Surface>
-        </Pressable>
-      </View>
-
-      {/* Hidden Video for preloading the AI transition while the user holds the button.
-          Guarded on videoUrl: it is null until the ai_transition_video lookup resolves. */}
-      {isPreloadingVideo && videoUrl && (
-        <Video
-          ref={preloadVideoRef}
-          source={{ uri: videoUrl }}
-          style={{ width: 0, height: 0, opacity: 0 }}
-          shouldPlay={false}
-          isMuted={true}
-          onPlaybackStatusUpdate={async (status: AVPlaybackStatus) => {
-            if (status.isLoaded && !status.isBuffering) {
-              try {
-                await AsyncStorage.setItem('ai_transition_video_preloaded', 'true');
-              } catch (err) { }
-            }
-          }}
-          onReadyForDisplay={async () => {
-            try {
-              await AsyncStorage.setItem('ai_transition_video_preloaded', 'true');
-            } catch (err) { }
-          }}
-          onLoad={(status) => {
-            if (status.isLoaded) {
-              AsyncStorage.setItem('ai_transition_video_preloaded', 'true').catch(() => { });
-            }
-          }}
-        />
-      )}
-    </>
+    <View style={[styles.callButtonContainer, { bottom: bottomOffset }]} pointerEvents="box-none">
+      <Pressable
+        onPress={openDai}
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        hitSlop={6}
+      >
+        <Surface style={[styles.callButtonSurface, isActive && styles.callButtonSurfaceActive]}>
+          <View style={[styles.callButtonInner, { backgroundColor: SF.saffron }]}>
+            <MaterialCommunityIcons name="robot-happy-outline" size={32} color={SF.cocoa} />
+          </View>
+        </Surface>
+      </Pressable>
+    </View>
   );
 }
 
@@ -524,35 +342,6 @@ export function BottomNav({ isVisible = true }: { isVisible?: boolean }) {
       cart.loadCart().catch((err) => console.log('[BottomNav] loadCart failed:', err));
     }
   }, [userId]);
-
-  // Video URL for the AI-mode transition, fetched once.
-  const [videoUrl, setVideoUrl] = useState<string | null>(null);
-  const videoUrlFetchedRef = useRef(false);
-
-  useEffect(() => {
-    if (videoUrlFetchedRef.current) return;
-    videoUrlFetchedRef.current = true;
-
-    const fetchVideoUrl = async () => {
-      try {
-        const { data, error } = await supabase
-          .from('ai_transition_video')
-          .select('video_url')
-          .limit(1);
-        if (error) {
-          console.log('[BottomNav] Error fetching video URL:', error.message);
-          return;
-        }
-        const videoData = Array.isArray(data) && data.length > 0 ? data[0] : null;
-        if (videoData?.video_url && typeof videoData.video_url === 'string' && videoData.video_url.trim() !== '') {
-          setVideoUrl(videoData.video_url);
-        }
-      } catch (err) {
-        console.log('[BottomNav] Failed to fetch video URL:', err);
-      }
-    };
-    fetchVideoUrl();
-  }, []);
 
   // Tracker visibility is still reported for any listener that wants it.
   useEffect(() => {
@@ -671,18 +460,18 @@ export function BottomNav({ isVisible = true }: { isVisible?: boolean }) {
             onPress={() => go('/(main)/stock')}
           />
 
-          {/* Middle slot: label for the floating call button; tapping it does the same as the button */}
+          {/* Middle slot: label for the floating Dai button; tapping it does the same as the button */}
           <Pressable
             style={styles.middleSpace}
-            onPress={() => router.push('/(main)/phone-order?aiMode=false')}
+            onPress={() => router.push('/(main)/phone-order?aiMode=true&skipIntro=true')}
             accessibilityRole="button"
-            accessibilityLabel={translations.callToOrder}
+            accessibilityLabel={translations.chatWithDai}
           >
             <Text
               style={[styles.callButtonLabel, isPhoneOrderActive && styles.activeNavText]}
-              numberOfLines={2}
+              numberOfLines={1}
             >
-              {translations.callToOrder}
+              {DAI_NAME}
             </Text>
           </Pressable>
 
@@ -707,12 +496,11 @@ export function BottomNav({ isVisible = true }: { isVisible?: boolean }) {
         style={[StyleSheet.absoluteFill, { transform: [{ translateY }], opacity }]}
         pointerEvents={isVisible ? 'box-none' : 'none'}
       >
-        <PhoneOrderButton
+        <DaiButton
           isActive={isPhoneOrderActive}
-          videoUrl={videoUrl}
           router={router}
           bottomOffset={callButtonBottom}
-          label={translations.callToOrder}
+          label={translations.chatWithDai}
         />
       </Animated.View>
     </View>
@@ -849,21 +637,5 @@ const styles = StyleSheet.create({
     borderRadius: 28,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  progressRing: {
-    position: 'absolute',
-    width: 74,
-    height: 74,
-    borderRadius: 37,
-    borderWidth: 3,
-    borderColor: 'transparent',
-    borderTopColor: SF.save,
-    borderRightColor: SF.save,
-    top: -8,
-    left: -8,
-  },
-  progressArc: {
-    width: '100%',
-    height: '100%',
   },
 });
