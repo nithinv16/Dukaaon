@@ -12,6 +12,7 @@ import { useAuthStore } from '../../store/auth';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import envConfig from '../../config/environment';
 import { useInstantTranslation } from '../../hooks/useInstantTranslation';
+import { isRetailerDetailsComplete, isSellerDetailsComplete, isSellerRole, roleForLogin } from '../../utils/loginRole';
 import { userFacingError, withTimeout } from '../../utils/userFacingError';
 import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
 import { DisplayText } from '../../components/shopfront/DisplayText';
@@ -253,69 +254,42 @@ export default function OTP() {
     } else {
       console.log('Profile already exists:', existingProfile);
 
-      // CHECK IF USER CHANGED ROLE AND IF KYC IS INCOMPLETE
-      // Allow role change only if KYC is not completed
-      const existingRole = existingProfile.role;
+      // The role can be changed on the login screen only until the person has
+      // completed their details (owner decision). After that the saved role wins
+      // and they go to their own home page, with no message.
+      const existingRole = existingProfile.role as string;
       const selectedRole = role as string;
 
       if (existingRole !== selectedRole) {
-        console.log(`User changed role from ${existingRole} to ${selectedRole}. Checking KYC status...`);
-
-        // Check if KYC is completed for the existing role
-        let isKycCompleted = false;
-
-        if (existingRole === 'seller' || existingRole === 'wholesaler') {
-          // Check seller_details table
-          const { data: sellerData, error: sellerError } = await supabase
+        let sellerDetails = null;
+        if (isSellerRole(existingRole)) {
+          const { data } = await supabase
             .from('seller_details')
-            .select('business_name, owner_name, gst_number')
+            .select('business_name, owner_name, seller_type, registration_number, gst_number, address')
             .eq('user_id', verifiedUser.id)
-            .single();
-
-          // KYC is complete if seller_details exists with all required fields
-          isKycCompleted = !sellerError && sellerData &&
-            sellerData.business_name &&
-            sellerData.owner_name &&
-            sellerData.gst_number;
-
-          console.log('Seller KYC completion status:', isKycCompleted);
-        } else if (existingRole === 'retailer') {
-          // Check business_details in profile
-          const hasBusinessDetails = existingProfile.business_details &&
-            typeof existingProfile.business_details === 'object' &&
-            Object.keys(existingProfile.business_details).length > 0 &&
-            existingProfile.business_details.shopName &&
-            existingProfile.business_details.shopName !== 'My Shop' &&
-            existingProfile.business_details.ownerName &&
-            existingProfile.business_details.address &&
-            existingProfile.business_details.address !== 'Address pending';
-
-          isKycCompleted = hasBusinessDetails;
-          console.log('Retailer KYC completion status:', isKycCompleted);
+            .maybeSingle();
+          sellerDetails = data;
         }
 
-        if (!isKycCompleted) {
-          // KYC not completed, allow role change
-          console.log('KYC not completed. Updating role to:', selectedRole);
+        const finalRole = roleForLogin({
+          existingRole,
+          selectedRole,
+          businessDetails: existingProfile.business_details,
+          sellerDetails,
+        });
 
+        if (finalRole !== existingRole) {
+          console.log(`Details not complete: changing role from ${existingRole} to ${finalRole}`);
           const { error: updateError } = await supabase
             .from('profiles')
-            .update({
-              role: selectedRole,
-              updated_at: new Date().toISOString()
-            })
+            .update({ role: finalRole, updated_at: new Date().toISOString() })
             .eq('id', verifiedUser.id);
-
           if (updateError) {
             console.error('Error updating role:', updateError);
-          } else {
-            console.log('Role updated successfully to:', selectedRole);
+            await AsyncStorage.setItem('user_role', existingRole);
           }
         } else {
-          // KYC completed, ignore role change
-          console.log('KYC already completed. Keeping existing role:', existingRole);
-          console.log('User cannot change role after completing KYC');
-          // Update AsyncStorage to reflect the existing role
+          console.log(`Details complete: keeping role ${existingRole} (login picked ${selectedRole})`);
           await AsyncStorage.setItem('user_role', existingRole);
         }
       }
@@ -500,14 +474,8 @@ export default function OTP() {
 
           console.log('Seller details:', sellerData);
 
-          // Check if all required seller details are complete
-          const hasCompleteDetails = sellerData &&
-            sellerData.business_name &&
-            sellerData.owner_name &&
-            sellerData.seller_type &&
-            sellerData.registration_number &&
-            sellerData.gst_number &&
-            sellerData.address;
+          // Check if all required seller details are complete (same rule as the login role check)
+          const hasCompleteDetails = isSellerDetailsComplete(sellerData);
 
           if (hasCompleteDetails) {
             console.log('Seller has complete details, redirecting to wholesaler home');
@@ -526,15 +494,8 @@ export default function OTP() {
         console.log('User is a retailer, checking business details...');
         console.log('Business details from profile:', profile.business_details);
 
-        // Check if business_details exists and has all required fields
-        const hasBusinessDetails = profile.business_details &&
-          typeof profile.business_details === 'object' &&
-          Object.keys(profile.business_details).length > 0 &&
-          profile.business_details.shopName &&
-          profile.business_details.shopName !== 'My Shop' &&
-          profile.business_details.ownerName &&
-          profile.business_details.address &&
-          profile.business_details.address !== 'Address pending';
+        // Same rule as the login role check
+        const hasBusinessDetails = isRetailerDetailsComplete(profile.business_details);
 
         console.log('Has complete business details:', hasBusinessDetails);
 
