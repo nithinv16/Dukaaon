@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { View, Text, StyleSheet, Pressable, Image } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { ActivityIndicator } from 'react-native-paper';
@@ -28,7 +28,6 @@ const HEADER_TEXTS = {
   locationDetected: 'Location detected',
   loading: 'Loading...',
   shopName: 'Shop Name',
-  profile: 'Profile',
   cart: 'Cart',
   refreshLocation: 'Tap to refresh your location',
   locationNotFound: 'Location not found. Tap to try again',
@@ -57,7 +56,6 @@ export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSea
   const [searchQuery, setSearchQuery] = useState('');
   const cartItems = useCartStore(state => state.items);
   const setNearbyWholesalers = useWholesalersStore(state => state.setNearbyWholesalers);
-  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [isLoadingBusinessDetails, setIsLoadingBusinessDetails] = useState(false);
 
   const { t: translations } = useInstantTranslation(HEADER_TEXTS);
@@ -191,106 +189,6 @@ export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSea
     router.push('/(main)/cart');
   };
 
-  // Fetch user avatar from Supabase
-  useEffect(() => {
-    if (user?.id) {
-      fetchUserAvatar();
-    }
-  }, [user?.id, user?.profile_image_url]);
-
-  // Also refresh avatar when component mounts or user changes
-  // OPTIMIZED: Skip fetch if avatar already set and user hasn't changed
-  const lastUserIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    const refreshAvatar = () => {
-      if (!user?.id) return;
-
-      // Skip if same user and avatar already set
-      if (lastUserIdRef.current === user.id && avatarUrl) {
-        return;
-      }
-
-      lastUserIdRef.current = user.id;
-
-      // Check user object first - no need to fetch if already available
-      if (user?.profile_image_url) {
-        setAvatarUrl(user.profile_image_url);
-        return;
-      }
-
-      // Only fetch if avatar not in user object
-      fetchUserAvatar();
-    };
-
-    refreshAvatar();
-  }, [user?.id]); // Only depend on user ID, not entire user object
-
-  // Set up real-time subscription for profile updates
-  useEffect(() => {
-    if (!user?.id) return;
-
-    const subscription = supabase
-      .channel('profile-changes')
-      .on(
-        'postgres_changes',
-        {
-          event: 'UPDATE',
-          schema: 'public',
-          table: 'profiles',
-          filter: `id=eq.${user.id}`,
-        },
-        (payload) => {
-          console.log('Profile updated via real-time:', payload);
-          if (payload.new?.profile_image_url) {
-            setAvatarUrl(payload.new.profile_image_url);
-          }
-        }
-      )
-      .subscribe();
-
-    return () => {
-      subscription.unsubscribe();
-    };
-  }, [user?.id]);
-
-  const fetchUserAvatar = async () => {
-    try {
-      if (!user?.id) return;
-
-      // First check if user object already has profile_image_url
-      if (user?.profile_image_url) {
-        setAvatarUrl(user.profile_image_url);
-        return;
-      }
-
-      // If not in user object, fetch from database (only log in dev mode)
-      const { data, error } = await supabase
-        .from('profiles')
-        .select('profile_image_url')
-        .eq('id', user.id)
-        .single();
-
-      if (error) {
-        if (__DEV__) {
-          console.error('Error fetching avatar from database:', error);
-        }
-        setAvatarUrl(null);
-        return;
-      }
-
-      if (data?.profile_image_url) {
-        setAvatarUrl(data.profile_image_url);
-      } else {
-        setAvatarUrl(null);
-      }
-    } catch (error) {
-      if (__DEV__) {
-        console.error('Error fetching avatar:', error);
-      }
-      setAvatarUrl(null);
-    }
-  };
-
   const shopTitle = !user
     ? translations.loading
     : (authLoading || isLoadingBusinessDetails) && !user.business_details?.shopName
@@ -322,23 +220,6 @@ export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSea
           accessibilityRole="image"
           accessibilityLabel="dukaaOn"
         />
-
-        <Pressable
-          style={styles.roundButton}
-          android_ripple={{ color: SF.cream2 }}
-          onPress={() => {
-            fetchUserAvatar();
-            router.push('/(main)/profile');
-          }}
-          accessibilityRole="button"
-          accessibilityLabel={translations.profile}
-        >
-          {avatarUrl ? (
-            <Image source={{ uri: avatarUrl }} style={styles.avatar} onError={() => setAvatarUrl(null)} />
-          ) : (
-            <MaterialCommunityIcons name="account-outline" size={26} color={SF.cocoa} />
-          )}
-        </Pressable>
 
         <View style={styles.cartWrap}>
           <Pressable
@@ -476,11 +357,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
-  },
-  avatar: {
-    width: MIN_TOUCH,
-    height: MIN_TOUCH,
-    borderRadius: MIN_TOUCH / 2,
   },
   cartWrap: {
     position: 'relative',
