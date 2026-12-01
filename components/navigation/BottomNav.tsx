@@ -191,8 +191,9 @@ const ORIGINAL_TEXTS = {
   profile: 'Profile',
   chatWithDai: 'Chat with Dai',
 };
-// The assistant's name is never translated (names rule); it is the same in every language.
-const DAI_NAME = 'Dai';
+// The assistant's product name is never translated (names rule); the same in every language.
+const DAI_NAME = 'Dai Agent';
+const DAI_INNER_ICON = 'cart-outline' as const;
 
 type NavTranslations = typeof ORIGINAL_TEXTS;
 type SafeRouter = ReturnType<typeof useSafeRouter>;
@@ -311,8 +312,11 @@ function DaiButton({
                 (NN/g: 0 of 107 people), it works combined with a task icon and a label
                 (Google's mic + sparkle study). The "Dai" label sits under the button. */}
             <View style={styles.daiGlyph} importantForAccessibility="no-hide-descendants" accessibilityElementsHidden>
-              <MaterialCommunityIcons name="message-outline" size={32} color={SF.cocoa} />
-              <MaterialCommunityIcons name="star-four-points" size={13} color={SF.cocoa} style={styles.daiSparkle} />
+              <MaterialCommunityIcons name="message-outline" size={34} color={SF.cocoa} />
+              <MaterialCommunityIcons name={DAI_INNER_ICON} size={15} color={SF.cocoa} style={styles.daiInner} />
+              <View style={styles.daiSparkle}>
+                <MaterialCommunityIcons name="star-four-points" size={12} color={SF.cocoa} />
+              </View>
             </View>
           </View>
         </Surface>
@@ -476,7 +480,7 @@ export function BottomNav({ isVisible = true }: { isVisible?: boolean }) {
           >
             <Text
               style={[styles.callButtonLabel, isPhoneOrderActive && styles.activeNavText]}
-              numberOfLines={1}
+              numberOfLines={2}
             >
               {DAI_NAME}
             </Text>
@@ -597,10 +601,13 @@ const styles = StyleSheet.create({
     color: SF.awning,
     fontWeight: '700',
   },
+  // The label sits right under the raised button (which reaches about 20dp into
+  // the bar), not at the bar's bottom edge.
   middleSpace: {
-    width: 80,
+    width: 84,
     alignItems: 'center',
-    justifyContent: 'flex-end',
+    justifyContent: 'flex-start',
+    paddingTop: 22,
     minHeight: 56,
   },
   callButtonLabel: {
@@ -639,16 +646,29 @@ const styles = StyleSheet.create({
     borderColor: SF.cream,
   },
   daiGlyph: {
-    width: 32,
-    height: 32,
+    width: 38,
+    height: 38,
     alignItems: 'center',
     justifyContent: 'center',
   },
   // Centred in the bubble body (the tail makes the body sit slightly high).
+  daiInner: {
+    position: 'absolute',
+    top: 9.5,
+    left: 11.5,
+  },
+  // Sits on the bubble's top-right corner; a saffron ring cuts the outline so
+  // the sparkle reads as its own mark.
   daiSparkle: {
     position: 'absolute',
-    top: 7.5,
-    left: 9.5,
+    top: -2,
+    right: -3,
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    backgroundColor: SF.saffron,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   callButtonInner: {
     width: 56,
