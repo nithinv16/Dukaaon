@@ -180,6 +180,24 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [currentConversationId, setCurrentConversationId] = useState<string | undefined>(conversationId);
+  // The ID in use right now. State updates land after the next render, so a
+  // save straight after making a new ID would still see undefined and fail.
+  const conversationIdRef = useRef<string | undefined>(conversationId);
+  // An ID this screen just made: nothing is saved under it yet, so the prop
+  // echo from the parent must not trigger a history load.
+  const createdConversationIdRef = useRef<string | undefined>(undefined);
+  const setConversation = (id: string | undefined) => {
+    conversationIdRef.current = id;
+    setCurrentConversationId(id);
+  };
+  const ensureConversationId = (): string => {
+    if (conversationIdRef.current) return conversationIdRef.current;
+    const newConversationId = `conv_${Date.now()}_${userId}`;
+    createdConversationIdRef.current = newConversationId;
+    setConversation(newConversationId);
+    onNewConversation?.(newConversationId);
+    return newConversationId;
+  };
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [isModalVisible, setIsModalVisible] = useState(false);
 
@@ -283,8 +301,10 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
 
   useEffect(() => {
     if (conversationId) {
-      setCurrentConversationId(conversationId);
-      loadConversationHistory(conversationId);
+      setConversation(conversationId);
+      if (conversationId !== createdConversationIdRef.current) {
+        loadConversationHistory(conversationId);
+      }
     }
   }, [conversationId]);
 
@@ -342,12 +362,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
   // Save message to database
   const saveMessageToDatabase = async (message: Message) => {
     try {
-      if (!currentConversationId) {
-        // Generate conversation ID if it doesn't exist
-        const newConversationId = `conv_${Date.now()}_${userId}`;
-        setCurrentConversationId(newConversationId);
-        onNewConversation?.(newConversationId);
-      }
+      const convId = ensureConversationId();
 
       // (static import above: dynamic import() failed at runtime with "Requiring unknown module")
 
@@ -373,7 +388,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         metadata: Object.keys(metadata).length > 0 ? metadata : undefined
       };
 
-      await bedrockAIService.saveMessage(currentConversationId!, userId, aiMessage);
+      await bedrockAIService.saveMessage(convId, userId, aiMessage);
       console.log('[AIChatInterface] Saved message to database:', message.role,
         metadata.search_results ? `with ${metadata.search_results.length} search results` : '',
         metadata.order_items ? `and ${metadata.order_items.length} order items` : '');
@@ -403,7 +418,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
   const handleSelectConversation = async (threadId: string) => {
     setShowHistoryModal(false);
     setMessages([]); // Clear current messages
-    setCurrentConversationId(threadId);
+    setConversation(threadId);
     onNewConversation?.(threadId);
     await loadConversationHistory(threadId);
   };
@@ -412,8 +427,9 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
   const handleNewConversation = () => {
     setShowHistoryModal(false);
     const newConvId = `conv_${Date.now()}_${userId}`;
+    createdConversationIdRef.current = newConvId;
     setMessages([]);
-    setCurrentConversationId(newConvId);
+    setConversation(newConvId);
     onNewConversation?.(newConvId);
     console.log('[AIChatInterface] Started new conversation:', newConvId);
   };
@@ -534,7 +550,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
           timestamp: msg.timestamp
         }));
 
-        aiResponse = await reactNativeAIService.sendMessage(aiMessages, userId, currentConversationId);
+        aiResponse = await reactNativeAIService.sendMessage(aiMessages, userId, conversationIdRef.current);
         setIsProcessingImage(false);
       } else {
         // Regular text message
@@ -544,7 +560,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
           timestamp: msg.timestamp
         }));
 
-        aiResponse = await reactNativeAIService.sendMessage(aiMessages, userId, currentConversationId);
+        aiResponse = await reactNativeAIService.sendMessage(aiMessages, userId, conversationIdRef.current);
       }
 
       // Translate AI response content if needed
@@ -684,13 +700,6 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
       }, null, 2));
 
       setMessages(prev => [...prev, aiMessage]);
-
-      // Generate new conversation ID if needed
-      if (!currentConversationId) {
-        const newConversationId = `conv_${Date.now()}_${userId}`;
-        setCurrentConversationId(newConversationId);
-        onNewConversation?.(newConversationId);
-      }
 
       // Save assistant message to database
       await saveMessageToDatabase(aiMessage);
@@ -862,7 +871,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
 
   const startNewConversation = () => {
     setMessages([]);
-    setCurrentConversationId(undefined);
+    setConversation(undefined);
     setSelectedImage(null);
     setSuggestions([
       t('searchForRice'),
