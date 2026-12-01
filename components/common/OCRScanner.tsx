@@ -18,6 +18,8 @@ import GoogleCloudVisionOCRService, { OCRResultWithTranslation } from '../../ser
 import { useTranslation } from '../../contexts/LanguageContext';
 import { AiProxyError } from '../../services/ai/aiProxyClient';
 import { translateNow } from '../../utils/userFacingError';
+import { itemLinesFromText } from '../../utils/searchQuery';
+import { SF } from '../../constants/shopfront';
 
 /**
  * Turn an OCR failure into a message a shopkeeper can act on.
@@ -92,6 +94,8 @@ interface OCRScannerProps {
   iconColor?: string;
   /** Extra touch area around the compact button. */
   hitSlop?: number;
+  /** When the photo is a list of several items: send them all to Dai. */
+  onOrderAllWithDai?: (items: string[]) => void;
 }
 
 const OCRScanner: React.FC<OCRScannerProps> = ({
@@ -106,6 +110,7 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
   hitSlop,
   enableTranslation = true,
   autoTranslate = true,
+  onOrderAllWithDai,
 }) => {
   const { currentLanguage, translate } = useTranslation();
   const { width: screenWidth, height: screenHeight } = Dimensions.get('window');
@@ -114,6 +119,9 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [extractedText, setExtractedText] = useState('');
   const [editableText, setEditableText] = useState('');
+  // One entry per item when the photo is a list ("Sugar 5 kg", "Salt 2 kg").
+  // Only the first line used to be kept; the rest were dropped silently.
+  const [itemLines, setItemLines] = useState<string[]>([]);
   const [ocrResults, setOcrResults] = useState<OCRResponse | null>(null);
   const [selectedLanguage, setSelectedLanguage] = useState<string[]>([]); // Default to automatic detection
   const [translatedText, setTranslatedText] = useState('');
@@ -192,8 +200,12 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
           language: primaryResult.detectedLanguage || 'auto'
         };
         
-        setExtractedText(primaryResult.text);
-        setEditableText(primaryResult.text);
+        const lines = itemLinesFromText(searchResults.map(r => r.text));
+        const allText = lines.length > 0 ? lines.join('\n') : primaryResult.text;
+        result.extractedText = allText;
+        setItemLines(lines);
+        setExtractedText(allText);
+        setEditableText(allText);
         setOcrResults(result);
         setNeedsTranslation(primaryResult.needsTranslation);
         
@@ -283,8 +295,10 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
       }
       
       if (ocrResults && ocrResults.length > 0) {
-        // Use the first (and typically only) result's text directly
-        const extractedText = ocrResults[0].text.trim();
+        // Every line of every result, so a list keeps all its items.
+        const lines = itemLinesFromText(ocrResults.map(r => r.text));
+        setItemLines(lines);
+        const extractedText = lines.length > 0 ? lines.join('\n') : ocrResults[0].text.trim();
         // Extract detected language from OCR results if available
         const detectedLanguage = ocrResults[0]?.detectedLanguage || 
           (selectedLanguage.length > 0 ? selectedLanguage[0] : 'auto');
@@ -470,10 +484,24 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
     }
   };
 
+  const isList = itemLines.length > 1;
+
+  const searchOneItem = async (line: string) => {
+    await handleSmartSearch(line, ocrResults?.language || 'auto');
+    closeModal();
+  };
+
+  const orderAllWithDai = () => {
+    const items = itemLines;
+    closeModal();
+    onOrderAllWithDai?.(items);
+  };
+
   const closeModal = () => {
     setIsModalVisible(false);
     setExtractedText('');
     setEditableText('');
+    setItemLines([]);
     setOcrResults(null);
     setTranslatedText('');
     setShowTranslation(false);
@@ -664,7 +692,7 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                       )}
                       
                       {/* Show info when no translation is needed */}
-                      {enableTranslation && !needsTranslation && (
+                      {enableTranslation && !needsTranslation && !isList && (
                         <View style={styles.noTranslationInfo}>
                           <View style={styles.languageMatchInfo}>
                             <Ionicons name="checkmark-circle" size={16} color="#4CAF50" />
@@ -675,6 +703,25 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                         </View>
                       )}
                       
+                      {isList ? (
+                        <View>
+                          <Text style={styles.listTitle}>{translateNow('Tap an item to search for it:')}</Text>
+                          {itemLines.map((line, i) => (
+                            <TouchableOpacity
+                              key={`${i}-${line}`}
+                              style={styles.listItem}
+                              onPress={() => searchOneItem(line)}
+                              accessibilityRole="button"
+                              accessibilityLabel={`${translateNow('Search')}: ${line}`}
+                            >
+                              <MaterialCommunityIcons name="magnify" size={22} color={SF.awning} />
+                              <Text style={styles.listItemText} numberOfLines={2}>{line}</Text>
+                              <MaterialCommunityIcons name="chevron-right" size={22} color={SF.ink2} />
+                            </TouchableOpacity>
+                          ))}
+                        </View>
+                      ) : (
+                      <>
                       <Text style={styles.instructionText}>
                         Review and edit the extracted text before searching:
                       </Text>
@@ -690,6 +737,8 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                           textAlignVertical="top"
                         />
                       </View>
+                      </>
+                      )}
                       
                       {/* Translation Results */}
                       {showTranslation && translatedText && (
@@ -710,6 +759,17 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                       )}
                     </ScrollView>
                     
+                    {isList && onOrderAllWithDai && (
+                      <TouchableOpacity
+                        style={styles.daiAllButton}
+                        onPress={orderAllWithDai}
+                        accessibilityRole="button"
+                        accessibilityLabel={translateNow('Order all with Dai Agent')}
+                      >
+                        <MaterialCommunityIcons name="message-outline" size={22} color={SF.cocoa} />
+                        <Text style={styles.daiAllText}>{translateNow('Order all with Dai Agent')}</Text>
+                      </TouchableOpacity>
+                    )}
                     <View style={styles.actionButtons}>
                       <Button
                         mode="outlined"
@@ -719,7 +779,7 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                         Cancel
                       </Button>
                       
-                      {onSearchResult && (
+                      {onSearchResult && !isList && (
                         <Button
                           mode="contained"
                           onPress={handleSearch}
@@ -743,6 +803,47 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
 };
 
 const createStyles = (screenWidth: number, screenHeight: number) => StyleSheet.create({
+  listTitle: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: SF.ink,
+    marginBottom: 10,
+  },
+  listItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 52,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(46, 33, 29, 0.14)',
+    backgroundColor: SF.paper,
+  },
+  listItemText: {
+    flex: 1,
+    marginHorizontal: 10,
+    fontSize: 16,
+    color: SF.ink,
+  },
+  daiAllButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 52,
+    marginTop: 4,
+    marginBottom: 10,
+    paddingHorizontal: 14,
+    borderRadius: 26,
+    backgroundColor: SF.saffron,
+  },
+  daiAllText: {
+    marginLeft: 8,
+    fontSize: 16,
+    fontWeight: '700',
+    color: SF.cocoa,
+  },
   ocrButton: {
     flexDirection: 'row',
     alignItems: 'center',

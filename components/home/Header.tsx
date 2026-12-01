@@ -326,6 +326,11 @@ export function Header({ user, onVoiceSearchResult, onVoiceOrderResult, onOCRSea
               iconColor={SF.awning}
               hitSlop={4}
               style={[styles.well, styles.wellGap]}
+              onOrderAllWithDai={(items) =>
+                router.push(
+                  `/(main)/phone-order?aiMode=true&skipIntro=true&prefill=${encodeURIComponent(items.join(', '))}`
+                )
+              }
             />
           </>
         )}

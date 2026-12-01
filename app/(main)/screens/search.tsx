@@ -8,6 +8,7 @@ import { PRODUCT_CATEGORIES } from '../../../constants/categories';
 import { useCartStore } from '../../../store/cart';
 import { useLocationStore } from '../../../store/location';
 import { expandSearchQuery } from '../../../services/productSearchService';
+import { productTermsFromQuery } from '../../../utils/searchQuery';
 import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
 import { userFacingError, withTimeout } from '../../../utils/userFacingError';
 import { warningHaptic } from '../../../utils/haptics';
@@ -436,10 +437,14 @@ export default function Search() {
         const v = q.trim();
         if (v && !queryVariants.some(x => x.toLowerCase() === v.toLowerCase())) queryVariants.push(v);
       };
+      // Search matches every word, so "Sugar 5 kg" found nothing: search the
+      // product words only ("Sugar"); the full text is still tried after them.
+      const productTerms = productTermsFromQuery(searchQueryInEnglish);
+      pushVariant(productTerms);
+      expandSearchQuery(productTerms).slice(1).forEach(pushVariant);
       pushVariant(searchQueryInEnglish);
-      expandSearchQuery(searchQueryInEnglish).slice(1).forEach(pushVariant);
       if (searchQueryInEnglish.trim().toLowerCase() !== query.trim().toLowerCase()) {
-        expandSearchQuery(query).forEach(pushVariant);
+        expandSearchQuery(productTermsFromQuery(query)).forEach(pushVariant);
       }
       const variantsToRun = queryVariants.slice(0, 3);
 

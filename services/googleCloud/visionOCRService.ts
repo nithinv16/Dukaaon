@@ -41,6 +41,14 @@ interface OCRResultWithTranslation extends OCRResult {
 }
 
 
+/** Resize keeping the photo's shape (width AND height stretched it to a square). */
+function fitLongSide(width?: number, height?: number, max = 2000): { width: number } | { height: number } {
+  const w = width || max;
+  const h = height || max;
+  return w >= h ? { width: Math.min(w, max) } : { height: Math.min(h, max) };
+}
+
+
 /**
  * OCR via the `ai-ocr` edge function (AWS Textract).
  *
@@ -94,8 +102,9 @@ export class GoogleCloudVisionOCRService {
 
       const result = await ImagePicker.launchCameraAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
-        allowsEditing: true,
-        aspect: [4, 3],
+        // No crop screen: it was an extra step older users did not understand,
+        // and a list photo should be read whole.
+        allowsEditing: false,
         quality: 0.8,
       });
 
@@ -105,7 +114,7 @@ export class GoogleCloudVisionOCRService {
         // Resize the image
         const manipulatedImage = await ImageManipulator.manipulateAsync(
           asset.uri,
-          [{ resize: { width: 2000, height: 2000 } }],
+          [{ resize: fitLongSide(asset.width, asset.height, 2000) }],
           { compress: 0.8, format: ImageManipulator.SaveFormat.JPEG }
         );
         
@@ -135,8 +144,9 @@ export class GoogleCloudVisionOCRService {
 
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
-        allowsEditing: true,
-        aspect: [4, 3],
+        // No crop screen: it was an extra step older users did not understand,
+        // and a list photo should be read whole.
+        allowsEditing: false,
         quality: 0.8,
       });
 
@@ -146,7 +156,7 @@ export class GoogleCloudVisionOCRService {
         // Resize the image
         const manipulatedImage = await ImageManipulator.manipulateAsync(
           asset.uri,
-          [{ resize: { width: 2000, height: 2000 } }],
+          [{ resize: fitLongSide(asset.width, asset.height, 2000) }],
           { compress: 0.8, format: ImageManipulator.SaveFormat.JPEG }
         );
         

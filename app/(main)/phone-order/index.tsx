@@ -136,7 +136,8 @@ export default function PhoneOrder() {
     return translations[key] || PHONE_ORDER_TEXTS[key];
   };
   const insets = useEdgeToEdge({ statusBarStyle: 'dark' });
-  const { aiMode, skipIntro } = useLocalSearchParams<{ aiMode?: string; skipIntro?: string }>();
+  // prefill: items from a photo of a list (Home Scan, "Order all with Dai Agent").
+  const { aiMode, skipIntro, prefill } = useLocalSearchParams<{ aiMode?: string; skipIntro?: string; prefill?: string }>();
 
   // Add validation to prevent ReferenceError
   if (!router || typeof router !== 'object') {
@@ -793,6 +794,7 @@ export default function PhoneOrder() {
         <AIChatInterface
           userId={userId}
           conversationId={conversationId}
+          initialInput={typeof prefill === 'string' ? prefill : undefined}
           onNewConversation={(newConvId) => {
             console.log('New conversation started:', newConvId);
             setConversationId(newConvId);

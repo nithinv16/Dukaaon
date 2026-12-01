@@ -103,6 +103,7 @@ const VOICE_TEXTS = {
   language: 'Language:',
   cancel: 'Cancel',
   stop: 'Stop',
+  tryAgain: 'Try again',
   ok: 'OK',
   openSettings: 'Open Settings',
   notAvailable: 'Voice search is not available right now. Please type your search.',
@@ -395,7 +396,9 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
         },
         // onError callback
         (error) => {
-          console.error('Speech recognition error:', error);
+          // Expected (silence, noise, "7/No match"): warn, so dev builds do not
+          // show the raw error bar; the dialog already says "Could not hear you".
+          console.warn('Speech recognition error:', error);
           setProcessingStep('Recognition failed');
           setIsListening(false);
           stopPulseAnimation();
@@ -739,6 +742,26 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
     }
   };
 
+  // After "Could not hear you" the dialog offered only Cancel; let people speak again.
+  const failedStatus = processingStep ? statusKeyFor(processingStep) : null;
+  const canRetry =
+    !isListening && (failedStatus === 'couldNotHear' || failedStatus === 'didNotHear' || failedStatus === 'couldNotUnderstand');
+
+  // The old recognizer can still report a late error ("11/Didn't understand")
+  // just after a restart, which flipped the dialog back to "Could not hear you"
+  // while the mic was listening. Shut it down and let that event pass first.
+  const retryVoiceSearch = async () => {
+    if (Platform.OS !== 'web') {
+      try {
+        await voiceService.cancel();
+      } catch (error) {
+        console.log('Error cancelling before retry:', error);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    }
+    await startVoiceSearch();
+  };
+
   const cancelVoiceSearch = async () => {
     if (Platform.OS === 'web' && SpeechRecognition) {
       try {
@@ -945,6 +968,19 @@ const EnhancedVoiceSearch: React.FC<VoiceSearchProps> = ({
                 >
                   {vt.cancel}
                 </Button>
+                {canRetry && (
+                  <Button
+                    mode="contained"
+                    onPress={retryVoiceSearch}
+                    style={styles.stopButton}
+                    contentStyle={styles.modalButtonContent}
+                    labelStyle={styles.modalButtonLabel}
+                    buttonColor="#B35400"
+                    icon="microphone"
+                  >
+                    {vt.tryAgain}
+                  </Button>
+                )}
                 {isListening && (
                   <Button
                     mode="contained"

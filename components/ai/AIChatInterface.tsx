@@ -72,6 +72,8 @@ interface AIChatInterfaceProps {
   placeholder?: string;
   showVoiceButton?: boolean;
   compact?: boolean;
+  /** Text put in the message box on open (not sent): the user checks it and taps Send. */
+  initialInput?: string;
 }
 
 // UI text (translated through useInstantTranslation; bundled in constants/translations/assist.ts)
@@ -168,7 +170,8 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
   style,
   placeholder,
   showVoiceButton = true,
-  compact = false
+  compact = false,
+  initialInput,
 }) => {
   const { currentLanguage } = useLanguage();
 
@@ -177,6 +180,10 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [inputText, setInputText] = useState('');
+  // A list sent from photo search lands in the box; the user reviews it and taps Send.
+  useEffect(() => {
+    if (initialInput && initialInput.trim()) setInputText(initialInput.trim());
+  }, [initialInput]);
   const [isLoading, setIsLoading] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [currentConversationId, setCurrentConversationId] = useState<string | undefined>(conversationId);

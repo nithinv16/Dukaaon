@@ -226,4 +226,25 @@ export const discoveryTranslations: BundledTranslations = {
     mr: "बोला, टाइप करा किंवा तुमच्या यादीचा फोटो पाठवा",
     bn: "বলুন, লিখুন বা আপনার তালিকার ছবি পাঠান",
   },
+  // Photo search (Scan) when the photo is a list of several items.
+  "Tap an item to search for it:": {
+    en: "Tap an item to search for it:",
+    hi: "खोजने के लिए किसी सामान पर टैप करें:",
+    ml: "തിരയാൻ ഒരു സാധനത്തിൽ ടാപ്പ് ചെയ്യുക:",
+    ta: "தேட ஒரு பொருளைத் தட்டுங்கள்:",
+    te: "వెతకడానికి ఒక సరుకుపై ట్యాప్ చేయండి:",
+    kn: "ಹುಡುಕಲು ಒಂದು ಸಾಮಾನಿನ ಮೇಲೆ ಟ್ಯಾಪ್ ಮಾಡಿ:",
+    mr: "शोधण्यासाठी एखाद्या वस्तूवर टॅप करा:",
+    bn: "খুঁজতে একটি জিনিসে ট্যাপ করুন:",
+  },
+  "Order all with Dai Agent": {
+    en: "Order all with Dai Agent",
+    hi: "सब Dai Agent से ऑर्डर करें",
+    ml: "എല്ലാം Dai Agent വഴി ഓർഡർ ചെയ്യുക",
+    ta: "அனைத்தையும் Dai Agent மூலம் ஆர்டர் செய்யுங்கள்",
+    te: "అన్నీ Dai Agent ద్వారా ఆర్డర్ చేయండి",
+    kn: "ಎಲ್ಲವನ್ನೂ Dai Agent ಮೂಲಕ ಆರ್ಡರ್ ಮಾಡಿ",
+    mr: "सर्व Dai Agent द्वारे ऑर्डर करा",
+    bn: "সব Dai Agent দিয়ে অর্ডার করুন",
+  },
 };
