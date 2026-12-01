@@ -306,7 +306,14 @@ function DaiButton({
       >
         <Surface style={[styles.callButtonSurface, isActive && styles.callButtonSurfaceActive]}>
           <View style={[styles.callButtonInner, { backgroundColor: SF.saffron }]}>
-            <MaterialCommunityIcons name="robot-happy-outline" size={32} color={SF.cocoa} />
+            {/* A chat bubble says "talk to someone" to everyone; the small sparkle inside
+                marks it as the assistant. Research: a sparkle alone is not read as AI
+                (NN/g: 0 of 107 people), it works combined with a task icon and a label
+                (Google's mic + sparkle study). The "Dai" label sits under the button. */}
+            <View style={styles.daiGlyph} importantForAccessibility="no-hide-descendants" accessibilityElementsHidden>
+              <MaterialCommunityIcons name="message-outline" size={32} color={SF.cocoa} />
+              <MaterialCommunityIcons name="star-four-points" size={13} color={SF.cocoa} style={styles.daiSparkle} />
+            </View>
           </View>
         </Surface>
       </Pressable>
@@ -630,6 +637,18 @@ const styles = StyleSheet.create({
   },
   callButtonSurfaceActive: {
     borderColor: SF.cream,
+  },
+  daiGlyph: {
+    width: 32,
+    height: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  // Centred in the bubble body (the tail makes the body sit slightly high).
+  daiSparkle: {
+    position: 'absolute',
+    top: 7.5,
+    left: 9.5,
   },
   callButtonInner: {
     width: 56,
