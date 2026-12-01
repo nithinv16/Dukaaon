@@ -506,7 +506,7 @@ export function BottomNav({ isVisible = true }: { isVisible?: boolean }) {
       </Animated.View>
 
       <Animated.View
-        style={[StyleSheet.absoluteFill, { transform: [{ translateY }], opacity }]}
+        style={[StyleSheet.absoluteFill, styles.daiLayer, { transform: [{ translateY }], opacity }]}
         pointerEvents={isVisible ? 'box-none' : 'none'}
       >
         <DaiButton
@@ -523,6 +523,12 @@ export function BottomNav({ isVisible = true }: { isVisible?: boolean }) {
 const styles = StyleSheet.create({
   outerContainer: {
     position: 'relative',
+  },
+  // Above the cart bar (zIndex 60) and the nav bar (elevation 16): the button's
+  // top half sits in the cart bar's notch, and taps on its edges went to the cart.
+  daiLayer: {
+    zIndex: 100,
+    elevation: 30,
   },
   activeOrderTrackerWrapper: {
     position: 'absolute',
