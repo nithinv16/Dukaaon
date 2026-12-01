@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { View, StyleSheet, FlatList, Image, Pressable, Text, useWindowDimensions } from 'react-native';
+import { View, StyleSheet, FlatList, Image, Pressable, Text, useWindowDimensions, ScrollView, ViewToken } from 'react-native';
 import { ActivityIndicator, Snackbar } from 'react-native-paper';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -899,6 +899,33 @@ export default function Search() {
 
   const listKeyExtractor = useCallback((row: ListRow) => row.key, []);
 
+  // Several-item search: one button per item at the top, so every item is
+  // visible at once (only the first item's products fit on the screen).
+  // Tapping jumps to that item; the item on screen is highlighted.
+  const listRef = useRef<FlatList<ListRow>>(null);
+  const itemBarRef = useRef<ScrollView>(null);
+  const [visibleItem, setVisibleItem] = useState(0);
+  const itemCounts = useMemo(() => {
+    const products = groupedResults['product'] || [];
+    return itemGroups.map((_, gi) => products.filter(p => p.groupIndex === gi).length);
+  }, [groupedResults, itemGroups]);
+  const groupOfRow = (key: string): number | null => {
+    const m = key.match(/^(?:header-item|product|more|empty)-(\d+)/);
+    return m ? Number(m[1]) : null;
+  };
+  const jumpToItem = useCallback((gi: number) => {
+    const index = listRows.findIndex(r => r.key === `header-item-${gi}`);
+    if (index < 0) return;
+    setVisibleItem(gi);
+    listRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0 });
+  }, [listRows]);
+  const onViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: ViewToken[] }) => {
+    const first = viewableItems.find(v => v.isViewable && v.key);
+    const gi = first?.key ? groupOfRow(String(first.key)) : null;
+    if (gi !== null) setVisibleItem(gi);
+  }).current;
+  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 30 }).current;
+
   const renderListRow = useCallback(({ item: row }: { item: ListRow }) => {
     switch (row.kind) {
       case 'header':
@@ -1063,8 +1090,29 @@ export default function Search() {
         </View>
       </View>
 
+      {/* Several items: a button per item instead of sorting (order = the list). */}
+      {itemGroups.length > 1 && !loading && (
+        <ScrollView
+          ref={itemBarRef}
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.itemBar}
+          contentContainerStyle={styles.itemBarContent}
+        >
+          {itemGroups.map((item, gi) => (
+            <FilterChip
+              key={`item-${gi}`}
+              label={`${item} (${itemCounts[gi] ?? 0})`}
+              active={visibleItem === gi}
+              onPress={() => jumpToItem(gi)}
+              accessibilityLabel={`${item}, ${itemCounts[gi] ?? 0} ${t('results')}`}
+            />
+          ))}
+        </ScrollView>
+      )}
+
       {/* Sort Controls */}
-      {results.length > 0 && (
+      {results.length > 0 && itemGroups.length <= 1 && (
         <View style={styles.sortBar}>
           <Text style={styles.sortLabel}>{t('sortBy')}:</Text>
           <FilterChip
@@ -1095,6 +1143,14 @@ export default function Search() {
         </View>
       ) : (
         <FlatList
+          ref={listRef}
+          onViewableItemsChanged={onViewableItemsChanged}
+          viewabilityConfig={viewabilityConfig}
+          // Rows are not measured ahead (no getItemLayout): jump close, then retry.
+          onScrollToIndexFailed={info => {
+            listRef.current?.scrollToOffset({ offset: info.averageItemLength * info.index, animated: false });
+            setTimeout(() => listRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0 }), 120);
+          }}
           data={listRows}
           renderItem={renderListRow}
           keyExtractor={listKeyExtractor}
@@ -1357,6 +1413,17 @@ const styles = StyleSheet.create({
     bottom: -13,
   },
   // Sort
+  itemBar: {
+    flexGrow: 0,
+    borderBottomWidth: 1,
+    borderBottomColor: SF.line,
+  },
+  itemBarContent: {
+    gap: SPACE.sm,
+    paddingHorizontal: SPACE.lg,
+    paddingTop: 13 + SPACE.sm,
+    paddingBottom: SPACE.sm,
+  },
   sortBar: {
     flexDirection: 'row',
     alignItems: 'center',
