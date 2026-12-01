@@ -76,11 +76,11 @@ const TEXTS = {
   completeProfile: 'Complete Profile',
   enterShopDetails: 'Enter your shop details to complete your profile',
   shopDetails: 'Shop details',
-  changeRole: 'Change Role',
+  changeRole: 'Change',
   changeRoleTitle: 'Change role?',
   changeRoleMessage: 'You will be logged out and will need to log in again with your mobile number.',
   cancel: 'Cancel',
-  retailer: 'Retailer',
+  retailer: 'Shop owner',
   shopName: 'Shop Name',
   ownerName: 'Owner Name',
   shopAddress: 'Shop Address',
@@ -395,63 +395,12 @@ export default function RetailerKYC() {
   }, [form, photo.uploadedUrl, user?.id]);
 
   // ---------------------------------------------------------------------------
-  // Change role (signs the user out, so confirm first).
+  // Change business type: back to "What kind of business do you run?" (no
+  // logout). Choosing wholesaler there asks once more and clears this form.
   // ---------------------------------------------------------------------------
 
-  const doChangeRole = async () => {
-    try {
-      if (user?.id) {
-        console.log('Changing role for user:', user.id);
-
-        // Clear business_details so user can re-enter KYC info
-        const { error: profileError } = await supabase
-          .from('profiles')
-          .update({
-            business_details: null,
-            status: 'pending'
-          })
-          .eq('id', user.id);
-
-        if (profileError) {
-          console.error('Error clearing business_details in profile:', profileError);
-        } else {
-          console.log('Business_details cleared in profile successfully');
-        }
-
-        // Note: We don't update the role in database since user will select new role on login
-        // The login flow will update the role when user proceeds
-      }
-
-      // CRITICAL: Sign out from Supabase to clear their persistent session
-      // Without this, Supabase will restore the session on app restart
-      console.log('Signing out from Supabase...');
-      await supabase.auth.signOut();
-      console.log('Supabase sign out complete');
-
-      // Clear ALL cached auth data (this is the key fix for app restart issue)
-      await SimpleAuthLoader.clearCachedAuth();
-      console.log('SimpleAuthLoader cache cleared');
-
-      // Clear role from AsyncStorage so login screen shows role selection
-      await AsyncStorage.multiRemove(['user_role', DRAFT_KEY]);
-
-      // Clear user from store
-      setUser(null);
-
-      // Navigate to login
-      router.replace('/(auth)/login');
-    } catch (error) {
-      console.error('Error during role change:', error);
-      // Navigate anyway
-      router.replace('/(auth)/login');
-    }
-  };
-
   const handleChangeRole = () => {
-    Alert.alert(translations.changeRoleTitle, translations.changeRoleMessage, [
-      { text: translations.cancel, style: 'cancel' },
-      { text: translations.changeRole, style: 'destructive', onPress: doChangeRole },
-    ]);
+    router.replace('/(auth)/role');
   };
 
   // ---------------------------------------------------------------------------
@@ -773,7 +722,7 @@ export default function RetailerKYC() {
     <View style={styles.container}>
       <SystemStatusBar style="dark" />
 
-      {/* Task header. Back = change role (asks first: it logs the user out). */}
+      {/* Task header. Back = choose the business type again. */}
       <View style={[styles.header, { paddingTop: insets.top + SPACE.xs }]}>
         <Pressable
           style={styles.backButton}

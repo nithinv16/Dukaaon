@@ -12,7 +12,7 @@ import { useAuthStore } from '../../store/auth';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import envConfig from '../../config/environment';
 import { useInstantTranslation } from '../../hooks/useInstantTranslation';
-import { isRetailerDetailsComplete, isSellerDetailsComplete, isSellerRole, roleForLogin } from '../../utils/loginRole';
+import { isRetailerDetailsComplete, isSellerDetailsComplete, needsRoleChoice } from '../../utils/loginRole';
 import { userFacingError, withTimeout } from '../../utils/userFacingError';
 import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
 import { DisplayText } from '../../components/shopfront/DisplayText';
@@ -211,11 +211,12 @@ export default function OTP() {
    * handling and session setup. Throws on failure so the caller can offer a
    * retry of just this step (the code itself is single use).
    */
-  const completeProfileStep = async (verifiedUser: any, verifiedSession: any) => {
+  /** Returns true when the person must still choose shop owner or wholesaler. */
+  const completeProfileStep = async (verifiedUser: any, verifiedSession: any): Promise<boolean> => {
+    let askRole = false;
     // Store user data in AsyncStorage
     await AsyncStorage.setItem('user_id', verifiedUser.id);
     await AsyncStorage.setItem('user_phone', phone as string);
-    await AsyncStorage.setItem('user_role', role as string);
 
     // Check if profile exists, if not create it manually
     const { data: existingProfile, error: profileCheckError } = await supabase
@@ -228,12 +229,15 @@ export default function OTP() {
       // Profile doesn't exist, create it manually
       console.log('Creating profile manually for user:', verifiedUser.id);
 
+      // Created as a shop owner (most users); the next screen asks, and a
+      // wholesaler choice changes it. Leaving the app before choosing leaves a
+      // shop owner with no details, who is asked again at the next login.
       const { data: newProfile, error: profileCreateError } = await supabase
         .from('profiles')
         .insert({
           id: verifiedUser.id,
           phone_number: phone as string,
-          role: role as string,
+          role: 'retailer',
           language: 'en',
           status: 'active',
           created_at: new Date().toISOString(),
@@ -248,51 +252,33 @@ export default function OTP() {
       }
 
       console.log('Profile created successfully:', newProfile);
+      askRole = true;
+      await AsyncStorage.setItem('user_role', 'retailer');
     } else if (profileCheckError) {
       console.error('Error checking existing profile:', profileCheckError);
       throw profileCheckError;
     } else {
       console.log('Profile already exists:', existingProfile);
 
-      // The role can be changed on the login screen only until the person has
-      // completed their details (owner decision). After that the saved role wins
-      // and they go to their own home page, with no message.
+      // The saved role is kept (the login screen no longer asks). People who
+      // have not entered any business details yet are asked shop owner or
+      // wholesaler on the next screen; that is where a wrong pick gets fixed.
       const existingRole = existingProfile.role as string;
-      const selectedRole = role as string;
-
-      if (existingRole !== selectedRole) {
-        let sellerDetails = null;
-        if (isSellerRole(existingRole)) {
-          const { data } = await supabase
-            .from('seller_details')
-            .select('business_name, owner_name, seller_type, registration_number, gst_number, address')
-            .eq('user_id', verifiedUser.id)
-            .maybeSingle();
-          sellerDetails = data;
-        }
-
-        const finalRole = roleForLogin({
-          existingRole,
-          selectedRole,
-          businessDetails: existingProfile.business_details,
-          sellerDetails,
-        });
-
-        if (finalRole !== existingRole) {
-          console.log(`Details not complete: changing role from ${existingRole} to ${finalRole}`);
-          const { error: updateError } = await supabase
-            .from('profiles')
-            .update({ role: finalRole, updated_at: new Date().toISOString() })
-            .eq('id', verifiedUser.id);
-          if (updateError) {
-            console.error('Error updating role:', updateError);
-            await AsyncStorage.setItem('user_role', existingRole);
-          }
-        } else {
-          console.log(`Details complete: keeping role ${existingRole} (login picked ${selectedRole})`);
-          await AsyncStorage.setItem('user_role', existingRole);
-        }
+      await AsyncStorage.setItem('user_role', existingRole);
+      let sellerDetails = null;
+      if (existingRole === 'retailer' || existingRole === 'seller' || existingRole === 'wholesaler' || existingRole === 'manufacturer') {
+        const { data } = await supabase
+          .from('seller_details')
+          .select('owner_name, seller_type, registration_number, gst_number')
+          .eq('user_id', verifiedUser.id)
+          .maybeSingle();
+        sellerDetails = data;
       }
+      askRole = needsRoleChoice({
+        role: existingRole,
+        businessDetails: existingProfile.business_details,
+        sellerDetails,
+      });
     }
 
     // CRITICAL FIX: Set the session in auth store to properly initialize auth state
@@ -313,9 +299,7 @@ export default function OTP() {
 
     // Set auth_verified flag for persistent login
     await AsyncStorage.setItem('auth_verified', 'true');
-
-    // Set auth_verified flag for persistent login
-    await AsyncStorage.setItem('auth_verified', 'true');
+    return askRole;
   };
 
   const handleVerifyOTP = async () => {
@@ -364,8 +348,9 @@ export default function OTP() {
         console.log('Code already accepted; retrying only the profile step');
       }
 
+      let askRole = false;
       try {
-        await withTimeout(completeProfileStep(verified.user, verified.session), PROFILE_STEP_TIMEOUT_MS);
+        askRole = await withTimeout(completeProfileStep(verified.user, verified.session), PROFILE_STEP_TIMEOUT_MS);
       } catch (profileStepError) {
         console.error('Profile step after OTP failed:', profileStepError);
         setNeedsProfileRetry(true);
@@ -374,6 +359,10 @@ export default function OTP() {
       }
 
       setNeedsProfileRetry(false);
+      if (askRole) {
+        router.replace('/(auth)/role');
+        return;
+      }
       // Navigate based on user profile and role
       await handleProfileSuccess();
     } catch (error: any) {
@@ -395,7 +384,7 @@ export default function OTP() {
   }, [otp]);
 
   const handleChangeNumber = () => {
-    router.replace(`/(auth)/login?phone=${encodeURIComponent(String(phone ?? ''))}&role=${encodeURIComponent(String(role ?? ''))}`);
+    router.replace(`/(auth)/login?phone=${encodeURIComponent(String(phone ?? ''))}`);
   };
 
 

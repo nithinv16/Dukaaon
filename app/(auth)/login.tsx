@@ -4,7 +4,6 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { SystemStatusBar } from '../../components/SystemStatusBar';
 import { PhoneInput } from '../../components/forms/PhoneInput';
-import { RoleSelector } from '../../components/forms/RoleSelector';
 import { supabase } from '../../services/supabase/supabase';
 import { sendPhoneOtp, type OtpError } from '../../services/auth/phoneOtp';
 import { useLanguage } from '../../contexts/LanguageContext';
@@ -17,8 +16,6 @@ import { DisplayText } from '../../components/shopfront/DisplayText';
 import { Awning } from '../../components/shopfront/Awning';
 import { warningHaptic } from '../../utils/haptics';
 import { callSupport, whatsappSupport } from '../../constants/support';
-
-const VALID_LOGIN_ROLES = ['retailer', 'seller'];
 
 // Original English text (never changes). Bundled in constants/translations/auth.ts.
 const TEXTS = {
@@ -42,17 +39,16 @@ const SEND_FAILED = 'Could not send the code. Please try again.';
 
 export default function Login() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ phone?: string; role?: string }>();
+  const params = useLocalSearchParams<{ phone?: string }>();
   const { isLoading: languageLoading } = useLanguage();
   const { t: translations } = useInstantTranslation(TEXTS);
 
   // Prefill from params when coming back from the OTP screen ("Wrong number? Change").
   const initialPhone = typeof params.phone === 'string' && /^\d{0,10}$/.test(params.phone) ? params.phone : '';
-  const initialRole = typeof params.role === 'string' && VALID_LOGIN_ROLES.includes(params.role) ? params.role : 'retailer';
 
   const [phone, setPhone] = useState(initialPhone);
-  // Most users are retailers, so default to it; the selector still lets sellers switch.
-  const [role, setRole] = useState<string>(initialRole);
+  // No Retailer / Seller choice here any more: shop owners often picked "Seller".
+  // New numbers are asked once after the code (app/(auth)/role.tsx).
   // Field validation error (shown under the phone field) and send error (shown in
   // the box above Continue) are kept apart so each message appears only once.
   const [phoneError, setPhoneError] = useState('');
@@ -111,13 +107,6 @@ export default function Login() {
   }
 
 
-  const handleRoleChange = (newRole: string) => {
-    console.log('Role changed to:', newRole);
-    setRole(newRole);
-    setError('');
-    // Keep the typed number: switching role should not make the user retype it.
-  };
-
   const handlePhoneChange = (value: string) => {
     setPhone(value);
     if (phoneError) setPhoneError('');
@@ -160,8 +149,6 @@ export default function Login() {
 
     setLoading(true);
     try {
-      // Store role and phone in local storage for later use
-      await AsyncStorage.setItem('user_role', role);
       await AsyncStorage.setItem('user_phone', phone);
 
       console.log('Sending OTP via otp-send to phone:', phone);
@@ -174,7 +161,7 @@ export default function Login() {
       }
 
       console.log('OTP sent successfully');
-      router.replace(`/(auth)/otp?phone=${phone}&role=${role}&isNewUser=true`);
+      router.replace(`/(auth)/otp?phone=${phone}`);
     } catch (err: any) {
       console.error('Login error:', err);
       setError(userFacingError(err, SEND_FAILED));
@@ -227,11 +214,6 @@ export default function Login() {
           </View>
 
           <View style={styles.formContent}>
-            <RoleSelector
-              value={role}
-              onChange={handleRoleChange}
-            />
-
             <PhoneInput
               value={phone}
               onChange={handlePhoneChange}

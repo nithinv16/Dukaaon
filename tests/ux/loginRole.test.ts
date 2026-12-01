@@ -1,6 +1,7 @@
 import {
   isRetailerDetailsComplete,
   isSellerDetailsComplete,
+  needsRoleChoice,
   roleForLogin,
 } from '../../utils/loginRole';
 
@@ -62,5 +63,24 @@ describe('role can change on the login screen only until the details are complet
   it('never switches any other role from the login screen', () => {
     expect(roleForLogin({ existingRole: 'admin', selectedRole: 'retailer' })).toBe('admin');
     expect(roleForLogin({ existingRole: 'delivery_partner', selectedRole: 'seller' })).toBe('delivery_partner');
+  });
+});
+
+describe('needsRoleChoice: ask the business type only before any details exist', () => {
+  it('asks a new number and an account with no details', () => {
+    expect(needsRoleChoice({ role: 'retailer' })).toBe(true);
+    expect(needsRoleChoice({ role: 'seller', sellerDetails: null })).toBe(true);
+    expect(needsRoleChoice({ role: 'retailer', businessDetails: { shopName: 'My Shop', address: 'Address pending' } })).toBe(true);
+    expect(needsRoleChoice({ role: 'retailer', sellerDetails: { business_name: 'Stub only' } })).toBe(true);
+  });
+  it('does not ask once any details are entered', () => {
+    expect(needsRoleChoice({ role: 'retailer', businessDetails: fullShop })).toBe(false);
+    expect(needsRoleChoice({ role: 'retailer', businessDetails: { ownerName: 'O' } })).toBe(false);
+    expect(needsRoleChoice({ role: 'seller', sellerDetails: fullSeller })).toBe(false);
+    expect(needsRoleChoice({ role: 'seller', sellerDetails: { business_name: 'N', gst_number: 'G' } })).toBe(false);
+  });
+  it('never asks other roles', () => {
+    expect(needsRoleChoice({ role: 'admin' })).toBe(false);
+    expect(needsRoleChoice({ role: 'delivery_partner' })).toBe(false);
   });
 });

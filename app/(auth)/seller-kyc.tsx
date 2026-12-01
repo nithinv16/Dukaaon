@@ -16,6 +16,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { SimpleAuthLoader } from '../../services/auth/SimpleAuthLoader';
+import { detailsRouteFor, setSignupRole } from '../../services/auth/signupRole';
 
 type SellerType = 'wholesaler' | 'manufacturer';
 
@@ -70,11 +71,16 @@ const SELLER_KYC_TEXTS = {
   validPincode: 'Enter a valid 6-digit pincode',
   shopPhotoRequired: 'Shop photo is required',
   submitKycError: 'Failed to submit KYC details. Please try again.',
-  changeRole: 'Change Role',
+  changeRole: 'Change',
   changeRoleTitle: 'Change role?',
   changeRoleMessage: 'You will be logged out and will need to log in again with your mobile number.',
   cancel: 'Cancel',
-  seller: 'Seller',
+  seller: 'Wholesaler / Distributor',
+  shopOwnerQuestion: 'Run a shop and want to buy stock?',
+  switchToShopOwner: 'Switch to shop owner',
+  switchWillClear: 'The details you entered on this form will be removed.',
+  switch: 'Switch',
+  switchFailed: 'Could not change. Please try again.',
   fixFieldsAbove: 'Please fix the highlighted fields above.',
 };
 
@@ -115,59 +121,33 @@ export default function SellerKYC() {
     if (submitError) warningHaptic();
   }, [submitError]);
 
-  // Changing role signs the user out, so confirm first.
+  // Back / "Change": choose the business type again (no logout).
   const handleChangeRole = () => {
-    Alert.alert(translations.changeRoleTitle, translations.changeRoleMessage, [
-      { text: translations.cancel, style: 'cancel' },
-      { text: translations.changeRole, style: 'destructive', onPress: doChangeRole },
-    ]);
+    router.replace('/(auth)/role');
   };
 
-  // Handle role change - update database and navigate to login
-  const doChangeRole = async () => {
-    try {
-      if (user?.id) {
-        console.log('Changing role for user:', user.id);
-
-        // Delete any existing seller_details for this user first
-        const { error: sellerError } = await supabase
-          .from('seller_details')
-          .delete()
-          .eq('user_id', user.id);
-
-        if (sellerError) {
-          console.log('No seller_details to delete or error:', sellerError);
-        } else {
-          console.log('Seller details deleted successfully');
-        }
-
-        // Note: We don't update the role in database since user will select new role on login
-        // The login flow will update the role when user proceeds
-      }
-
-      // CRITICAL: Sign out from Supabase to clear their persistent session
-      // Without this, Supabase will restore the session on app restart
-      console.log('Signing out from Supabase...');
-      await supabase.auth.signOut();
-      console.log('Supabase sign out complete');
-
-      // Clear ALL cached auth data (this is the key fix for app restart issue)
-      await SimpleAuthLoader.clearCachedAuth();
-      console.log('SimpleAuthLoader cache cleared');
-
-      // Clear role from AsyncStorage so login screen shows role selection
-      await AsyncStorage.removeItem('user_role');
-
-      // Clear user from store
-      setUser(null);
-
-      // Navigate to login
-      router.replace('/(auth)/login');
-    } catch (error) {
-      console.error('Error during role change:', error);
-      // Navigate anyway
-      router.replace('/(auth)/login');
-    }
+  // Most wrong picks are shop owners stuck on this GST form: one tap out.
+  const [switching, setSwitching] = useState(false);
+  const switchToShopOwner = () => {
+    Alert.alert(translations.switchToShopOwner, translations.switchWillClear, [
+      { text: translations.cancel, style: 'cancel' },
+      {
+        text: translations.switch,
+        onPress: async () => {
+          if (!user?.id) return router.replace('/(auth)/login');
+          setSwitching(true);
+          try {
+            const role = await setSignupRole(user.id, 'retailer');
+            router.replace(detailsRouteFor(role));
+          } catch (error) {
+            console.warn('[SellerKYC] Could not switch to shop owner:', error);
+            Alert.alert('', userFacingError(error, SELLER_KYC_TEXTS.switchFailed));
+          } finally {
+            setSwitching(false);
+          }
+        },
+      },
+    ]);
   };
 
   const validateForm = () => {
@@ -315,7 +295,7 @@ export default function SellerKYC() {
     <View style={styles.container}>
       <SystemStatusBar style="dark" />
 
-      {/* Task header. Back = change role (asks first: it logs the user out). */}
+      {/* Task header. Back = choose the business type again. */}
       <View style={[styles.header, { paddingTop: insets.top + SPACE.xs }]}>
         <Pressable
           style={styles.backButton}
@@ -337,6 +317,22 @@ export default function SellerKYC() {
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
+        <Pressable
+          style={styles.shopOwnerBanner}
+          android_ripple={{ color: SF.cream2 }}
+          onPress={switchToShopOwner}
+          disabled={switching}
+          accessibilityRole="button"
+          accessibilityLabel={`${translations.shopOwnerQuestion} ${translations.switchToShopOwner}`}
+        >
+          <MaterialCommunityIcons name="storefront-outline" size={26} color={SF.awning} />
+          <View style={styles.shopOwnerText}>
+            <Text style={styles.shopOwnerQuestion}>{translations.shopOwnerQuestion}</Text>
+            <Text style={styles.shopOwnerLink}>{translations.switchToShopOwner}</Text>
+          </View>
+          <MaterialCommunityIcons name="chevron-right" size={24} color={SF.awning} />
+        </Pressable>
+
         <View style={styles.intro}>
           <Text style={styles.introText}>{translations.provideWholesaleDetails}</Text>
           <View style={styles.roleRow}>
@@ -583,6 +579,34 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingBottom: SPACE.xl,
+  },
+  shopOwnerBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACE.md,
+    marginHorizontal: SPACE.lg,
+    marginTop: SPACE.lg,
+    paddingHorizontal: SPACE.md,
+    paddingVertical: SPACE.md,
+    minHeight: 64,
+    borderRadius: RADIUS.lg,
+    backgroundColor: SF.cream,
+    overflow: 'hidden',
+  },
+  shopOwnerText: {
+    flex: 1,
+  },
+  shopOwnerQuestion: {
+    fontSize: 15,
+    lineHeight: 21,
+    color: SF.ink,
+  },
+  shopOwnerLink: {
+    fontSize: 16,
+    lineHeight: 22,
+    fontWeight: '700',
+    color: SF.awning,
+    marginTop: 2,
   },
   intro: {
     paddingHorizontal: SPACE.lg,
