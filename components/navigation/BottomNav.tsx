@@ -193,7 +193,9 @@ const ORIGINAL_TEXTS = {
 };
 // The assistant's product name is never translated (names rule); the same in every language.
 const DAI_NAME = 'Dai Agent';
-const DAI_INNER_ICON = 'cart-outline' as const;
+// The smiling robot from the Dai chat screen ("Hello! I'm Dai"), so the button
+// and the assistant look the same.
+const DAI_INNER_ICON = 'robot-happy' as const;
 
 type NavTranslations = typeof ORIGINAL_TEXTS;
 type SafeRouter = ReturnType<typeof useSafeRouter>;
@@ -312,8 +314,8 @@ function DaiButton({
                 (NN/g: 0 of 107 people), it works combined with a task icon and a label
                 (Google's mic + sparkle study). The "Dai" label sits under the button. */}
             <View style={styles.daiGlyph} importantForAccessibility="no-hide-descendants" accessibilityElementsHidden>
-              <MaterialCommunityIcons name="message-outline" size={34} color={SF.cocoa} />
-              <MaterialCommunityIcons name={DAI_INNER_ICON} size={15} color={SF.cocoa} style={styles.daiInner} />
+              <MaterialCommunityIcons name="message-outline" size={38} color={SF.cocoa} />
+              <MaterialCommunityIcons name={DAI_INNER_ICON} size={18} color={SF.cocoa} style={styles.daiInner} />
               <View style={styles.daiSparkle}>
                 <MaterialCommunityIcons name="star-four-points" size={12} color={SF.cocoa} />
               </View>
@@ -646,16 +648,16 @@ const styles = StyleSheet.create({
     borderColor: SF.cream,
   },
   daiGlyph: {
-    width: 38,
-    height: 38,
+    width: 40,
+    height: 40,
     alignItems: 'center',
     justifyContent: 'center',
   },
   // Centred in the bubble body (the tail makes the body sit slightly high).
   daiInner: {
     position: 'absolute',
-    top: 9.5,
-    left: 11.5,
+    top: 8.5,
+    left: 11,
   },
   // Sits on the bubble's top-right corner; a saffron ring cuts the outline so
   // the sparkle reads as its own mark.
