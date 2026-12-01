@@ -8,7 +8,7 @@ import { PRODUCT_CATEGORIES } from '../../../constants/categories';
 import { useCartStore } from '../../../store/cart';
 import { useLocationStore } from '../../../store/location';
 import { expandSearchQuery } from '../../../services/productSearchService';
-import { productTermsFromQuery } from '../../../utils/searchQuery';
+import { productTermsFromQuery, splitSearchItems } from '../../../utils/searchQuery';
 import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
 import { userFacingError, withTimeout } from '../../../utils/userFacingError';
 import { warningHaptic } from '../../../utils/haptics';
@@ -94,6 +94,9 @@ interface SearchResult {
   seller_name?: string;
   stock_available?: number;
   mrp?: number | null;
+  /** Several-item search: the item this product was found for, and its position. */
+  group?: string;
+  groupIndex?: number;
 }
 
 /**
@@ -116,7 +119,11 @@ type ListRow =
   | { kind: 'product'; key: string; items: SearchResult[] }
   | { kind: 'seller'; key: string; item: SearchResult }
   | { kind: 'manufacturer'; key: string; item: SearchResult }
-  | { kind: 'category'; key: string; item: SearchResult };
+  | { kind: 'category'; key: string; item: SearchResult }
+  // Several-item search: an item with nothing found nearby, and the
+  // "See all" button under an item's first products.
+  | { kind: 'empty'; key: string }
+  | { kind: 'more'; key: string; item: string; count: number };
 
 // English source strings for the UI. Hoisted to module scope: this is a static
 // literal, and rebuilding it on every render made it an unstable dependency for
@@ -172,7 +179,11 @@ const originalTexts = {
   mrp: 'MRP',
   itemAdded: 'Item added to cart!',
   search: 'Search',
+  seeAll: 'See all',
 };
+
+// Several-item search: products shown per item before "See all".
+const ITEM_PREVIEW = 4;
 
 export default function Search() {
   const insets = useSafeAreaInsets();
@@ -201,6 +212,8 @@ export default function Search() {
   );
 
   const [searchQuery, setSearchQuery] = useState(query as string);
+  // Items of a several-item search (empty for a normal one-item search).
+  const [itemGroups, setItemGroups] = useState<string[]>([]);
   const [results, setResults] = useState<SearchResult[]>(() => {
     if (initialResults) {
       try {
@@ -367,19 +380,11 @@ export default function Search() {
         radiusOverrideKm ?? searchRadiusKm ?? useLocationStore.getState().distanceFilter;
       const isLocationFiltered = userLocation && distanceFilter;
 
-      // Step 1: Translate query to English if user is searching in another language
-      let searchQueryInEnglish = query;
-      if (currentLanguage !== 'en') {
-        try {
-          console.log(`[Search] Translating query from ${currentLanguage} to English:`, query);
-          const translationResult = await translationService.translateText(query, 'en' as SupportedLanguage);
-          searchQueryInEnglish = translationResult.translatedText || query;
-          console.log('[Search] Translated query:', searchQueryInEnglish);
-        } catch (error) {
-          console.error('[Search] Error translating query:', error);
-          // Continue with original query if translation fails
-        }
-      }
+      // A list ("Sugar 5 kg, Atta 10 kg, Salt") is searched item by item and
+      // shown under one heading per item.
+      const searchItems = splitSearchItems(query);
+      const isMulti = searchItems.length > 1;
+      setItemGroups(isMulti ? searchItems : []);
 
       // Step 2: Resolve the distance scope, then run one ranked full-text query.
       //
@@ -429,55 +434,95 @@ export default function Search() {
         }
       }
 
-      // Synonym / local-name / spelling expansion (client side): run the RPC for
-      // the query plus its top two alternatives ("chawal" -> "rice"), in
-      // parallel, and merge with the original query's results first.
-      const queryVariants: string[] = [];
-      const pushVariant = (q: string) => {
-        const v = q.trim();
-        if (v && !queryVariants.some(x => x.toLowerCase() === v.toLowerCase())) queryVariants.push(v);
-      };
-      // Search matches every word, so "Sugar 5 kg" found nothing: search the
-      // product words only ("Sugar"); the full text is still tried after them.
-      const productTerms = productTermsFromQuery(searchQueryInEnglish);
-      pushVariant(productTerms);
-      expandSearchQuery(productTerms).slice(1).forEach(pushVariant);
-      pushVariant(searchQueryInEnglish);
-      if (searchQueryInEnglish.trim().toLowerCase() !== query.trim().toLowerCase()) {
-        expandSearchQuery(productTermsFromQuery(query)).forEach(pushVariant);
-      }
-      const variantsToRun = queryVariants.slice(0, 3);
-
-      const rpcResponses = await withTimeout(
-        Promise.all(
-          variantsToRun.map(q =>
-            supabase.rpc('search_products_ranked', {
-              p_query: q,
-              p_seller_ids: nearbySellerIds,
-              p_limit: 50,
-            })
-          )
-        ),
-        20000
-      );
-
-      const failed = rpcResponses.filter(r => r.error);
-      if (failed.length === rpcResponses.length) {
-        // Every query failed: this is a network/server problem, not "no results".
-        console.error('[Search] search_products_ranked failed:', failed[0].error);
-        throw failed[0].error;
-      }
-
-      const seenProductIds = new Set<string>();
-      const rankedProducts: any[] = [];
-      rpcResponses.forEach(r => {
-        ((r.data || []) as any[]).forEach(p => {
-          if (p?.id && !seenProductIds.has(p.id)) {
-            seenProductIds.add(p.id);
-            rankedProducts.push(p);
+      // One product search (translation, synonyms, ranked RPC). Several items
+      // ("Sugar 5 kg, Atta 10 kg" from a photo of a list) run one each.
+      const rankedFor = async (q: string, limit: number): Promise<any[]> => {
+        // Step 1: Translate query to English if user is searching in another language
+        let searchQueryInEnglish = q;
+        if (currentLanguage !== 'en') {
+          try {
+            console.log(`[Search] Translating query from ${currentLanguage} to English:`, q);
+            const translationResult = await translationService.translateText(q, 'en' as SupportedLanguage);
+            searchQueryInEnglish = translationResult.translatedText || q;
+            console.log('[Search] Translated query:', searchQueryInEnglish);
+          } catch (error) {
+            console.error('[Search] Error translating query:', error);
+            // Continue with original query if translation fails
           }
+        }
+
+        // Synonym / local-name / spelling expansion (client side): run the RPC for
+        // the query plus its top two alternatives ("chawal" -> "rice"), in
+        // parallel, and merge with the original query's results first.
+        const queryVariants: string[] = [];
+        const pushVariant = (q: string) => {
+          const v = q.trim();
+          if (v && !queryVariants.some(x => x.toLowerCase() === v.toLowerCase())) queryVariants.push(v);
+        };
+        // Search matches every word, so "Sugar 5 kg" found nothing: search the
+        // product words only ("Sugar"); the full text is still tried after them.
+        const productTerms = productTermsFromQuery(searchQueryInEnglish);
+        pushVariant(productTerms);
+        expandSearchQuery(productTerms).slice(1).forEach(pushVariant);
+        pushVariant(searchQueryInEnglish);
+        if (searchQueryInEnglish.trim().toLowerCase() !== q.trim().toLowerCase()) {
+          expandSearchQuery(productTermsFromQuery(q)).forEach(pushVariant);
+        }
+        const variantsToRun = queryVariants.slice(0, 3);
+
+        const rpcResponses = await withTimeout(
+          Promise.all(
+            variantsToRun.map(q =>
+              supabase.rpc('search_products_ranked', {
+                p_query: q,
+                p_seller_ids: nearbySellerIds,
+                p_limit: limit,
+              })
+            )
+          ),
+          20000
+        );
+
+        const failed = rpcResponses.filter(r => r.error);
+        if (failed.length === rpcResponses.length) {
+          // Every query failed: this is a network/server problem, not "no results".
+          console.error('[Search] search_products_ranked failed:', failed[0].error);
+          throw failed[0].error;
+        }
+
+        const seenProductIds = new Set<string>();
+        const ranked: any[] = [];
+        rpcResponses.forEach(r => {
+          ((r.data || []) as any[]).forEach(p => {
+            if (p?.id && !seenProductIds.has(p.id)) {
+              seenProductIds.add(p.id);
+              ranked.push(p);
+            }
+          });
         });
-      });
+        return ranked;
+      };
+
+      let rankedProducts: any[];
+      if (isMulti) {
+        // Hermes has no Promise.allSettled: one failed item must not hide the others.
+        const settled = await Promise.all(
+          searchItems.map(item =>
+            rankedFor(item, 20).then(
+              list => ({ ok: true as const, list }),
+              error => ({ ok: false as const, error })
+            )
+          )
+        );
+        if (settled.every(r => !r.ok)) {
+          throw (settled[0] as { ok: false; error: unknown }).error;
+        }
+        rankedProducts = settled.flatMap((r, i) =>
+          r.ok ? r.list.map(p => ({ ...p, __group: searchItems[i], __groupIndex: i })) : []
+        );
+      } else {
+        rankedProducts = await rankedFor(query, 50);
+      }
 
       // Preserves the old includeOutOfStock behaviour: auto-order mode must not
       // pick a product it cannot actually fulfil.
@@ -525,10 +570,12 @@ export default function Search() {
           seller_name: seller?.business_name || '',
           stock_available: product.stock_available,
           mrp: typeof product.mrp === 'number' ? product.mrp : null,
+          group: product.__group,
+          groupIndex: product.__groupIndex,
         });
       });
 
-      if (results.length < 5 || intent !== 'order') {
+      if (!isMulti && (results.length < 5 || intent !== 'order')) {
         for (const category of PRODUCT_CATEGORIES) {
           if (category.name.toLowerCase().includes(query.toLowerCase())) {
             results.push({
@@ -556,7 +603,7 @@ export default function Search() {
         }
       }
 
-      if (intent !== 'order') {
+      if (intent !== 'order' && !isMulti) {
         try {
           const sanitizedQuery = query
             .replace(/[\n\r\t]/g, ' ')
@@ -628,6 +675,7 @@ export default function Search() {
     } catch (error) {
       console.error('Search error:', error);
       setResults([]);
+      setItemGroups([]);
       setSearchError(userFacingError(error, 'Could not search. Please try again.'));
     } finally {
       setLoading(false);
@@ -787,6 +835,33 @@ export default function Search() {
   const listRows = useMemo<ListRow[]>(() => {
     const rows: ListRow[] = [];
 
+    // Several items: one heading per item (in list order) with its products.
+    if (itemGroups.length > 1) {
+      const products = groupedResults['product'] || [];
+      itemGroups.forEach((item, gi) => {
+        const items = products.filter(p => p.groupIndex === gi);
+        rows.push({
+          kind: 'header',
+          key: `header-item-${gi}`,
+          isFirst: gi === 0,
+          meta: { title: item, count: items.length },
+        });
+        if (items.length === 0) {
+          rows.push({ kind: 'empty', key: `empty-${gi}` });
+          return;
+        }
+        const shown = items.slice(0, ITEM_PREVIEW);
+        for (let i = 0; i < shown.length; i += 2) {
+          const pair = shown.slice(i, i + 2);
+          rows.push({ kind: 'product', key: `product-${gi}-${pair.map(p => p.id).join('-')}`, items: pair });
+        }
+        if (items.length > ITEM_PREVIEW) {
+          rows.push({ kind: 'more', key: `more-${gi}`, item, count: items.length });
+        }
+      });
+      return rows;
+    }
+
     const pushSection = (
       type: string,
       title: string,
@@ -820,7 +895,7 @@ export default function Search() {
     });
 
     return rows;
-  }, [groupedResults, t]);
+  }, [groupedResults, itemGroups, t]);
 
   const listKeyExtractor = useCallback((row: ListRow) => row.key, []);
 
@@ -848,10 +923,31 @@ export default function Search() {
         return renderSellerItem({ item: row.item });
       case 'category':
         return renderCategoryItem({ item: row.item });
+      case 'more':
+        return (
+          <Pressable
+            style={styles.itemMore}
+            android_ripple={{ color: SF.cream2 }}
+            onPress={() =>
+              router.push(`/(main)/screens/search?${new URLSearchParams({ query: row.item, source: source || 'search' }).toString()}`)
+            }
+            accessibilityRole="button"
+            accessibilityLabel={`${t('seeAll')} (${row.count}): ${row.item}`}
+          >
+            <Text style={styles.itemMoreText}>{`${t('seeAll')} (${row.count})`}</Text>
+            <MaterialCommunityIcons name="chevron-right" size={22} color={SF.awning} />
+          </Pressable>
+        );
+      case 'empty':
+        return (
+          <Text style={styles.itemEmpty}>
+            {t('noResultsWithin').replace('{km}', String(effectiveRadiusKm))}
+          </Text>
+        );
       default:
         return null;
     }
-  }, [renderProductItem, renderSellerItem, renderCategoryItem, tileWidth]);
+  }, [renderProductItem, renderSellerItem, renderCategoryItem, tileWidth, t, effectiveRadiusKm, router, source]);
 
   const distanceKm = effectiveRadiusKm;
   const hasQuery = (searchQuery || '').trim().length > 0;
@@ -1336,6 +1432,30 @@ const styles = StyleSheet.create({
   sectionCount: {
     fontSize: 14,
     lineHeight: 19,
+    color: SF.ink2,
+  },
+  itemMore: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 48,
+    marginHorizontal: SPACE.lg,
+    marginBottom: 8,
+    borderRadius: 24,
+    borderWidth: 1.5,
+    borderColor: SF.awning,
+  },
+  itemMoreText: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: SF.awning,
+    marginRight: 4,
+  },
+  itemEmpty: {
+    paddingHorizontal: SPACE.lg,
+    paddingBottom: 8,
+    fontSize: 15,
+    lineHeight: 21,
     color: SF.ink2,
   },
   tileWrap: {

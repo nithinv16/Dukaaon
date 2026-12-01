@@ -18,7 +18,7 @@ import GoogleCloudVisionOCRService, { OCRResultWithTranslation } from '../../ser
 import { useTranslation } from '../../contexts/LanguageContext';
 import { AiProxyError } from '../../services/ai/aiProxyClient';
 import { translateNow } from '../../utils/userFacingError';
-import { itemLinesFromText } from '../../utils/searchQuery';
+import { itemLinesFromText, joinSearchItems } from '../../utils/searchQuery';
 import { SF } from '../../constants/shopfront';
 
 /**
@@ -491,6 +491,12 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
     closeModal();
   };
 
+  // All items in one results screen, one heading per item.
+  const searchAllItems = async () => {
+    await handleSmartSearch(joinSearchItems(itemLines), ocrResults?.language || 'auto');
+    closeModal();
+  };
+
   const orderAllWithDai = () => {
     const items = itemLines;
     closeModal();
@@ -589,7 +595,15 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
           onRequestClose={closeModal}
         >
           <View style={styles.modalOverlay}>
-            <View style={styles.modalCard}>
+            <View
+              style={[
+                styles.modalCard,
+                // A list needs room for its rows plus three buttons; 500 fitted two rows.
+                isList && !!extractedText && {
+                  minHeight: Math.min(screenHeight * 0.9, 520 + Math.max(0, itemLines.length - 2) * 62),
+                },
+              ]}
+            >
               <View style={styles.modalContent}>
                 <View style={styles.modalHeader}>
                   <Text style={styles.modalTitle}>{translateNow('Scan & Search')}</Text>
@@ -759,7 +773,18 @@ const OCRScanner: React.FC<OCRScannerProps> = ({
                       )}
                     </ScrollView>
                     
-                    {isList && onOrderAllWithDai && (
+                    {isList && onSearchResult && (
+                  <TouchableOpacity
+                    style={styles.searchAllButton}
+                    onPress={searchAllItems}
+                    accessibilityRole="button"
+                    accessibilityLabel={translateNow('Search all items')}
+                  >
+                    <MaterialCommunityIcons name="magnify" size={22} color={SF.paper} />
+                    <Text style={styles.searchAllText}>{translateNow('Search all items')}</Text>
+                  </TouchableOpacity>
+                )}
+                {isList && onOrderAllWithDai && (
                       <TouchableOpacity
                         style={styles.daiAllButton}
                         onPress={orderAllWithDai}
@@ -826,6 +851,23 @@ const createStyles = (screenWidth: number, screenHeight: number) => StyleSheet.c
     marginHorizontal: 10,
     fontSize: 16,
     color: SF.ink,
+  },
+  searchAllButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 52,
+    marginTop: 4,
+    marginBottom: 10,
+    paddingHorizontal: 14,
+    borderRadius: 26,
+    backgroundColor: SF.awning,
+  },
+  searchAllText: {
+    marginLeft: 8,
+    fontSize: 16,
+    fontWeight: '700',
+    color: SF.paper,
   },
   daiAllButton: {
     flexDirection: 'row',

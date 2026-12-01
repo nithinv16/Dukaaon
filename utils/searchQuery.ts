@@ -54,3 +54,17 @@ export function itemLinesFromText(texts: string[]): string[] {
   }
   return out;
 }
+
+/**
+ * Several items in one search ("Sugar 5 kg, Atta 10 kg, Salt"): split on new
+ * lines, semicolons and commas (not a comma inside a number like "1,000").
+ * One item gives a one-element array.
+ */
+export function splitSearchItems(text: string): string[] {
+  return itemLinesFromText((text ?? '').split(/[\n;]|,(?!\d)/));
+}
+
+/** Items joined for one search: commas inside an item are dropped so it stays one item. */
+export function joinSearchItems(items: string[]): string {
+  return items.map(i => i.replace(/,/g, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean).join(', ');
+}

@@ -1,4 +1,4 @@
-import { itemLinesFromText, productTermsFromQuery } from '../../utils/searchQuery';
+import { itemLinesFromText, joinSearchItems, productTermsFromQuery, splitSearchItems } from '../../utils/searchQuery';
 
 describe('productTermsFromQuery', () => {
   it('drops quantities and units', () => {
@@ -38,5 +38,20 @@ describe('itemLinesFromText', () => {
   });
   it('drops numbering, blank lines, repeats and lines with no letters', () => {
     expect(itemLinesFromText(['1. Sugar 5 kg\n\n2) sugar 5 kg\n- Tea\n-----\n500'])).toEqual(['Sugar 5 kg', 'Tea']);
+  });
+});
+
+describe('splitSearchItems / joinSearchItems', () => {
+  it('splits a joined list back into its items', () => {
+    const joined = joinSearchItems(['Sugar 5 kg', 'Aashirvaad Atta 10 kg', 'Salt, 2 kg']);
+    expect(joined).toBe('Sugar 5 kg, Aashirvaad Atta 10 kg, Salt 2 kg');
+    expect(splitSearchItems(joined)).toEqual(['Sugar 5 kg', 'Aashirvaad Atta 10 kg', 'Salt 2 kg']);
+  });
+  it('keeps a single search as one item', () => {
+    expect(splitSearchItems('Sugar 5 kg')).toEqual(['Sugar 5 kg']);
+    expect(splitSearchItems('Atta 1,000 g')).toEqual(['Atta 1,000 g']);
+  });
+  it('accepts typed lists with commas, semicolons or new lines', () => {
+    expect(splitSearchItems('sugar, atta; salt\ntea')).toEqual(['sugar', 'atta', 'salt', 'tea']);
   });
 });

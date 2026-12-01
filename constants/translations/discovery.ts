@@ -237,6 +237,16 @@ export const discoveryTranslations: BundledTranslations = {
     mr: "शोधण्यासाठी एखाद्या वस्तूवर टॅप करा:",
     bn: "খুঁজতে একটি জিনিসে ট্যাপ করুন:",
   },
+  "Search all items": {
+    en: "Search all items",
+    hi: "सभी सामान खोजें",
+    ml: "എല്ലാ സാധനങ്ങളും തിരയുക",
+    ta: "எல்லா பொருட்களையும் தேடு",
+    te: "అన్ని సరుకులు వెతకండి",
+    kn: "ಎಲ್ಲಾ ಸಾಮಾನುಗಳನ್ನು ಹುಡುಕಿ",
+    mr: "सर्व वस्तू शोधा",
+    bn: "সব জিনিস খুঁজুন",
+  },
   "Order all with Dai Agent": {
     en: "Order all with Dai Agent",
     hi: "सब Dai Agent से ऑर्डर करें",
