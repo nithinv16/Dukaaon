@@ -261,7 +261,7 @@ resource "aws_cloudwatch_log_group" "codebuild_ota" {
 
 resource "aws_codebuild_project" "ota_publish" {
   name          = "${local.name_prefix}-ota-publish"
-  description   = "Publish an over-the-air JS update. Cannot sign and cannot approve: signing happens in the manifest Lambda, and approval requires a secret this role has no access to. A published update stays invisible to clients until it is approved with scripts/approve-update.mjs."
+  description   = "Publish an OTA JS update. Cannot sign or approve; clients see it only after scripts/approve-update.mjs approves it."
   service_role  = aws_iam_role.codebuild_ota.arn
   build_timeout = 30
 
