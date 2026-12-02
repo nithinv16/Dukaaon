@@ -247,6 +247,15 @@ android {
     // output file name check does not see bundles. Skip it for bundle builds, so the
     // Play AAB gets exactly versionCode. Build the AAB on its own (bundleRelease).
     def buildingBundle = gradle.startParameter.taskNames.any { it.toLowerCase().contains('bundle') }
+
+    // The runtime version (fingerprint) file was never recomputed: Gradle kept the
+    // August one, so builds reported a runtime no update was published for. Always
+    // recompute it so OTA updates target what the binary really runs.
+    tasks.configureEach { t ->
+        if (t.name ==~ /create.*UpdatesResources/) {
+            t.outputs.upToDateWhen { false }
+        }
+    }
     applicationVariants.all { variant ->
         variant.outputs.each { output ->
             // Only apply version code override for APK outputs, not for AAB bundles
