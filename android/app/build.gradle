@@ -205,8 +205,8 @@ android {
         applicationId 'com.sixn8.dukaaon'
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 53
-        versionName "1.0.0"
+        versionCode 522
+        versionName "1.1.0"
 
         // The Google Maps key is substituted into AndroidManifest.xml at build
         // time rather than committed there as a literal.
@@ -243,10 +243,14 @@ android {
     // Assign version codes per ABI for proper Google Play publishing
     // Note: ABI splits only apply to APKs, not AABs. AABs use the base versionCode.
     project.ext.versionCodes = ['armeabi-v7a': 1, 'arm64-v8a': 2, 'x86': 3, 'x86_64': 4]
+    // The override below also changed the AAB's code (52 became 521), because the
+    // output file name check does not see bundles. Skip it for bundle builds, so the
+    // Play AAB gets exactly versionCode. Build the AAB on its own (bundleRelease).
+    def buildingBundle = gradle.startParameter.taskNames.any { it.toLowerCase().contains('bundle') }
     applicationVariants.all { variant ->
         variant.outputs.each { output ->
             // Only apply version code override for APK outputs, not for AAB bundles
-            if (output.outputFile != null && output.outputFile.name.endsWith('.apk')) {
+            if (!buildingBundle && output.outputFile != null && output.outputFile.name.endsWith('.apk')) {
                 def abi = output.getFilter(com.android.build.OutputFile.ABI)
                 if (abi != null) {
                     output.versionCodeOverride = variant.versionCode * 10 + project.ext.versionCodes.get(abi, 0)

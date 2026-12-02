@@ -182,7 +182,7 @@ const codeSigning = resolveCodeSigning();
 const expoConfig = {
   name: "dukaaon",
   slug: "dukaaon",
-  version: "1.0.0",
+  version: "1.1.0",
   updates: {
     enabled: updatesEnabled,
     // `url` must be absent rather than undefined when disabled, otherwise the
@@ -249,7 +249,7 @@ const expoConfig = {
       backgroundColor: "#ffffff"
     },
     package: "com.sixn8.dukaaon",
-    versionCode: 53,
+    versionCode: 522,
     permissions: [
       "CAMERA",
       "WRITE_EXTERNAL_STORAGE",
