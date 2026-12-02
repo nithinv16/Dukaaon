@@ -129,6 +129,15 @@ export function useOtaUpdates(): OtaUpdateState {
     };
   }, []);
 
+  // Which code is running (built-in or an over-the-air update). warn, not log:
+  // release builds strip console.log, and this is what support checks in logcat.
+  useEffect(() => {
+    if (!Updates.isEnabled) return;
+    console.warn(
+      `[ota] running ${Updates.isEmbeddedLaunch ? 'built-in code' : 'update'} ${Updates.updateId ?? ''} (runtime ${Updates.runtimeVersion ?? '?'})`
+    );
+  }, []);
+
   const applyUpdate = useCallback(async () => {
     // isEnabled is false in Expo Go, in dev builds, and in any release built
     // without EXPO_UPDATE_URL. reloadAsync throws in those cases.
