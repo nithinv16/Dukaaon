@@ -249,7 +249,7 @@ const expoConfig = {
       backgroundColor: "#ffffff"
     },
     package: "com.sixn8.dukaaon",
-    versionCode: 522,
+    versionCode: 523,
     permissions: [
       "CAMERA",
       "WRITE_EXTERNAL_STORAGE",

@@ -205,7 +205,7 @@ android {
         applicationId 'com.sixn8.dukaaon'
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 522
+        versionCode 523
         versionName "1.1.0"
 
         // The Google Maps key is substituted into AndroidManifest.xml at build
