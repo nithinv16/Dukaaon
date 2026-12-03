@@ -348,9 +348,9 @@ const expoConfig = {
       "expo-build-properties",
       {
         "android": {
-          "compileSdkVersion": 35,
-          "targetSdkVersion": 35,
-          "buildToolsVersion": "35.0.0",
+          "compileSdkVersion": 36,
+          "targetSdkVersion": 36,
+          "buildToolsVersion": "36.0.0",
           "kotlinVersion": "1.9.25",
           // NDK version 26.1+ required for 16 KB page size support (Android 15+)
           // This is critical for Google Play compatibility starting November 1, 2025

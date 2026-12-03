@@ -1,9 +1,9 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useCallback, useEffect, useState, useRef } from 'react';
 import { View, StyleSheet, Pressable, Image, ScrollView, Animated, BackHandler, Text, ActivityIndicator } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { SystemStatusBar } from '../../components/SystemStatusBar';
 import { useRouter } from 'expo-router';
-import { useNavigation } from '@react-navigation/native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { useLanguage as useLanguageContext } from '../../contexts/LanguageContext';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { translationService } from '../../services/translationService';
@@ -89,16 +89,18 @@ export default function LanguageSelection() {
     return unsubscribe;
   }, [navigation]);
 
-  // Handle hardware back button - exit app instead of navigating
-  useEffect(() => {
-    const backHandler = BackHandler.addEventListener('hardwareBackPress', () => {
-      // Exit the app when back is pressed on language screen
-      BackHandler.exitApp();
-      return true; // Prevent default back behavior
-    });
-
-    return () => backHandler.remove();
-  }, []);
+  // Back on this screen exits the app. Only while it is showing: with a plain
+  // useEffect the listener stayed on under the login screen, so Back on login
+  // closed the app instead of returning here.
+  useFocusEffect(
+    useCallback(() => {
+      const backHandler = BackHandler.addEventListener('hardwareBackPress', () => {
+        BackHandler.exitApp();
+        return true;
+      });
+      return () => backHandler.remove();
+    }, [])
+  );
 
   // The title and subtitle follow the language the user taps (bundled
   // translations), so nothing on this screen moves on its own.

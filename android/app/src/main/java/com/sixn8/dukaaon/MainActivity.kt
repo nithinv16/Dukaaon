@@ -6,6 +6,7 @@ import androidx.core.view.WindowCompat
 
 import android.os.Build
 import android.os.Bundle
+import androidx.activity.OnBackPressedCallback
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
 import com.facebook.react.modules.core.PermissionListener
@@ -18,6 +19,19 @@ import com.facebook.react.defaults.DefaultReactActivityDelegate
 import expo.modules.ReactActivityDelegateWrapper
 
 class MainActivity : ReactActivity() {
+  /**
+   * Back for target SDK 36. Android 16+ no longer calls onBackPressed() (the
+   * path React Native 0.79 uses), and the manifest opt-out is ignored on newer
+   * Android, so Back closed the app from every screen. This callback sends Back
+   * to React Native (BackHandler / navigation); when nothing in JS handles it,
+   * React Native calls invokeDefaultOnBackPressed() below.
+   */
+  private val backCallback = object : OnBackPressedCallback(true) {
+    override fun handleOnBackPressed() {
+      if (!reactActivityDelegate.onBackPressed()) invokeDefaultOnBackPressed()
+    }
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     // Enable edge-to-edge for Android 15 compatibility
     enableEdgeToEdge()
@@ -30,6 +44,7 @@ class MainActivity : ReactActivity() {
     SplashScreenManager.registerOnActivity(this)
     // @generated end expo-splashscreen
     super.onCreate(null)
+    onBackPressedDispatcher.addCallback(this, backCallback)
   }
 
   /**
@@ -84,6 +99,17 @@ class MainActivity : ReactActivity() {
     * @see <a href="https://developer.android.com/reference/android/app/Activity#onBackPressed()">onBackPressed</a>
     */
   override fun invokeDefaultOnBackPressed() {
+      // The default path goes back through onBackPressedDispatcher; switch our
+      // callback off for it, or Back would loop into React Native forever.
+      backCallback.isEnabled = false
+      try {
+          defaultBack()
+      } finally {
+          backCallback.isEnabled = true
+      }
+  }
+
+  private fun defaultBack() {
       if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R) {
           if (!moveTaskToBack(false)) {
               // For non-root activities, use the default implementation to finish them.
