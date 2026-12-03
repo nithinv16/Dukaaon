@@ -1,5 +1,6 @@
-import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, ScrollView, Pressable, Alert, Text } from 'react-native';
+import React, { useState, useEffect, useCallback } from 'react';
+import { View, StyleSheet, ScrollView, Pressable, Alert, Text, BackHandler } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { useRouter } from 'expo-router';
 import { SystemStatusBar } from '../../components/SystemStatusBar';
 import { DocumentUpload } from '../../components/kyc/DocumentUpload';
@@ -125,6 +126,19 @@ export default function SellerKYC() {
   const handleChangeRole = () => {
     router.replace('/(auth)/role');
   };
+
+  // Hardware Back / back gesture does what the header arrow does. Without this,
+  // Back fell through to the navigation history and showed the language screen.
+  useFocusEffect(
+    useCallback(() => {
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        handleChangeRole();
+        return true;
+      });
+      return () => sub.remove();
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [])
+  );
 
   // Most wrong picks are shop owners stuck on this GST form: one tap out.
   const [switching, setSwitching] = useState(false);

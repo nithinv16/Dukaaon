@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { View, StyleSheet, ScrollView, Image, Platform, Alert, Linking, Pressable, ActivityIndicator, LayoutChangeEvent } from 'react-native';
+import { View, StyleSheet, ScrollView, Image, Platform, Alert, Linking, Pressable, ActivityIndicator, LayoutChangeEvent, BackHandler } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { Text } from 'react-native';
 import { useRouter } from 'expo-router';
 import { SystemStatusBar } from '../../components/SystemStatusBar';
@@ -402,6 +403,19 @@ export default function RetailerKYC() {
   const handleChangeRole = () => {
     router.replace('/(auth)/role');
   };
+
+  // Hardware Back / back gesture does what the header arrow does. Without this,
+  // Back fell through to the navigation history and showed the language screen.
+  useFocusEffect(
+    useCallback(() => {
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        handleChangeRole();
+        return true;
+      });
+      return () => sub.remove();
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [])
+  );
 
   // ---------------------------------------------------------------------------
   // Location: precise GPS, or geocode the typed address.

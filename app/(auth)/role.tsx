@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
-import { View, StyleSheet, ScrollView, Text, Pressable, ActivityIndicator, Alert } from 'react-native';
+import React, { useCallback, useState } from 'react';
+import { View, StyleSheet, ScrollView, Text, Pressable, ActivityIndicator, Alert, BackHandler } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -37,6 +38,18 @@ export default function RoleChoice() {
   const { t } = useInstantTranslation(TEXTS);
   const userId = useAuthStore((s) => s.user?.id);
   const [saving, setSaving] = useState(false);
+
+  // Signed in but no business type yet: Back closes the app (like Home) rather
+  // than showing the language and login screens again.
+  useFocusEffect(
+    useCallback(() => {
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        BackHandler.exitApp();
+        return true;
+      });
+      return () => sub.remove();
+    }, [])
+  );
 
   const onChoose = async (role: 'retailer' | 'seller') => {
     if (!userId) {

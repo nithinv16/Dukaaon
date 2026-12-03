@@ -263,6 +263,19 @@ export default function PhoneOrder() {
     fetchVideoUrl();
   }, []);
 
+  // Opened straight into the Dai chat (centre button, Home banner): Back
+  // returns to where the person came from. Opened from "Order by Call" (the
+  // Meet Dai card): Back returns to that screen, as before.
+  const openedDirectlyInDai = aiMode === 'true' && skipIntro === 'true';
+  const leaveDai = () => {
+    if (openedDirectlyInDai) {
+      if (router.canGoBack()) router.back();
+      else router.replace('/(main)/home');
+      return;
+    }
+    setIsAIMode(false);
+  };
+
   // Handle Android hardware back button
   useEffect(() => {
     const backAction = () => {
@@ -270,8 +283,7 @@ export default function PhoneOrder() {
         return true; // Prevent back during transition
       }
       if (isAIMode) {
-        // If in AI mode, exit AI mode instead of navigating back
-        setIsAIMode(false);
+        leaveDai();
         return true; // Prevent default behavior
       }
       return false; // Allow default behavior (navigate back)
@@ -280,7 +292,8 @@ export default function PhoneOrder() {
     const backHandler = BackHandler.addEventListener('hardwareBackPress', backAction);
 
     return () => backHandler.remove();
-  }, [isAIMode, showAITransition]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAIMode, showAITransition, openedDirectlyInDai]);
 
   // (The infinite 'comet' animation around the Dai card was removed: it looped
   // forever on the JS thread and made budget phones stutter. See DESIGN.md.)
@@ -802,10 +815,7 @@ export default function PhoneOrder() {
           onMessageSent={(message) => {
             console.log('Message sent:', message);
           }}
-          onBack={() => {
-            // Exit AI mode and go back to phone order screen
-            setIsAIMode(false);
-          }}
+          onBack={leaveDai}
           style={{ flex: 1 }}
           showVoiceButton={true}
           compact={false}
