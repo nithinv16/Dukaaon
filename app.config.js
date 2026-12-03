@@ -249,13 +249,17 @@ const expoConfig = {
       backgroundColor: "#ffffff"
     },
     package: "com.sixn8.dukaaon",
-    versionCode: 523,
+    versionCode: 524,
+    // Google Play policy (Dec 2026): no broad photo/video permissions. The gallery
+    // uses the system photo picker, which needs none on Android 13+.
+    blockedPermissions: [
+      "android.permission.READ_MEDIA_IMAGES",
+      "android.permission.READ_MEDIA_VIDEO",
+    ],
     permissions: [
       "CAMERA",
       "WRITE_EXTERNAL_STORAGE",
       "READ_EXTERNAL_STORAGE",
-      "READ_MEDIA_IMAGES",
-      "READ_MEDIA_VIDEO",
       "INTERNET",
       "ACCESS_FINE_LOCATION",
       "ACCESS_COARSE_LOCATION",
