@@ -8,7 +8,7 @@
 
 import { AIMessage, ProductRecommendation } from '../../types/ai';
 import { ProductRecommendation as AIProductRecommendation } from '../../components/ai/AIRecommendations';
-import { bedrockAIService, AIResponse, toolTurnMessages } from './bedrockAIService';
+import { bedrockAIService, AIResponse, toolTurnMessages, replacePhotosWithReading } from './bedrockAIService';
 import { translationService, SupportedLanguage } from '../translationService';
 import { useLanguageStore } from '../../store/language';
 import { classifyError, translateNow } from '../../utils/userFacingError';
@@ -104,6 +104,11 @@ export class ReactNativeAIService {
 
       // Execute function calls iteratively until workflow is complete
       let currentMessages = [...messages];
+      // The photo has now been read: later steps get the reading instead of
+      // the photo itself (see replacePhotosWithReading).
+      if (response.function_calls && response.function_calls.length > 0) {
+        currentMessages = replacePhotosWithReading(currentMessages, response.content || '', response.function_calls);
+      }
       let allFunctionCalls: any[] = [];
       let finalContent = response.content;
       let maxIterations = 5; // Prevent infinite loops

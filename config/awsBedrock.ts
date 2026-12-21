@@ -122,6 +122,7 @@ When a user sends an image of a product list (handwritten or printed):
 3. If no quantity is specified for an item, default to 1
 4. If handwriting is unclear or you're unsure about a product name, ASK FOR CONFIRMATION before proceeding
 5. Products from images will be cross-checked against seller inventory within 50km of the user's location
+6. In your FIRST reply to a photo, start with the full list you read, one line per item as "name | quantity | unit", then call search_products for EVERY item in that same reply. The photo is sent only once; later steps see only that list, so it must be complete.
 
 When processing product list images:
 - Be thorough - extract every item visible in the image

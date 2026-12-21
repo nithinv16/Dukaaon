@@ -78,6 +78,43 @@ export interface AIFunctionCall {
   id?: string;
 }
 
+/** Starts the text that replaces a photo after the model has read it. */
+export const PHOTO_READ_MARKER = '[Photo of a shopping list';
+
+/**
+ * Replace image blocks with what the model read from them, so the photo is
+ * sent once instead of on every step of the tool loop (each resend was about
+ * 1,600 input tokens and part of the 6 MB request). `readText` is the model's
+ * first reply (it is asked to start with the full list) and `calls` its first
+ * searches; both stay in the conversation, and this note points at them.
+ */
+export function replacePhotosWithReading(messages: AIMessage[], readText: string, calls: AIFunctionCall[]): AIMessage[] {
+  const searched = calls
+    .filter(c => c.name === 'search_products' || c.name === 'get_products_by_category')
+    .map(c => {
+      const p = c.parameters || {};
+      const name = p.query || p.category || p.subcategory || '';
+      const qty = p.requested_quantity ?? p.quantity;
+      return qty !== undefined ? `${name} (quantity ${qty})` : name;
+    })
+    .filter(Boolean);
+  const note = [
+    `${PHOTO_READ_MARKER} was sent in the first step; it is not repeated.`,
+    readText && readText.trim() ? `What you read from it:\n${readText.trim()}` : '',
+    searched.length > 0 ? `Items you searched for: ${searched.join('; ')}` : '',
+    'Use this list for the rest of the request.]',
+  ].filter(Boolean).join('\n');
+
+  let replaced = false;
+  const out = messages.map(msg => {
+    if (!Array.isArray(msg.content) || !msg.content.some((b: any) => b?.type === 'image')) return msg;
+    replaced = true;
+    const blocks = (msg.content as any[]).filter(b => b?.type !== 'image');
+    return { ...msg, content: [{ type: 'text', text: note }, ...blocks] as any };
+  });
+  return replaced ? out : messages;
+}
+
 // Largest tool_result the ai-chat function accepts is 20,000 characters of
 // JSON-serialised content; keep a margin for escaping.
 const TOOL_RESULT_MAX_JSON = 18_000;
@@ -211,8 +248,12 @@ Previous conversation has been summarized. Key points: ${contextualizedMessages.
       // about 18 per message, so a shop hit the limit after ~6 messages and
       // Dai went silent ("trouble connecting") for the rest of the hour.
       // Chat replies are short; a photo list can need a long order JSON.
+      // (A photo is sent only on the first step; later steps carry
+      // PHOTO_READ_MARKER instead and still need room for the order JSON.)
       const hasImage = contextualizedMessages.messages.some(
-        m => Array.isArray(m.content) && m.content.some((b: any) => b?.type === 'image')
+        m => Array.isArray(m.content)
+          ? m.content.some((b: any) => b?.type === 'image' || (b?.type === 'text' && String(b.text || '').includes(PHOTO_READ_MARKER)))
+          : typeof m.content === 'string' && m.content.includes(PHOTO_READ_MARKER)
       );
       const payload = {
         anthropic_version: BEDROCK_CONFIG.anthropicVersion || 'bedrock-2023-05-31',
