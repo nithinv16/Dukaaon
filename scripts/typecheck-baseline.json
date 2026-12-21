@@ -1,9 +1,9 @@
 {
-  "total": 215,
+  "total": 214,
   "recordedAt": "2026-12-21",
   "note": "Pre-existing TypeScript error backlog. This number must never increase. Lower it as errors are fixed by re-running with --update.",
   "topFiles": {
-    "services/aiAgent/bedrockAIService.ts": 48,
+    "services/aiAgent/bedrockAIService.ts": 47,
     "app/(main)/wholesaler/customers/analytics.tsx": 23,
     "app/(main)/stock/index.tsx": 22,
     "components/common/OCRScanner.tsx": 13,

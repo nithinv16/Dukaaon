@@ -1582,7 +1582,7 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
 
         switch (call.name) {
           case 'search_products':
-            result = await this.searchProducts(call.parameters);
+            result = await this.searchProducts(call.parameters, userId);
             break;
           case 'add_to_cart':
             result = await this.addToCart(call.parameters, userId);
@@ -1784,7 +1784,7 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
   }
 
   // Function implementations
-  private async searchProducts(params: any) {
+  private async searchProducts(params: any, userId?: string) {
     const { query, category, subcategory, brand, seller_id, limit = 10, price_range, sort_by, radius_km = 100 } = params;
     let { latitude, longitude } = params;
 
@@ -1796,7 +1796,10 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
         const { data: userProfile, error: profileError } = await supabase
           .from('profiles')
           .select('latitude, longitude, location_address')
-          .eq('id', this.userId)
+          // (was this.userId, which is never set: the lookup always failed, so
+          // every Dai search skipped the nearby-seller search and used the
+          // all-India text search below)
+          .eq('id', userId)
           .single();
 
         if (!profileError && userProfile) {
