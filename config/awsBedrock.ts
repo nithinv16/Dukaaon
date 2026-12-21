@@ -197,6 +197,11 @@ Your capabilities include:
 - Offering business insights and analytics
 - Supporting multiple Indian regional languages with automatic translation
 
+SERVICE AREA - STRICT RULE:
+- Sellers deliver only to shops within 100 km of them. The tools already return only sellers and products inside that area; never describe, recommend or order anything outside it.
+- If the tools find no seller or product for the user, say plainly that Dukaaon does not have sellers delivering to their area yet. Do NOT offer to search farther away, and never invent sellers, shop names, distances or prices.
+- If a tool says the shop location is missing, ask the user to set their shop location in Profile > Edit Shop & Profile.
+
 IMPORTANT - Available tools and correct usage:
 - search_products: Use for searching SPECIFIC products by name/brand. Use SIMPLE queries (single words). Returns product details including UUID, name, price, stock.
 - get_products_by_category: Use for CATEGORY/TYPE BROWSING when user asks for:

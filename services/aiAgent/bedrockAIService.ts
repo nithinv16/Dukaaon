@@ -8,6 +8,27 @@ import { proxyChat, AiProxyError } from '../ai/aiProxyClient';
 import { placeMultiSellerAIOrder } from '../../services/aiOrderPlacement';
 import ProductSearchServiceDefault from '../productSearchService';
 import { quoteDeliveryFee } from '../delivery/deliveryQuote';
+import { getServiceAreaSellerIds } from '../serviceArea';
+import { MAX_DISTANCE_KM } from '../../store/location';
+import { SELLER_OUT_OF_AREA_CODE, SHOP_LOCATION_MISSING_CODE } from '../../utils/userFacingError';
+
+// Dai tools that return or act on sellers/products. Their results are limited
+// to sellers within MAX_DISTANCE_KM of the shop (the same limit the database
+// trigger enforce_order_service_radius applies to orders), whatever radius the
+// model asks for. Value: how to read the seller id from one result row.
+const SERVICE_AREA_SCOPED: Record<string, ((row: any, params: any) => string | undefined) | null> = {
+  search_products: (row) => row?.seller_id,
+  get_products_by_category: (row) => row?.seller_id,
+  get_product_recommendations: (row) => row?.seller_id,
+  get_seller_products: (_row, params) => params?.seller_id,
+  view_product_details: (row) => row?.seller_id,
+  list_sellers: (row) => row?.id,
+  find_nearby_wholesalers: (row) => row?.user_id,
+  find_nearby_manufacturers: (row) => row?.user_id,
+  add_to_cart: null, // checked before it runs
+};
+
+type ServiceArea = { ok: true; sellerIds: Set<string> } | { ok: false; message: string };
 
 // Image content for vision-enabled messages
 export interface ImageContent {
@@ -241,7 +262,7 @@ If you're unsure about any product or quantity, please indicate that so we can c
   async matchProductsToInventory(
     extractedProducts: Array<{ name: string; quantity: number; unit?: string }>,
     userId: string,
-    radiusKm: number = 50
+    radiusKm: number = 50 // capped at MAX_DISTANCE_KM below
   ): Promise<{
     found: Array<{
       product: any;
@@ -317,7 +338,7 @@ If you're unsure about any product or quantity, please indicate that so we can c
           // Calculate distance
           const distance = this.calculateDistance(userLat, userLon, sellerLat, sellerLon);
 
-          if (distance <= radiusKm && distance < bestDistance) {
+          if (distance <= Math.min(radiusKm, MAX_DISTANCE_KM) && distance < bestDistance) {
             bestDistance = distance;
             bestMatch = {
               product: {
@@ -1530,12 +1551,21 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
   async executeFunctionCallsWithRaw(functionCalls: AIFunctionCall[], userId: string): Promise<{ formattedResult: string; rawResults: Record<string, any> }> {
     const results: string[] = [];
     const rawResults: Record<string, any> = {};
+    let serviceArea: ServiceArea | null = null; // looked up once, on first need
 
     for (const call of functionCalls) {
       console.log(`Executing function: ${call.name} with parameters:`, call.parameters);
 
       try {
         let result: any;
+
+        const sellerIdOf = SERVICE_AREA_SCOPED[call.name];
+        const scoped = Object.prototype.hasOwnProperty.call(SERVICE_AREA_SCOPED, call.name);
+        if (scoped) {
+          serviceArea = serviceArea ?? (await this.getServiceArea(userId));
+          if (!serviceArea.ok) throw new Error(serviceArea.message);
+          await this.assertInServiceArea(call, serviceArea.sellerIds);
+        }
 
         switch (call.name) {
           case 'search_products':
@@ -1629,6 +1659,11 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
             result = { error: `Unknown function: ${call.name}` };
         }
 
+        // Drop anything outside the service area (see SERVICE_AREA_SCOPED).
+        if (scoped && sellerIdOf && serviceArea?.ok && result && !result.error) {
+          result = this.limitToServiceArea(result, call.parameters, sellerIdOf, serviceArea.sellerIds);
+        }
+
         // Store raw result for direct access
         rawResults[call.name] = result;
 
@@ -1658,6 +1693,63 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
     const combinedResult = results.join('\n\n');
     console.log('Combined function execution results:', combinedResult.substring(0, 500));
     return { formattedResult: combinedResult, rawResults };
+  }
+
+  // Sellers that deliver to this user's shop: within MAX_DISTANCE_KM of the
+  // saved shop location (profiles.latitude/longitude, as the order trigger uses).
+  // Fails closed: no location or a failed lookup means nothing is shown.
+  private async getServiceArea(userId: string): Promise<ServiceArea> {
+    const area = await getServiceAreaSellerIds(userId);
+    if (area.status === 'ok') return { ok: true, sellerIds: area.sellerIds };
+    if (area.status === 'no_location') {
+      return {
+        ok: false,
+        message: `${SHOP_LOCATION_MISSING_CODE}: the user's shop location is not set, so no sellers can be shown. Ask them to set it in Profile > Edit Shop & Profile.`,
+      };
+    }
+    return { ok: false, message: 'Could not check which sellers deliver to this shop. Ask the user to try again in a moment.' };
+  }
+
+  // Refuse calls that name a seller or product outside the service area before they run.
+  private async assertInServiceArea(call: AIFunctionCall, sellerIds: Set<string>): Promise<void> {
+    const outside = `${SELLER_OUT_OF_AREA_CODE}: this seller does not deliver to the user's area. Tell the user plainly; do not offer sellers farther away.`;
+    if (call.name === 'get_seller_products') {
+      const sellerId = call.parameters?.seller_id;
+      if (!sellerId || !sellerIds.has(sellerId)) throw new Error(outside);
+    }
+    if (call.name === 'add_to_cart') {
+      const { data: product } = await supabase
+        .from('products')
+        .select('seller_id')
+        .eq('id', call.parameters?.product_id)
+        .maybeSingle();
+      if (!product?.seller_id || !sellerIds.has(product.seller_id)) throw new Error(outside);
+    }
+  }
+
+  // Keep only rows whose seller is in the service area. A single row (product
+  // details) outside it becomes an error the model must pass on.
+  private limitToServiceArea(
+    result: any,
+    params: any,
+    sellerIdOf: (row: any, params: any) => string | undefined,
+    sellerIds: Set<string>
+  ): any {
+    const inArea = (row: any) => {
+      const id = sellerIdOf(row, params);
+      return !!id && sellerIds.has(id);
+    };
+    if (Array.isArray(result)) {
+      const kept = result.filter(inArea);
+      if (kept.length < result.length) {
+        console.log(`[ServiceArea] removed ${result.length - kept.length} result(s) outside ${MAX_DISTANCE_KM} km`);
+      }
+      return kept;
+    }
+    if (typeof result === 'object' && !inArea(result)) {
+      return { error: `${SELLER_OUT_OF_AREA_CODE}: this product's seller does not deliver to the user's area.` };
+    }
+    return result;
   }
 
   // Make executeFunction public for external access
@@ -2594,7 +2686,7 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
       if (profileError) throw profileError;
 
       if (!userProfile?.latitude || !userProfile?.longitude) {
-        throw new Error('User location not available. Please update your profile with location information.');
+        throw new Error(`${SHOP_LOCATION_MISSING_CODE}: User location not available. Please update your profile with location information.`);
       }
 
       // Build cart items with product info
@@ -2643,7 +2735,8 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
           .single();
 
         if (sellerError || !sellerData?.latitude || !sellerData?.longitude) {
-          throw new Error(`Unable to get location for seller ${sellerId}`);
+          // Without the seller's location, delivery to this shop can't be confirmed.
+          throw new Error(`${SELLER_OUT_OF_AREA_CODE}: Unable to get location for seller ${sellerId}`);
         }
 
         const sellerLocation = {
@@ -2659,6 +2752,14 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
         );
 
         sellerDistances[sellerId] = { distance, location: sellerLocation };
+
+        // Sellers deliver only within MAX_DISTANCE_KM (the database refuses the
+        // order too; checking here avoids placing part of a multi-seller order).
+        if (distance > MAX_DISTANCE_KM) {
+          throw new Error(
+            `${SELLER_OUT_OF_AREA_CODE}: seller ${sellerId} is ${distance.toFixed(1)} km away (limit ${MAX_DISTANCE_KM} km)`
+          );
+        }
       }
 
       // Find farthest seller for delivery fee calculation

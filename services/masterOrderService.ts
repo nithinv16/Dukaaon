@@ -547,6 +547,15 @@ export class MasterOrderService {
 
       const ordersResponse = await this.createIndividualOrders(masterOrderId, individualOrders);
       if (!ordersResponse.success) {
+        // The child orders were refused (e.g. a seller outside the service
+        // area), so nothing will be delivered: close the empty master order.
+        // The server's cleanup_pending_orders also does this after 15 minutes.
+        const { error: closeError } = await supabase
+          .from('master_orders')
+          .update({ status: 'cancelled' })
+          .eq('id', masterOrderId)
+          .eq('status', 'pending');
+        if (closeError) console.warn('[MasterOrder] Could not close empty master order:', closeError.message);
         return { success: false, error: ordersResponse.error };
       }
       placed = { masterOrderId, orderNumber, orders: ordersResponse.orders };

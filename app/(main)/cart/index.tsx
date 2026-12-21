@@ -8,7 +8,8 @@ import NetInfo from '@react-native-community/netinfo';
 import { useCartStore, CartItem } from '../../../store/cart';
 import { usePaymentStore } from '../../../store/payment';
 import { useInstantTranslation } from '../../../hooks/useInstantTranslation';
-import { userFacingError, withTimeout, translateNow } from '../../../utils/userFacingError';
+import { userFacingError, withTimeout, translateNow, SELLER_OUT_OF_AREA_MESSAGE } from '../../../utils/userFacingError';
+import { MAX_DISTANCE_KM } from '../../../store/location';
 import { SF, RADIUS, SPACE, TYPE, MIN_TOUCH } from '../../../constants/shopfront';
 import { DisplayText } from '../../../components/shopfront/DisplayText';
 import { Pictogram, pictogramFor } from '../../../components/shopfront/Pictogram';
@@ -240,6 +241,18 @@ const evaluateNudgeCondition = async (
       return false;
   }
 };
+
+/** Delivery distance in km from a fee result (number, numeric string or { distance | value }). */
+function distanceKmOf(raw: any): number {
+  const value = typeof raw === 'number'
+    ? raw
+    : typeof raw === 'string'
+      ? parseFloat(raw)
+      : typeof raw === 'object' && raw !== null
+        ? Number(raw.distance || raw.value || 0)
+        : 0;
+  return Number.isFinite(value) ? value : 0;
+}
 
 const TEXTS = {
   cartCleared: 'Cart cleared',
@@ -1096,6 +1109,11 @@ export default function Cart() {
         Alert.alert(t('sellerLocationError'), t('sellerLocationDetail'), [{ text: t('ok') }]);
         return;
       }
+      // Sellers deliver only within MAX_DISTANCE_KM; the database refuses it too.
+      if (distanceKmOf(feeResult.details.distance) > MAX_DISTANCE_KM) {
+        Alert.alert(t('orderError'), translateNow(SELLER_OUT_OF_AREA_MESSAGE), [{ text: t('ok') }]);
+        return;
+      }
       const totalDeliveryFee = feeResult.details.fee;
       if (Math.abs(totalDeliveryFee - confirmedFee) > 0.5) {
         // Never charge something other than what was confirmed.
@@ -1219,6 +1237,11 @@ export default function Cart() {
       }
       return;
     }
+    // The farthest seller is outside the service area: say so before checkout.
+    if (distanceKmOf(deliveryDetails.distance) > MAX_DISTANCE_KM) {
+      Alert.alert(t('orderError'), translateNow(SELLER_OUT_OF_AREA_MESSAGE), [{ text: t('ok') }]);
+      return;
+    }
     if (!defaultMethod && !hasPricePending) {
       router.push(`/(main)/payment/methods?amount=${calculateTotal()}`);
     } else if (isCod) {
@@ -1261,17 +1284,7 @@ export default function Cart() {
     return vehicleType;
   };
 
-  const distanceLabel = () => {
-    const raw: any = deliveryDetails.distance;
-    const value = typeof raw === 'number'
-      ? raw
-      : typeof raw === 'string'
-        ? parseFloat(raw)
-        : typeof raw === 'object' && raw !== null
-          ? (raw.distance || raw.value || 0)
-          : 0;
-    return `${(value || 0).toFixed(1)} ${t('km')}`;
-  };
+  const distanceLabel = () => `${distanceKmOf(deliveryDetails.distance).toFixed(1)} ${t('km')}`;
 
   if (loading) {
     return (

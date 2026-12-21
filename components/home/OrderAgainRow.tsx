@@ -7,7 +7,8 @@ import { useInstantTranslation } from '../../hooks/useInstantTranslation';
 import { useCartAnimation } from '../../contexts/CartAnimationContext';
 import { SELLER_TOO_FAR_MESSAGE } from '../../store/cart';
 import { reorderToCart } from '../orders/reorder';
-import { translateNow, userFacingError, withTimeout } from '../../utils/userFacingError';
+import { translateNow, userFacingError, withTimeout, SELLER_OUT_OF_AREA_MESSAGE } from '../../utils/userFacingError';
+import { getServiceAreaSellerIds } from '../../services/serviceArea';
 import { tapHaptic, warningHaptic } from '../../utils/haptics';
 import { parsePackSize } from '../../utils/packSize';
 import { Pictogram, pictogramFor, PictogramName } from '../shopfront/Pictogram';
@@ -96,10 +97,15 @@ async function loadChips(userId: string): Promise<Chip[]> {
   const byId = new Map<string, any>();
   for (const row of (products || []) as any[]) byId.set(String(row.id), row);
 
+  // Leave out sellers that don't deliver to the shop (more than 100 km away).
+  const area = await getServiceAreaSellerIds(userId);
+  const areaSellerIds = area.status === 'ok' ? area.sellerIds : null;
+
   const chips: Chip[] = [];
   for (const id of candidates) {
     const p = byId.get(id);
     if (!p || !p.seller_id) continue;
+    if (areaSellerIds && !areaSellerIds.has(String(p.seller_id))) continue;
     const price = Number(p.price);
     const status = String(p.status || '').toLowerCase().trim();
     const rawStock = p.stock_available ?? p.stock_quantity;
@@ -173,7 +179,10 @@ export function OrderAgainRow({ userId }: { userId?: string }) {
         showToast(translateNow('Item added to cart!'), 'success');
       } else {
         warningHaptic();
-        if (summary.sellerTooFar) {
+        if (summary.outOfArea > 0) {
+          showToast(translateNow(SELLER_OUT_OF_AREA_MESSAGE), 'error');
+          setChips((prev) => prev.filter((c) => c.id !== chip.id));
+        } else if (summary.sellerTooFar) {
           showToast(translateNow(SELLER_TOO_FAR_MESSAGE), 'error');
         } else if (summary.unavailable > 0) {
           showToast(translateNow('This item is not available now.'), 'error');

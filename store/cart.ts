@@ -13,6 +13,7 @@ import {
 } from './cartOfflineSync';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { translateNow } from '../utils/userFacingError';
+import { assertSellerDeliversToShop } from '../services/serviceArea';
 
 /** Short, translated text for the "shop too far" refusal. Bundled in constants/translations/purchase.ts. */
 export const SELLER_TOO_FAR_MESSAGE =
@@ -655,6 +656,12 @@ export const useCartStore = create<CartStore>((set, get) => ({
 
     const profileId = user.id;
     if (!profileId) throw new Error('Profile ID not available');
+
+    // Sellers deliver only within 100 km of the shop. Checked once per seller:
+    // a seller already in the cart has passed it.
+    if (!get().items.some(i => i.seller_id === item.seller_id)) {
+      await assertSellerDeliversToShop(profileId, item.seller_id);
+    }
 
     // Check seller distance constraint (use cache if available)
     const cartSellerIds = get().items.map(i => i.seller_id);

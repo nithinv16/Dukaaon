@@ -17,6 +17,24 @@ import { useSettingsStore } from '../store/settings';
 export const NO_INTERNET_MESSAGE = 'No internet connection. Please check your network and try again.';
 export const SLOW_NETWORK_MESSAGE = 'Slow network. Please try again.';
 
+// Orders are refused when the seller is outside the service area or the shop
+// has no saved location. The database trigger enforce_order_service_radius and
+// the app's own checks put these codes at the start of the error message.
+export const SELLER_OUT_OF_AREA_CODE = 'SELLER_OUT_OF_AREA';
+export const SHOP_LOCATION_MISSING_CODE = 'SHOP_LOCATION_MISSING';
+export const SELLER_OUT_OF_AREA_MESSAGE =
+  'This seller does not deliver to your area yet. Please order from sellers near you.';
+export const SHOP_LOCATION_MISSING_MESSAGE = 'Your shop location is not set. We need it to deliver your order.';
+
+/** 'out_of_area' / 'no_location' when an order was refused for its delivery area, else null. */
+export function serviceAreaErrorKind(error: unknown): 'out_of_area' | 'no_location' | null {
+  const e = error as { message?: string } | null | undefined;
+  const message = typeof error === 'string' ? error : String(e?.message ?? '');
+  if (message.includes(SELLER_OUT_OF_AREA_CODE)) return 'out_of_area';
+  if (message.includes(SHOP_LOCATION_MISSING_CODE)) return 'no_location';
+  return null;
+}
+
 export type ErrorKind = 'offline' | 'timeout' | 'other';
 
 export function classifyError(error: unknown): ErrorKind {
@@ -56,8 +74,11 @@ export function translateNow(english: string): string {
   }
 }
 
-/** English message for an error (offline/timeout get standard wording, else the fallback). */
+/** English message for an error (service area, offline and timeout get standard wording, else the fallback). */
 export function userFacingErrorEnglish(error: unknown, fallbackEnglish: string): string {
+  const area = serviceAreaErrorKind(error);
+  if (area === 'out_of_area') return SELLER_OUT_OF_AREA_MESSAGE;
+  if (area === 'no_location') return SHOP_LOCATION_MISSING_MESSAGE;
   switch (classifyError(error)) {
     case 'offline':
       return NO_INTERNET_MESSAGE;

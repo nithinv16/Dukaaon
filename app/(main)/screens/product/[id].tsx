@@ -29,6 +29,8 @@ import { useTranslateDynamic } from '../../../../utils/translationUtils';
 import { VariantService, ProductVariant, createVariantGroups } from '../../../../services/products/VariantService';
 import VariantSelector from '../../../../components/products/VariantSelector';
 import logger from '../../../../utils/logger';
+import { getServiceAreaSellerIds } from '../../../../services/serviceArea';
+import { serviceAreaErrorKind } from '../../../../utils/userFacingError';
 
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
@@ -44,6 +46,8 @@ const TEXTS = {
   adding: 'Adding…',
   outOfStock: 'Out of stock',
   notAvailable: 'Not available right now',
+  notDeliveredHere: 'Not delivered to your area',
+  outOfAreaDetail: 'This seller does not deliver to your area yet. Please order from sellers near you.',
   onlyLeft: 'Only {count} {unit} available',
   description: 'Description',
   sellerInformation: 'Seller information',
@@ -224,6 +228,10 @@ export default function ProductDetails() {
   const [quantityText, setQuantityText] = useState('1');
   const [distanceVisible, setDistanceVisible] = useState(false);
   const [distanceError, setDistanceError] = useState('');
+  // Does this product's seller deliver to the shop (within 100 km)? null = not
+  // known (no saved location or the lookup failed); the cart and the database
+  // still check when the order is placed.
+  const [deliversHere, setDeliversHere] = useState<boolean | null>(null);
 
   // Fetch product details
   const fetchProductDetails = useCallback(async () => {
@@ -263,6 +271,13 @@ export default function ProductDetails() {
 
       productLoaded = true;
       setProduct(productData);
+
+      // Sellers that deliver to this shop. A product page can be opened from
+      // anywhere (links, banners, Dai, past orders), so check it here too.
+      const area = user?.id ? await getServiceAreaSellerIds(user.id) : null;
+      const areaSellerIds = area?.status === 'ok' ? area.sellerIds : null;
+      const sellerDelivers = areaSellerIds ? areaSellerIds.has(productData.seller_id) : null;
+      setDeliversHere(sellerDelivers);
 
       // Translate product details
       if (productData) {
@@ -353,14 +368,16 @@ export default function ProductDetails() {
       }
 
       // Fetch similar products (same category)
-      if (productData.category) {
-        const { data: similarData } = await supabase
+      // Only from sellers that deliver here, when that is known.
+      if (productData.category && !(areaSellerIds && areaSellerIds.size === 0)) {
+        let similarQuery = supabase
           .from('products')
           .select('id, name, price, mrp, image_url, brand, unit, min_quantity, seller_id, stock_available, category, subcategory')
           .eq('category', productData.category)
           .eq('status', 'available')
-          .neq('id', params.id)
-          .limit(10);
+          .neq('id', params.id);
+        if (areaSellerIds) similarQuery = similarQuery.in('seller_id', Array.from(areaSellerIds));
+        const { data: similarData } = await similarQuery.limit(10);
 
         if (similarData) {
           setSimilarProducts(similarData);
@@ -371,13 +388,16 @@ export default function ProductDetails() {
 
       // Fetch recommended products (using recommendation service if available)
       // For now, fetch products from same seller
-      const { data: recommendedData } = await supabase
-        .from('products')
-        .select('id, name, price, mrp, image_url, brand, unit, min_quantity, seller_id, stock_available, category, subcategory')
-        .eq('seller_id', productData.seller_id)
-        .eq('status', 'available')
-        .neq('id', params.id)
-        .limit(10);
+      // (Not when this seller does not deliver here.)
+      const { data: recommendedData } = sellerDelivers === false
+        ? { data: [] as SimilarProduct[] }
+        : await supabase
+            .from('products')
+            .select('id, name, price, mrp, image_url, brand, unit, min_quantity, seller_id, stock_available, category, subcategory')
+            .eq('seller_id', productData.seller_id)
+            .eq('status', 'available')
+            .neq('id', params.id)
+            .limit(10);
 
       if (recommendedData) {
         setRecommendedProducts(recommendedData);
@@ -410,7 +430,7 @@ export default function ProductDetails() {
     } finally {
       setIsLoading(false);
     }
-  }, [params.id]);
+  }, [params.id, user?.id]);
 
   useEffect(() => {
     fetchProductDetails();
@@ -591,7 +611,10 @@ export default function ProductDetails() {
   const isOutOfStock =
     (stockLimit !== null && stockLimit < minQuantity) ||
     (!!selectedVariant && selectedVariant.is_active === false);
-  const canAdd = !!product && !isUnavailable && !isOutOfStock;
+  const isOutOfArea = deliversHere === false;
+  const canAdd = !!product && !isUnavailable && !isOutOfStock && !isOutOfArea;
+  // Why the product can't be added (shown on the button and under the price).
+  const offLabel = isUnavailable ? t('notAvailable') : isOutOfArea ? t('notDeliveredHere') : t('outOfStock');
   const maxQuantity = stockLimit !== null && stockLimit >= minQuantity ? stockLimit : Number.MAX_SAFE_INTEGER;
 
   const clampQuantity = (value: number) =>
@@ -656,6 +679,9 @@ export default function ProductDetails() {
       if (isSellerTooFarError(error)) {
         setDistanceError(error?.message || '');
         setDistanceVisible(true);
+      } else if (serviceAreaErrorKind(error) === 'out_of_area') {
+        setDeliversHere(false);
+        setSnackbar({ message: t('outOfAreaDetail'), goToCart: false });
       } else {
         setSnackbar({ message: t('failedToAdd'), goToCart: false });
       }
@@ -1100,8 +1126,10 @@ export default function ProductDetails() {
           {t('minimumOrder').replace('{count}', String(minQuantity)).replace('{unit}', unitWord || product.unit || '')}
         </Text>
       )}
-      {(isUnavailable || isOutOfStock) && (
-        <Text style={styles.stockWarning}>{isUnavailable ? t('notAvailable') : t('outOfStock')}</Text>
+      {(isUnavailable || isOutOfStock || isOutOfArea) && (
+        <Text style={styles.stockWarning}>
+          {isUnavailable ? t('notAvailable') : isOutOfArea ? t('outOfAreaDetail') : t('outOfStock')}
+        </Text>
       )}
       {canAdd && stockLimit !== null && stockLimit < 10 && (
         <Text style={styles.lowStockText}>
@@ -1483,7 +1511,7 @@ export default function ProductDetails() {
           disabled={!canAdd || adding}
           accessibilityRole="button"
           accessibilityState={{ disabled: !canAdd || adding, busy: adding }}
-          accessibilityLabel={canAdd ? `${t('addToCart')}, ${formatRupees(lineTotal)}` : isUnavailable ? t('notAvailable') : t('outOfStock')}
+          accessibilityLabel={canAdd ? `${t('addToCart')}, ${formatRupees(lineTotal)}` : offLabel}
         >
           {canAdd ? (
             <>
@@ -1502,7 +1530,7 @@ export default function ProductDetails() {
               )}
             </>
           ) : (
-            <Text style={styles.addToCartOffLabel}>{isUnavailable ? t('notAvailable') : t('outOfStock')}</Text>
+            <Text style={styles.addToCartOffLabel}>{offLabel}</Text>
           )}
         </Pressable>
       </View>

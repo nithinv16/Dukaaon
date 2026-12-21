@@ -1,7 +1,7 @@
 import { Alert } from 'react-native';
 import { supabase } from '../../services/supabase/supabase';
 import { useCartStore, type CartItem } from '../../store/cart';
-import { translateNow, userFacingError, withTimeout } from '../../utils/userFacingError';
+import { translateNow, userFacingError, withTimeout, serviceAreaErrorKind, SELLER_OUT_OF_AREA_MESSAGE } from '../../utils/userFacingError';
 
 /**
  * "Order again": put the items of a past order back in the cart, using today's
@@ -34,6 +34,8 @@ export interface ReorderSummary {
   /** Items addToCart rejected (e.g. seller too far from sellers already in the cart). */
   failed: number;
   sellerTooFar: boolean;
+  /** Items whose seller does not deliver to the shop (more than 100 km away). */
+  outOfArea: number;
 }
 
 interface ProductRow {
@@ -59,6 +61,7 @@ export async function reorderToCart(items: ReorderSourceItem[] | null | undefine
     quantityChanged: 0,
     failed: 0,
     sellerTooFar: false,
+    outOfArea: 0,
   };
 
   const lines = (items || []).filter(Boolean);
@@ -135,6 +138,10 @@ export async function reorderToCart(items: ReorderSourceItem[] | null | undefine
       if (isFinite(oldPrice) && Math.abs(oldPrice - price) > 0.005) summary.priceChanged += 1;
     } catch (addError: any) {
       console.warn('[reorder] addToCart failed for product', product.id, addError);
+      if (serviceAreaErrorKind(addError) === 'out_of_area') {
+        summary.outOfArea += 1;
+        continue;
+      }
       summary.failed += 1;
       const message = String(addError?.message || '');
       if (message.includes('Distance to') || message.includes('Cannot add products from')) {
@@ -158,6 +165,7 @@ export function reorderSummaryMessage(summary: ReorderSummary): string {
     parts.push(fill('Items with quantity changed to match stock or minimum order: {count}', summary.quantityChanged));
   }
   if (summary.failed > 0) parts.push(fill('Items that could not be added: {count}', summary.failed));
+  if (summary.outOfArea > 0) parts.push(translateNow(SELLER_OUT_OF_AREA_MESSAGE));
   if (summary.sellerTooFar) {
     parts.push(
       translateNow('Some sellers are too far from the sellers already in your cart. Place or clear your current cart first.')
