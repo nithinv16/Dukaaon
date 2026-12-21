@@ -8,7 +8,7 @@
 
 import { AIMessage, ProductRecommendation } from '../../types/ai';
 import { ProductRecommendation as AIProductRecommendation } from '../../components/ai/AIRecommendations';
-import { bedrockAIService, AIResponse } from './bedrockAIService';
+import { bedrockAIService, AIResponse, toolTurnMessages } from './bedrockAIService';
 import { translationService, SupportedLanguage } from '../translationService';
 import { useLanguageStore } from '../../store/language';
 import { classifyError, translateNow } from '../../utils/userFacingError';
@@ -27,6 +27,8 @@ export function trimHistory(messages: AIMessage[]): AIMessage[] {
 export const DAI_LIMIT_MESSAGE =
   'Dai has answered many messages from your shop in the last hour. Please try again in {minutes} minutes, or search and order from the Home screen.';
 export const DAI_SLOW_MESSAGE = 'Dai is taking too long to answer. Please try again.';
+export const DAI_UNFINISHED_MESSAGE =
+  'I could not finish that. Please ask for one thing at a time, or try again.';
 export const DAI_OFFLINE_MESSAGE = 'No internet connection. Please check your network and try again.';
 export const DAI_DOWN_MESSAGE =
   "I'm sorry, I'm having trouble connecting to the AI service right now. Please try again later.";
@@ -125,7 +127,7 @@ export class ReactNativeAIService {
         const blockedOrderCall = allowedCalls.length !== response.function_calls.length;
         const executed = allowedCalls.length > 0
           ? await bedrockAIService.executeFunctionCallsWithRaw(allowedCalls, userId)
-          : { formattedResult: '', rawResults: {} as Record<string, any>, rawResultsList: [] as any[] };
+          : { formattedResult: '', rawResults: {} as Record<string, any>, rawResultsList: [] as any[], formattedList: [] as string[] };
         const rawResultsList = executed.rawResultsList;
         const functionResults = blockedOrderCall
           ? `${executed.formattedResult}\nplace_order: NOT EXECUTED. The order is placed only after the user reviews the order summary and taps the Place Order button in the app. Ask them to check the summary and tap Place Order.`
@@ -239,23 +241,47 @@ export class ReactNativeAIService {
         allFunctionCalls.push(...allowedCalls);
 
         // Add to conversation - ensure content is never empty
+        // One result per call the model made (same order), in Bedrock's
+        // tool_use / tool_result format; the text format is the fallback.
+        const allowedIndex = new Map(allowedCalls.map((call: any, i: number) => [call, i]));
+        const perCall = response.function_calls.map((call: any) => {
+          if (call.name === 'place_order') {
+            return {
+              text: 'NOT EXECUTED. The order is placed only after the user reviews the order summary and taps the Place Order button in the app. Ask them to check the summary and tap Place Order.',
+              isError: true,
+            };
+          }
+          const i = allowedIndex.get(call) as number;
+          const text = executed.formattedList[i] ?? '';
+          return { text, isError: text.startsWith('Error in ') };
+        });
+        const isLastRound = iteration >= maxIterations;
+        if (isLastRound) {
+          perCall.forEach(r => {
+            r.text += '\n\nStep limit reached: do not call any more tools. Answer the user now with these results.';
+          });
+        }
+        const nativeTurn = toolTurnMessages(response.content || '', response.function_calls, perCall);
+
         const assistantContent = response.content && response.content.trim()
           ? response.content
           : `Executing ${response.function_calls.map((f: any) => f.name).join(', ')}...`;
 
-        currentMessages = [
-          ...currentMessages,
-          {
-            role: 'assistant' as const,
-            content: assistantContent,
-            timestamp: new Date()
-          },
-          {
-            role: 'user' as const,
-            content: `[Function Results]\n${sanitizedResults}\n\nBased on these results, please provide a helpful response to the user.`,
-            timestamp: new Date()
-          }
-        ];
+        currentMessages = nativeTurn
+          ? [...currentMessages, ...nativeTurn]
+          : [
+            ...currentMessages,
+            {
+              role: 'assistant' as const,
+              content: assistantContent,
+              timestamp: new Date()
+            },
+            {
+              role: 'user' as const,
+              content: `[Function Results]\n${sanitizedResults}\n\nBased on these results, please provide a helpful response to the user.${isLastRound ? ' Do not call any more tools.' : ''}`,
+              timestamp: new Date()
+            }
+          ];
 
         // Get next response (same language as the first call: without it the
         // reply the user sees followed the profile language, not the app's)
@@ -263,11 +289,17 @@ export class ReactNativeAIService {
         finalContent = response.content;
       }
 
+      // Still asking for tools after the last allowed round: those calls were
+      // not run, so never present an answer that assumes they were.
+      if (response.function_calls && response.function_calls.length > 0 && !(finalContent || '').trim()) {
+        finalContent = translateNow(DAI_UNFINISHED_MESSAGE);
+      }
+
       // Get user's current language
       const currentLanguage = useLanguageStore.getState().language as SupportedLanguage;
 
       // Translate response if not English
-      let translatedContent = finalContent || "I've completed your request. How else can I help you?";
+      let translatedContent = finalContent || translateNow(DAI_UNFINISHED_MESSAGE);
       let translatedSuggestions = this.generateSuggestions(finalContent, allFunctionCalls);
 
       // The reply itself is NOT translated: the system prompt already makes the

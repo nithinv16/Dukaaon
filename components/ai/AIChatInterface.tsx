@@ -78,6 +78,16 @@ interface AIChatInterfaceProps {
 }
 
 // UI text (translated through useInstantTranslation; bundled in constants/translations/assist.ts)
+// Turns saved before the Dai fixes went live (OTA, 2026-12-21) are still
+// shown on screen but not sent to the model: some of them claim actions that
+// never happened ("Added to cart", "Order cancelled"), and the model kept
+// imitating them in the same chat.
+const DAI_HISTORY_CUTOFF_MS = Date.parse('2026-12-21T19:45:00Z');
+function sentToModel(msg: { timestamp?: Date | string }): boolean {
+  const t = msg.timestamp ? new Date(msg.timestamp).getTime() : Date.now();
+  return !Number.isFinite(t) || t >= DAI_HISTORY_CUTOFF_MS;
+}
+
 /**
  * Text of an earlier chat message as the model should see it. Messages that
  * showed product cards are displayed as just "Here are the options I found",
@@ -576,7 +586,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         ];
 
         // Prepare message with image
-        const aiMessages = messages.map(msg => ({
+        const aiMessages = messages.filter(sentToModel).map(msg => ({
           role: msg.role,
           content: historyText(msg) as any,
           timestamp: msg.timestamp
@@ -590,7 +600,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         setIsProcessingImage(false);
       } else {
         // Regular text message
-        const aiMessages = messages.concat(userMessage).map(msg => ({
+        const aiMessages = messages.filter(sentToModel).concat(userMessage).map(msg => ({
           role: msg.role,
           content: historyText(msg),
           timestamp: msg.timestamp

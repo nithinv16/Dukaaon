@@ -46,7 +46,7 @@ import {
     isConfirmIntent,
     openAppSettings,
 } from './voiceHelpers';
-import { bedrockAIService } from '../../services/aiAgent/bedrockAIService';
+import { bedrockAIService, toolTurnMessages } from '../../services/aiAgent/bedrockAIService';
 
 interface ConversationMessage {
     id: string;
@@ -76,6 +76,7 @@ type ConversationState =
 type VoiceProblemState = 'permission' | 'blocked' | 'unavailable' | 'other' | null;
 
 const ORDER_FAILED_EN = 'Could not place your order. Please try again.';
+const MAX_VISIBLE_MESSAGES = 60;
 
 const TEXTS = {
     headerTitle: 'Order by voice',
@@ -260,9 +261,10 @@ const VoiceConversationInterface: React.FC<VoiceConversationInterfaceProps> = ({
     // Auto-scroll to bottom when messages change
     useEffect(() => {
         if (scrollViewRef.current && (messages.length > 0 || reviewItems.length > 0)) {
-            setTimeout(() => {
+            const timer = setTimeout(() => {
                 scrollViewRef.current?.scrollToEnd({ animated: true });
             }, 100);
+            return () => clearTimeout(timer);
         }
     }, [messages, reviewItems]);
 
@@ -701,27 +703,40 @@ const VoiceConversationInterface: React.FC<VoiceConversationInterfaceProps> = ({
             if (blocked > 0) placeOrderBlocked = true;
 
             let resultsText = '';
+            let perCallText: string[] = [];
             if (allowed.length > 0) {
-                const { formattedResult, rawResults } = await withTimeout(
+                const { formattedResult, rawResultsList, formattedList } = await withTimeout(
                     bedrockAIService.executeFunctionCallsWithRaw(allowed, userId),
                     45000
                 );
-                indexRawProducts(rawResults?.search_products);
-                indexRawProducts(rawResults?.get_products_by_category);
-                allowed.forEach((call: any) => {
+                // One raw result per call (two searches in a round both count).
+                allowed.forEach((call: any, i: number) => {
+                    const raw = rawResultsList?.[i];
+                    if (call.name === 'search_products' || call.name === 'get_products_by_category') {
+                        indexRawProducts(raw);
+                    }
                     // Only count add_to_cart calls that did not fail.
-                    const raw = rawResults?.[call.name];
                     if (call.name !== 'add_to_cart' || !raw?.error) executedCalls.push(call);
                 });
                 resultsText = formattedResult
                     .replace(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g, '[IMAGE]')
                     .substring(0, 15000);
+                perCallText = formattedList;
             }
             if (blocked > 0) {
                 resultsText += '\n\nplace_order: NOT DONE. In voice mode only the customer can place the order, by tapping Confirm Order on the list shown on their screen. Tell them to check the list and tap Confirm Order.';
             }
 
-            aiMessages = [
+            // Native tool_use / tool_result turn when every call has an id.
+            let nextAllowed = 0;
+            const nativeTurn = toolTurnMessages(response.content || '', calls, calls.map((call: any) => {
+                if (call?.name === 'place_order') {
+                    return { text: 'NOT DONE. In voice mode only the customer can place the order, by tapping Confirm Order on the list shown on their screen. Tell them to check the list and tap Confirm Order.', isError: true };
+                }
+                const text = perCallText[nextAllowed++] ?? '';
+                return { text, isError: text.startsWith('Error in ') };
+            }));
+            aiMessages = nativeTurn ? [...aiMessages, ...nativeTurn] : [
                 ...aiMessages,
                 {
                     role: 'assistant',
@@ -789,7 +804,7 @@ const VoiceConversationInterface: React.FC<VoiceConversationInterfaceProps> = ({
                 throw new Error(result?.error || 'place_order returned no order');
             }
 
-            const numbers: string[] = (result.order_numbers?.length ? result.order_numbers : result.order_ids).map(String);
+            const numbers: string[] = ((result.order_numbers?.length ? result.order_numbers : result.order_ids) || []).map(String);
             const successText = `${tRef.current.orderPlaced} ${tRef.current.orderNumber}: ${numbers.join(', ')}`;
             appendMessage({ id: `ai_order_${Date.now()}`, role: 'assistant', content: successText, timestamp: new Date() });
             updateReviewItems([]);
@@ -978,7 +993,9 @@ const VoiceConversationInterface: React.FC<VoiceConversationInterfaceProps> = ({
                     contentContainerStyle={styles.messagesContent}
                     showsVerticalScrollIndicator={false}
                 >
-                    {messages.map(renderMessage)}
+                    {/* A voice session is short; only the latest turns are kept on
+                        screen so a long session doesn't render hundreds of rows. */}
+                    {messages.slice(-MAX_VISIBLE_MESSAGES).map(renderMessage)}
 
                     {/* Current transcript while listening */}
                     {isListening && !!currentTranscript && (

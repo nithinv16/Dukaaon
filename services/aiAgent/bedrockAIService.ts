@@ -74,6 +74,56 @@ export interface AIConversation {
 export interface AIFunctionCall {
   name: string;
   parameters: Record<string, any>;
+  /** Bedrock tool_use id; needed to send the result back as a tool_result. */
+  id?: string;
+}
+
+// Largest tool_result the ai-chat function accepts is 20,000 characters of
+// JSON-serialised content; keep a margin for escaping.
+const TOOL_RESULT_MAX_JSON = 18_000;
+
+function toolResultText(text: string): string {
+  let out = (text || '')
+    .replace(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g, '[IMAGE]')
+    .replace(/"image_url":\s*"[^"]{500,}"/g, '"image_url": "[IMAGE]"');
+  if (!out.trim()) out = 'No data.';
+  while (JSON.stringify(out).length > TOOL_RESULT_MAX_JSON) {
+    out = out.substring(0, Math.floor(out.length * 0.8)) + '\n... [results shortened]';
+  }
+  return out;
+}
+
+/**
+ * One tool round in Bedrock's native format: the assistant turn with its
+ * tool_use blocks, then a user turn with one tool_result per call (same ids,
+ * same order). Before 2026-12-21 rounds were sent as plain text ("Executing
+ * …" + "[Function Results] …"), so the model could not tell which result
+ * belonged to which call and tended to call tools again.
+ *
+ * Returns null when a call has no id (then the caller uses the text format).
+ */
+export function toolTurnMessages(
+  assistantText: string,
+  calls: AIFunctionCall[],
+  results: Array<{ text: string; isError?: boolean }>
+): AIMessage[] | null {
+  if (calls.length === 0 || calls.some(c => !c.id) || results.length !== calls.length) return null;
+  const now = new Date();
+  const assistantBlocks: any[] = [];
+  if (assistantText && assistantText.trim()) assistantBlocks.push({ type: 'text', text: assistantText });
+  calls.forEach(call => {
+    assistantBlocks.push({ type: 'tool_use', id: call.id, name: call.name, input: call.parameters || {} });
+  });
+  const resultBlocks = calls.map((call, i) => ({
+    type: 'tool_result',
+    tool_use_id: call.id,
+    content: toolResultText(results[i].text),
+    ...(results[i].isError ? { is_error: true } : {}),
+  }));
+  return [
+    { role: 'assistant', content: assistantBlocks as any, timestamp: now },
+    { role: 'user', content: resultBlocks as any, timestamp: now },
+  ];
 }
 
 export interface AIResponse {
@@ -477,7 +527,8 @@ If you're unsure about any product or quantity, please indicate that so we can c
             console.log('Claude tool call detected:', item.name, item.input);
             functionCalls.push({
               name: item.name,
-              parameters: item.input
+              parameters: item.input,
+              id: typeof item.id === 'string' ? item.id : undefined
             });
           }
         }
@@ -1557,7 +1608,7 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
   }
 
   // Execute function calls with raw results - for parsing product data
-  async executeFunctionCallsWithRaw(functionCalls: AIFunctionCall[], userId: string): Promise<{ formattedResult: string; rawResults: Record<string, any>; rawResultsList: any[] }> {
+  async executeFunctionCallsWithRaw(functionCalls: AIFunctionCall[], userId: string): Promise<{ formattedResult: string; rawResults: Record<string, any>; rawResultsList: any[]; formattedList: string[] }> {
     const results: string[] = [];
     // rawResults is keyed by function name, so a second call to the same
     // function (two searches in one turn) overwrites the first; rawResultsList
@@ -1707,7 +1758,8 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
 
     const combinedResult = results.join('\n\n');
     console.log('Combined function execution results:', combinedResult.substring(0, 500));
-    return { formattedResult: combinedResult, rawResults, rawResultsList };
+    // results holds exactly one entry per call, in call order.
+    return { formattedResult: combinedResult, rawResults, rawResultsList, formattedList: results };
   }
 
   // Sellers that deliver to this user's shop: within MAX_DISTANCE_KM of the
