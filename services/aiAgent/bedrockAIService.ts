@@ -1806,13 +1806,24 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
         const radiusLevels = [20, 50];
         let filteredResults: any[] = [];
 
+        // The relevance filter below keeps only products whose name or brand
+        // contains the first meaningful word, so search by that word. Searching
+        // the whole query matched ANY word (the "g" of "Parle G" matched 650
+        // products), returned them by name with a small limit, and the real
+        // matches were cut off before the filter: Dai said Parle G was not
+        // available although a seller 6 km away had it.
+        const poolStopWords = ['show', 'me', 'find', 'search', 'for', 'get', 'want', 'need', 'buy', 'order'];
+        const poolWords = query.toLowerCase().split(/\s+/).filter((w: string) => w.length > 1);
+        const poolMeaningful = poolWords.filter((w: string) => !poolStopWords.includes(w));
+        const poolQuery = (poolMeaningful[0] || poolWords[0] || query).trim();
+
         for (const currentRadius of radiusLevels) {
           const searchOptions = {
-            query,
+            query: poolQuery,
             userLatitude: latitude,
             userLongitude: longitude,
             radiusKm: currentRadius,
-            limit,
+            limit: Math.max(limit * 5, 50), // trimmed to `limit` after ranking
             includeOutOfStock: false
           };
 
