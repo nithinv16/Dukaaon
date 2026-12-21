@@ -27,6 +27,7 @@ import { useCartStore, isSellerTooFarError } from '../../store/cart';
 import { openAppSettings } from './voiceHelpers';
 import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system';
+import * as ImageManipulator from 'expo-image-manipulator';
 import { MIN_TOUCH, RADIUS, SF, SPACE, TYPE } from '../../constants/shopfront';
 import { DisplayText } from '../shopfront/DisplayText';
 import OrderReviewCard from './OrderReviewCard';
@@ -77,6 +78,32 @@ interface AIChatInterfaceProps {
 }
 
 // UI text (translated through useInstantTranslation; bundled in constants/translations/assist.ts)
+/**
+ * Text of an earlier chat message as the model should see it. Messages that
+ * showed product cards are displayed as just "Here are the options I found",
+ * so without this the model never knew what it had shown and guessed (named
+ * sellers that do not exist) when the user asked about "the second one".
+ */
+function historyText(msg: { content: any; search_results?: any[]; order_items?: any[] }): any {
+  if (typeof msg.content !== 'string') return msg.content;
+  const rows = (msg.search_results && msg.search_results.length > 0 ? msg.search_results : msg.order_items) || [];
+  if (rows.length === 0) return msg.content;
+  const lines = rows.slice(0, 12).map((r: any, i: number) => {
+    const price = r.price ?? r.unit_price;
+    const parts = [
+      `${i + 1}. ${r.name}`,
+      price !== undefined ? `Rs ${price}` : '',
+      r.unit ? `per ${r.unit}` : '',
+      r.min_quantity > 1 ? `min ${r.min_quantity}` : '',
+      r.seller_name ? `seller ${r.seller_name}` : '',
+      typeof r.distance_km === 'number' ? `${r.distance_km} km` : '',
+      r.product_id ? `product_id ${r.product_id}` : '',
+    ].filter(Boolean);
+    return parts.join(', ');
+  });
+  return `${msg.content}\n[Products shown to the user on cards:\n${lines.join('\n')}]`;
+}
+
 const AI_CHAT_TEXTS = {
   askDaiAnything: 'Ask Dai anything about products...',
   searchForRice: 'Search for rice',
@@ -548,14 +575,15 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         ];
 
         // Prepare message with image
-        const aiMessages = messages.concat({
-          ...userMessage,
-          content: multimodalContent as any
-        }).map(msg => ({
+        const aiMessages = messages.map(msg => ({
           role: msg.role,
-          content: msg.content,
+          content: historyText(msg) as any,
           timestamp: msg.timestamp
-        }));
+        })).concat({
+          role: userMessage.role,
+          content: multimodalContent as any,
+          timestamp: userMessage.timestamp
+        });
 
         aiResponse = await reactNativeAIService.sendMessage(aiMessages, userId, conversationIdRef.current);
         setIsProcessingImage(false);
@@ -563,7 +591,7 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         // Regular text message
         const aiMessages = messages.concat(userMessage).map(msg => ({
           role: msg.role,
-          content: msg.content,
+          content: historyText(msg),
           timestamp: msg.timestamp
         }));
 
@@ -645,11 +673,13 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
         console.log('[AIChatInterface] Unavailable items:', unavailableItems);
       }
 
-      const translatedContent = await translateAIContent(contentToShow);
-
-      // Translate AI-generated suggestions if needed
-      const originalSuggestions = aiResponse.suggestions || generateSuggestions(aiResponse.content, aiResponse.function_calls);
-      const translatedSuggestions = await translateSuggestions(originalSuggestions);
+      // Dai already answers in the user's language and the service translates
+      // its suggestion chips, so neither is translated again here (a second
+      // English-to-X pass garbled Hindi replies and cost two more calls).
+      const translatedContent = contentToShow;
+      const translatedSuggestions = aiResponse.suggestions && aiResponse.suggestions.length > 0
+        ? aiResponse.suggestions
+        : await translateSuggestions(generateSuggestions(aiResponse.content, aiResponse.function_calls));
 
       // Extract search results if available
       let searchResults: ProductSearchResult[] = [];
@@ -792,15 +822,23 @@ const AIChatInterface: React.FC<AIChatInterfaceProps> = ({
       const asset = result.assets[0];
 
       try {
-        // Read the image as base64
-        const base64 = await FileSystem.readAsStringAsync(asset.uri, {
-          encoding: FileSystem.EncodingType.Base64,
-        });
+        // Shrink first: a full-size phone photo is several MB as base64, over
+        // the AI function's request limit and Bedrock's image limit, and it is
+        // re-sent on every step of a search. 1600 px on the long side keeps a
+        // written list readable.
+        const longSide = Math.max(asset.width || 0, asset.height || 0);
+        const resized = await ImageManipulator.manipulateAsync(
+          asset.uri,
+          longSide > 1600
+            ? [{ resize: (asset.width || 0) >= (asset.height || 0) ? { width: 1600 } : { height: 1600 } }]
+            : [],
+          { compress: 0.7, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+        );
 
         setSelectedImage({
-          uri: asset.uri,
-          base64: base64,
-          mediaType: getMediaType(asset.uri)
+          uri: resized.uri,
+          base64: resized.base64 || '',
+          mediaType: 'image/jpeg'
         });
       } catch (error) {
         console.error('Error processing image:', error);

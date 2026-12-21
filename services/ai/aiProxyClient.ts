@@ -67,7 +67,10 @@ export class AiProxyError extends Error {
 const DEFAULT_TIMEOUT_MS: Record<string, number> = {
   'ai-translate': 10_000,
   'ai-ocr': 30_000,
-  'ai-chat': 30_000,
+  // The function waits up to 60 s for Bedrock; giving up at 30 s here showed
+  // "trouble connecting" for slow but valid answers (photo lists), and the
+  // quota was charged anyway.
+  'ai-chat': 65_000,
 };
 async function invoke<TResponse>(
   functionName: string,

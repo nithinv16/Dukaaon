@@ -56,10 +56,16 @@ Sentry.init({
   // For more information, visit: https://docs.sentry.io/platforms/react-native/data-management/data-collected/
   sendDefaultPii: true,
 
-  // Configure Session Replay
-  replaysSessionSampleRate: 0.1,
-  replaysOnErrorSampleRate: 1,
-  integrations: [Sentry.mobileReplayIntegration(), Sentry.feedbackIntegration()],
+  // Session Replay is OFF (2026-12-21). With replaysOnErrorSampleRate > 0 the
+  // native recorder runs on every phone and starts a new video encoder every
+  // few seconds; the app's RenderThread kept drawing into each released
+  // encoder surface ("BufferQueue has been abandoned") until it crashed with
+  // SIGSEGV (seen twice on the emulator during Dai chats; Sentry has open
+  // reports of replay SIGSEGVs on Android). Errors are still reported.
+  // Revisit after upgrading @sentry/react-native in a native build.
+  replaysSessionSampleRate: 0,
+  replaysOnErrorSampleRate: 0,
+  integrations: [Sentry.feedbackIntegration()],
 
   // uncomment the line below to enable Spotlight (https://spotlightjs.com)
   // spotlight: __DEV__,

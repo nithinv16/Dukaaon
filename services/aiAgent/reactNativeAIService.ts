@@ -11,6 +11,39 @@ import { ProductRecommendation as AIProductRecommendation } from '../../componen
 import { bedrockAIService, AIResponse } from './bedrockAIService';
 import { translationService, SupportedLanguage } from '../translationService';
 import { useLanguageStore } from '../../store/language';
+import { classifyError, translateNow } from '../../utils/userFacingError';
+
+// Most recent turns sent to the model (the ai-chat function allows 40 messages;
+// a search round adds 2 more per iteration, up to 5 iterations).
+const MAX_HISTORY_MESSAGES = 20;
+
+/** Last turns only, starting with a user turn (the model requires that). */
+export function trimHistory(messages: AIMessage[]): AIMessage[] {
+  const recent = messages.slice(-MAX_HISTORY_MESSAGES);
+  const firstUser = recent.findIndex(m => m.role === 'user');
+  return firstUser > 0 ? recent.slice(firstUser) : recent;
+}
+
+export const DAI_LIMIT_MESSAGE =
+  'Dai has answered many messages from your shop in the last hour. Please try again in {minutes} minutes, or search and order from the Home screen.';
+export const DAI_SLOW_MESSAGE = 'Dai is taking too long to answer. Please try again.';
+export const DAI_OFFLINE_MESSAGE = 'No internet connection. Please check your network and try again.';
+export const DAI_DOWN_MESSAGE =
+  "I'm sorry, I'm having trouble connecting to the AI service right now. Please try again later.";
+
+/** A plain, translated reply for a failed Dai turn, saying why when it is known. */
+export function fallbackMessage(error?: unknown): string {
+  const text = String((error as any)?.message ?? '');
+  const limit = text.match(/limit reached\. Please try again in (\d+) second/i);
+  if (limit) {
+    const minutes = Math.max(1, Math.ceil(Number(limit[1]) / 60));
+    return translateNow(DAI_LIMIT_MESSAGE).replace('{minutes}', String(minutes));
+  }
+  const kind = classifyError(error);
+  if (kind === 'offline') return translateNow(DAI_OFFLINE_MESSAGE);
+  if (kind === 'timeout' || /PROVIDER_TIMEOUT|timed out/i.test(text)) return translateNow(DAI_SLOW_MESSAGE);
+  return translateNow(DAI_DOWN_MESSAGE);
+}
 
 interface Message {
   role: 'system' | 'user' | 'assistant';
@@ -59,6 +92,11 @@ export class ReactNativeAIService {
       // Get current app language from store if not provided
       const languageToUse = appLanguage || useLanguageStore.getState().language || 'en';
 
+      // Only the recent turns go to the model. The ai-chat function refuses
+      // more than 40 messages, and each search round adds 2, so a long chat
+      // (or reopening one) used to fail on every message from then on.
+      messages = trimHistory(messages);
+
       // Use bedrockAIService for actual AI processing with app language
       let response = await bedrockAIService.chat(messages, userId, conversationId, false, languageToUse);
 
@@ -87,8 +125,8 @@ export class ReactNativeAIService {
         const blockedOrderCall = allowedCalls.length !== response.function_calls.length;
         const executed = allowedCalls.length > 0
           ? await bedrockAIService.executeFunctionCallsWithRaw(allowedCalls, userId)
-          : { formattedResult: '', rawResults: {} as Record<string, any> };
-        const rawResults = executed.rawResults;
+          : { formattedResult: '', rawResults: {} as Record<string, any>, rawResultsList: [] as any[] };
+        const rawResultsList = executed.rawResultsList;
         const functionResults = blockedOrderCall
           ? `${executed.formattedResult}\nplace_order: NOT EXECUTED. The order is placed only after the user reviews the order summary and taps the Place Order button in the app. Ask them to check the summary and tap Place Order.`
           : executed.formattedResult;
@@ -97,7 +135,9 @@ export class ReactNativeAIService {
         console.log('[ReactNativeAIService] Raw results keys:', Object.keys(rawResults));
 
         // Parse order items from search_products and get_products_by_category using raw results
-        for (const call of response.function_calls) {
+        // (one result per executed call, so two searches in one turn both count)
+        for (let callIndex = 0; callIndex < allowedCalls.length; callIndex++) {
+          const call = allowedCalls[callIndex];
           // Handle both search_products and get_products_by_category
           if (call.name === 'search_products' || call.name === 'get_products_by_category') {
             try {
@@ -113,7 +153,7 @@ export class ReactNativeAIService {
               }
 
               // Get raw products directly from rawResults
-              const products = rawResults[call.name];
+              const products = rawResultsList[callIndex];
               console.log(`[ReactNativeAIService] Raw ${call.name} result:`,
                 Array.isArray(products) ? `${products.length} products` : typeof products);
 
@@ -128,7 +168,9 @@ export class ReactNativeAIService {
                   const minQty = product.min_quantity || 1;
                   const sellerId = product.seller_id || product.profiles?.id || '';
                   const sellerName = product.profiles?.seller_details?.business_name || product.seller_name || 'Unknown Seller';
-                  const distanceKm = product.distance_km || product.profiles?.distance_km || 0;
+                  // undefined = not known (shown without a distance), never a made-up 0 km
+                  const rawDistance = product.distance_km ?? product.profiles?.distance_km;
+                  const distanceKm = typeof rawDistance === 'number' && isFinite(rawDistance) ? rawDistance : undefined;
                   const stockAvailable = product.stock_available || product.stock_quantity || 0;
                   const imageUrl = product.image_url || product.images?.[0] || '';
                   const category = product.category || '';
@@ -215,8 +257,9 @@ export class ReactNativeAIService {
           }
         ];
 
-        // Get next response
-        response = await bedrockAIService.chat(currentMessages, userId, conversationId, false);
+        // Get next response (same language as the first call: without it the
+        // reply the user sees followed the profile language, not the app's)
+        response = await bedrockAIService.chat(currentMessages, userId, conversationId, false, languageToUse);
         finalContent = response.content;
       }
 
@@ -227,16 +270,12 @@ export class ReactNativeAIService {
       let translatedContent = finalContent || "I've completed your request. How else can I help you?";
       let translatedSuggestions = this.generateSuggestions(finalContent, allFunctionCalls);
 
+      // The reply itself is NOT translated: the system prompt already makes the
+      // model answer in the user's language, and running that answer through
+      // an English-to-X translation garbled it (Hindi/Hinglish fed in as
+      // English). Only the English suggestion chips are translated.
       if (currentLanguage !== 'en') {
         try {
-          // Translate main content
-          const contentTranslation = await translationService.translateText(
-            translatedContent,
-            currentLanguage,
-            'en'
-          );
-          translatedContent = contentTranslation.translatedText;
-
           // Translate suggestions
           const suggestionTranslations = await translationService.translateBatch(
             translatedSuggestions,
@@ -348,7 +387,7 @@ export class ReactNativeAIService {
       };
     } catch (error) {
       console.error('AI Service Error:', error);
-      return this.getFallbackResponse();
+      return this.getFallbackResponse(error);
     }
   }
 
@@ -596,9 +635,9 @@ export class ReactNativeAIService {
   /**
    * Fallback response when AI service fails
    */
-  private getFallbackResponse(): AIResponse {
+  private getFallbackResponse(error?: unknown): AIResponse {
     return {
-      content: "I'm sorry, I'm having trouble connecting to the AI service right now. Please try again later.",
+      content: fallbackMessage(error),
       conversationId: this.generateConversationId(),
       suggestions: [
         "Try again",

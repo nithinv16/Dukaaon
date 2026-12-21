@@ -9,6 +9,7 @@ import { placeMultiSellerAIOrder } from '../../services/aiOrderPlacement';
 import ProductSearchServiceDefault from '../productSearchService';
 import { quoteDeliveryFee } from '../delivery/deliveryQuote';
 import { getServiceAreaSellerIds } from '../serviceArea';
+import * as accountTools from './additionalFunctions';
 import { MAX_DISTANCE_KM } from '../../store/location';
 import { SELLER_OUT_OF_AREA_CODE, SHOP_LOCATION_MISSING_CODE } from '../../utils/userFacingError';
 
@@ -155,9 +156,17 @@ Previous conversation has been summarized. Key points: ${contextualizedMessages.
       }));
 
       // Prepare the request payload for Claude model (Anthropic format)
+      // The ai-chat quota charges ceil(max_tokens / 1000) units per call (120
+      // units per hour per user). Asking for 8192 tokens cost 9 units a call,
+      // about 18 per message, so a shop hit the limit after ~6 messages and
+      // Dai went silent ("trouble connecting") for the rest of the hour.
+      // Chat replies are short; a photo list can need a long order JSON.
+      const hasImage = contextualizedMessages.messages.some(
+        m => Array.isArray(m.content) && m.content.some((b: any) => b?.type === 'image')
+      );
       const payload = {
         anthropic_version: BEDROCK_CONFIG.anthropicVersion || 'bedrock-2023-05-31',
-        max_tokens: BEDROCK_CONFIG.maxTokens,
+        max_tokens: hasImage ? 4096 : 2048,
         temperature: BEDROCK_CONFIG.temperature,
         // Note: top_p removed - Claude Sonnet 4.5 doesn't allow both temperature and top_p
         system: finalSystemContent,
@@ -1310,7 +1319,7 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
         type: "function",
         function: {
           name: "cancel_order",
-          description: "Cancel a pending order. Only orders with 'pending' status can be cancelled.",
+          description: "Cancel one of the user's orders. Allowed until the order is picked up (status pending, placed, confirmed, accepted or processing) and not for orders paid online. Only call this after the user clearly asks to cancel that specific order. Report exactly what the result says; if it returns an error, the order was NOT cancelled.",
           parameters: {
             type: "object",
             properties: {
@@ -1331,7 +1340,7 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
         type: "function",
         function: {
           name: "reorder",
-          description: "Create a new order with the same items as a previous order",
+          description: "Put the items of a previous order back in the cart at today's prices (it does not place an order). Tell the user to check the cart and place the order there.",
           parameters: {
             type: "object",
             properties: {
@@ -1548,9 +1557,13 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
   }
 
   // Execute function calls with raw results - for parsing product data
-  async executeFunctionCallsWithRaw(functionCalls: AIFunctionCall[], userId: string): Promise<{ formattedResult: string; rawResults: Record<string, any> }> {
+  async executeFunctionCallsWithRaw(functionCalls: AIFunctionCall[], userId: string): Promise<{ formattedResult: string; rawResults: Record<string, any>; rawResultsList: any[] }> {
     const results: string[] = [];
+    // rawResults is keyed by function name, so a second call to the same
+    // function (two searches in one turn) overwrites the first; rawResultsList
+    // keeps one entry per call, in call order.
     const rawResults: Record<string, any> = {};
+    const rawResultsList: any[] = [];
     let serviceArea: ServiceArea | null = null; // looked up once, on first need
 
     for (const call of functionCalls) {
@@ -1666,6 +1679,7 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
 
         // Store raw result for direct access
         rawResults[call.name] = result;
+        rawResultsList.push(result);
 
         // Enhanced result logging and error handling
         if (result && result.error) {
@@ -1687,12 +1701,13 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
         console.error(`Error executing function ${call.name}:`, error);
         results.push(`Error in ${call.name}: ${error.message}`);
         rawResults[call.name] = { error: error.message };
+        rawResultsList.push({ error: error.message });
       }
     }
 
     const combinedResult = results.join('\n\n');
     console.log('Combined function execution results:', combinedResult.substring(0, 500));
-    return { formattedResult: combinedResult, rawResults };
+    return { formattedResult: combinedResult, rawResults, rawResultsList };
   }
 
   // Sellers that deliver to this user's shop: within MAX_DISTANCE_KM of the
@@ -1895,6 +1910,11 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
             console.log(`[searchProducts] No products found within ${currentRadius}km, expanding search...`);
           }
         }
+
+        // Real seller name and distance on every row. Without them the model
+        // made sellers up (production: "Keshav Kirana Store (5.8 km)") and the
+        // result cards showed "Unknown Seller" and 0 km.
+        filteredResults = await this.attachSellerInfo(filteredResults, Number(latitude), Number(longitude));
 
         // Sort by relevance: products with more matching words come first
         const queryWordsForSort = query.toLowerCase().split(/\s+/).filter((w: string) => w.length > 1);
@@ -2100,6 +2120,55 @@ Write naturally in ${langName} script. Use emojis for visual emphasis: ✅ ❌ �
     console.log('[searchProducts] Filtered from', data?.length, 'to', filteredData.length, 'relevant results');
 
     return filteredData.slice(0, limit);
+  }
+
+  // Order, wishlist, profile and notification tools. They live in
+  // additionalFunctions.ts; until 2026-12-21 these methods did not exist here,
+  // so every call failed with "is not a function" and Dai could still tell
+  // the user it had (for example) cancelled an order.
+  private getOrderDetails(params: any, userId: string) { return accountTools.getOrderDetails(params, userId); }
+  private cancelOrder(params: any, userId: string) { return accountTools.cancelOrder(params, userId); }
+  private reorderPreviousOrder(params: any, userId: string) { return accountTools.reorderPreviousOrder(params, userId); }
+  private trackOrder(params: any, userId: string) { return accountTools.trackOrder(params, userId); }
+  private addToWishlist(params: any, userId: string) { return accountTools.addToWishlist(params, userId); }
+  private removeFromWishlistFunc(params: any, userId: string) { return accountTools.removeFromWishlistFunc(params, userId); }
+  private getWishlist(userId: string) { return accountTools.getWishlist(userId); }
+  private moveWishlistToCart(params: any, userId: string) { return accountTools.moveWishlistToCart(params, userId); }
+  private getUserProfile(userId: string) { return accountTools.getUserProfile(userId); }
+  private updateUserProfile(params: any, userId: string) { return accountTools.updateUserProfile(params, userId); }
+  private getNotifications(params: any, userId: string) { return accountTools.getNotifications(params || {}, userId); }
+  private markNotificationRead(params: any, userId: string) { return accountTools.markNotificationRead(params, userId); }
+  private markAllNotificationsRead(userId: string) { return accountTools.markAllNotificationsRead(userId); }
+
+  // Adds seller_name and distance_km (from the shop, km, one decimal) to
+  // product rows that only carry seller_id.
+  private async attachSellerInfo(rows: any[], userLat: number, userLng: number): Promise<any[]> {
+    const sellerIds = [...new Set(rows.map(r => r?.seller_id).filter(Boolean))];
+    if (sellerIds.length === 0) return rows;
+    try {
+      const { data: sellers, error } = await supabase
+        .from('seller_details')
+        .select('user_id, business_name, latitude, longitude')
+        .in('user_id', sellerIds);
+      if (error) throw error;
+      const byId = new Map((sellers || []).map((s: any) => [s.user_id, s]));
+      return rows.map(row => {
+        const s: any = byId.get(row.seller_id);
+        if (!s) return row;
+        const hasCoords = Number.isFinite(userLat) && Number.isFinite(userLng) && s.latitude && s.longitude;
+        const distance = hasCoords
+          ? Math.round(this.calculateDistance(userLat, userLng, Number(s.latitude), Number(s.longitude)) * 10) / 10
+          : undefined;
+        return {
+          ...row,
+          seller_name: (s.business_name || '').trim() || row.seller_name,
+          ...(distance !== undefined ? { distance_km: distance } : {}),
+        };
+      });
+    } catch (error) {
+      console.warn('[searchProducts] could not attach seller info:', error);
+      return rows;
+    }
   }
 
   // View detailed product information
