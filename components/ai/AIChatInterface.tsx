@@ -96,7 +96,8 @@ function historyText(msg: { content: any; search_results?: any[]; order_items?: 
       r.unit ? `per ${r.unit}` : '',
       r.min_quantity > 1 ? `min ${r.min_quantity}` : '',
       r.seller_name ? `seller ${r.seller_name}` : '',
-      typeof r.distance_km === 'number' ? `${r.distance_km} km` : '',
+      // Cards saved before 2026-12-21 stored 0 when the distance was unknown.
+      typeof r.distance_km === 'number' && r.distance_km > 0 ? `${r.distance_km} km` : '',
       r.product_id ? `product_id ${r.product_id}` : '',
     ].filter(Boolean);
     return parts.join(', ');
