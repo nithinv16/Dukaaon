@@ -47,6 +47,7 @@ import { type InboundMessage, parseInbound, payloadShape } from "./inbound.ts";
 import { loadImage, transcribe, transcriptionEnabled } from "./media.ts";
 import { type OutMessage, parseButtonId } from "./summary.ts";
 import type { DaiUser, ToolContext } from "./tools.ts";
+import { SECRET_KEY } from "../_shared/keys.ts";
 
 const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
@@ -54,7 +55,7 @@ const corsHeaders = {
 };
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
-const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
+const supabaseServiceKey = SECRET_KEY;
 const provider = getWhatsAppProvider();
 
 const WEBHOOK_SECRET = Deno.env.get('WHATSAPP_WEBHOOK_SECRET') ?? '';

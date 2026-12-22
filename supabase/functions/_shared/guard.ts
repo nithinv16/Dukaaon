@@ -16,6 +16,7 @@
  */
 
 import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import { SECRET_KEY, PUBLISHABLE_KEY } from "./keys.ts";
 
 export const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -52,8 +53,8 @@ export async function authenticate(req: Request): Promise<AuthedRequest | Respon
   }
 
   const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
-  const anonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
-  const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+  const anonKey = PUBLISHABLE_KEY;
+  const serviceRoleKey = SECRET_KEY;
 
   if (!supabaseUrl || !anonKey || !serviceRoleKey) {
     console.error("Supabase environment incomplete in edge function");

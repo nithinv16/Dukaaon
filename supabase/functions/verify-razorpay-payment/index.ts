@@ -24,6 +24,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import crypto from "node:crypto";
+import { SECRET_KEY, PUBLISHABLE_KEY } from "../_shared/keys.ts";
 
 const RAZORPAY_KEY_ID = Deno.env.get("RAZORPAY_KEY_ID") || "";
 const RAZORPAY_KEY_SECRET = Deno.env.get("RAZORPAY_KEY_SECRET") || "";
@@ -67,7 +68,7 @@ Deno.serve(async (req) => {
     // where RLS enforces "this order belongs to this user".
     const supabaseClient = createClient(
       Deno.env.get("SUPABASE_URL") ?? "",
-      Deno.env.get("SUPABASE_ANON_KEY") ?? "",
+      PUBLISHABLE_KEY,
       { global: { headers: { Authorization: authHeader } } },
     );
 
@@ -257,7 +258,7 @@ Deno.serve(async (req) => {
     // 4. Settle. The RPC resolves the internal order from the Razorpay order id
     //    and requires the captured amount to equal what that order owes.
     // -------------------------------------------------------------------------
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+    const serviceRoleKey = SECRET_KEY;
     if (!serviceRoleKey) {
       console.error("SUPABASE_SERVICE_ROLE_KEY not configured");
       return json(

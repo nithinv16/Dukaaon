@@ -23,6 +23,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import postgres from "npm:postgres@3.4.4";
 import { getOtpProvider, maskPhone, OtpProviderError, toIndianMobile } from "../_shared/otpProvider.ts";
+import { SECRET_KEY, PUBLISHABLE_KEY } from "../_shared/keys.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -34,8 +35,8 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
-const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
-const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+const ANON_KEY = PUBLISHABLE_KEY;
+const SERVICE_ROLE_KEY = SECRET_KEY;
 const DB_URL = Deno.env.get("SUPABASE_DB_URL") ?? "";
 
 // One small connection pool per isolate, used only for the read-only user lookup.

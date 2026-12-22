@@ -40,6 +40,7 @@ import { createHash } from "node:crypto"
 
 import { Webhook } from 'https://esm.sh/standardwebhooks@1.0.0'
 import { getWhatsAppProvider } from '../_shared/whatsappProvider.ts';
+import { SECRET_KEY } from '../_shared/keys.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -212,7 +213,7 @@ Deno.serve(async (req) => {
     //    unlimited sends: every message costs money and lands on a real phone.
     // ---------------------------------------------------------------------
     const supabaseUrl = Deno.env.get('SUPABASE_URL');
-    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+    const serviceRoleKey = SECRET_KEY;
 
     if (supabaseUrl && serviceRoleKey) {
       try {

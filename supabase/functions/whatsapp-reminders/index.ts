@@ -21,6 +21,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { timingSafeEqual } from "node:crypto";
 import { getWhatsAppProvider, toMobile10 } from "../_shared/whatsappProvider.ts";
+import { SECRET_KEY } from "../_shared/keys.ts";
 
 const TEMPLATE_KEY = "REORDER_REMINDER";
 const PLAY_STORE_LINK = "https://play.google.com/store/apps/details?id=com.sixn8.dukaaon";
@@ -53,7 +54,7 @@ Deno.serve(async (req) => {
   const minDays = Number(Deno.env.get("WA_REMINDER_MIN_DAYS") ?? 7);
   const maxDays = Number(Deno.env.get("WA_REMINDER_MAX_DAYS") ?? 30);
 
-  const admin = createClient(Deno.env.get("SUPABASE_URL") ?? "", Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "");
+  const admin = createClient(Deno.env.get("SUPABASE_URL") ?? "", SECRET_KEY);
   const provider = getWhatsAppProvider();
 
   const { data: template } = await admin.from("whatsapp_template_config").select("*").eq("template_key", TEMPLATE_KEY).limit(1).maybeSingle();
