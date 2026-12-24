@@ -81,6 +81,18 @@ export const sellerTranslations: BundledTranslations = {
     mr: 'ऑर्डर नाकारली',
     bn: 'অর্ডার প্রত্যাখ্যান করা হয়েছে',
   },
+  // Order confirmation/edit refused for stock (database code INSUFFICIENT_STOCK,
+  // utils/userFacingError.ts).
+  'Not enough stock for this order. Update your stock or ask the buyer to change the order.': {
+    en: 'Not enough stock for this order. Update your stock or ask the buyer to change the order.',
+    hi: 'इस ऑर्डर के लिए पर्याप्त स्टॉक नहीं है। अपना स्टॉक अपडेट करें या खरीदार से ऑर्डर बदलने को कहें।',
+    ml: 'ഈ ഓർഡറിന് ആവശ്യമായ സ്റ്റോക്ക് ഇല്ല. നിങ്ങളുടെ സ്റ്റോക്ക് അപ്ഡേറ്റ് ചെയ്യുക അല്ലെങ്കിൽ ഓർഡർ മാറ്റാൻ വാങ്ങുന്നയാളോട് പറയുക.',
+    ta: 'இந்த ஆர்டருக்கு போதுமான ஸ்டாக் இல்லை. உங்கள் ஸ்டாக்கைப் புதுப்பிக்கவும் அல்லது ஆர்டரை மாற்ற வாங்குபவரிடம் கேளுங்கள்.',
+    te: 'ఈ ఆర్డర్‌కు సరిపడా స్టాక్ లేదు. మీ స్టాక్‌ను అప్‌డేట్ చేయండి లేదా ఆర్డర్ మార్చమని కొనుగోలుదారుని అడగండి.',
+    kn: 'ಈ ಆರ್ಡರ್‌ಗೆ ಸಾಕಷ್ಟು ಸ್ಟಾಕ್ ಇಲ್ಲ. ನಿಮ್ಮ ಸ್ಟಾಕ್ ಅಪ್‌ಡೇಟ್ ಮಾಡಿ ಅಥವಾ ಆರ್ಡರ್ ಬದಲಿಸಲು ಖರೀದಿದಾರರನ್ನು ಕೇಳಿ.',
+    mr: 'या ऑर्डरसाठी पुरेसा स्टॉक नाही. तुमचा स्टॉक अपडेट करा किंवा खरेदीदाराला ऑर्डर बदलायला सांगा.',
+    bn: 'এই অর্ডারের জন্য যথেষ্ট স্টক নেই। আপনার স্টক আপডেট করুন বা ক্রেতাকে অর্ডার বদলাতে বলুন।',
+  },
   'Could not update the order. Please try again.': {
     en: 'Could not update the order. Please try again.',
     hi: 'ऑर्डर अपडेट नहीं हो सका। कृपया फिर से कोशिश करें।',

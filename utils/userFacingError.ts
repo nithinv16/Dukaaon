@@ -25,6 +25,12 @@ export const SHOP_LOCATION_MISSING_CODE = 'SHOP_LOCATION_MISSING';
 export const SELLER_OUT_OF_AREA_MESSAGE =
   'This seller does not deliver to your area yet. Please order from sellers near you.';
 export const SHOP_LOCATION_MISSING_MESSAGE = 'Your shop location is not set. We need it to deliver your order.';
+// The database refuses to confirm an order (or edit a confirmed one) when the seller does
+// not have the free stock to hold it (trigger erp_orders_sync_stock, web-console-erp
+// migration 20261224000000). The message starts with this code.
+export const INSUFFICIENT_STOCK_CODE = 'INSUFFICIENT_STOCK';
+export const INSUFFICIENT_STOCK_MESSAGE =
+  'Not enough stock for this order. Update your stock or ask the buyer to change the order.';
 
 /** 'out_of_area' / 'no_location' when an order was refused for its delivery area, else null. */
 export function serviceAreaErrorKind(error: unknown): 'out_of_area' | 'no_location' | null {
@@ -79,6 +85,8 @@ export function userFacingErrorEnglish(error: unknown, fallbackEnglish: string):
   const area = serviceAreaErrorKind(error);
   if (area === 'out_of_area') return SELLER_OUT_OF_AREA_MESSAGE;
   if (area === 'no_location') return SHOP_LOCATION_MISSING_MESSAGE;
+  const raw = typeof error === 'string' ? error : String((error as { message?: string } | null)?.message ?? '');
+  if (raw.includes(INSUFFICIENT_STOCK_CODE)) return INSUFFICIENT_STOCK_MESSAGE;
   switch (classifyError(error)) {
     case 'offline':
       return NO_INTERNET_MESSAGE;
